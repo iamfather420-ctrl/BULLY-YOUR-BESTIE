@@ -17,6 +17,7 @@ import { apiFetch } from '../api';
 import type {
   AuthUser,
   ChildLocationSnapshot,
+  EmergencyHandoffReport,
   EmergencyIncident,
   SafeguardingDesignation,
   TamperEvidentAuditRecord,
@@ -49,6 +50,31 @@ export const EmergencyRecoveryPanel: React.FC<{
   const [lookupPasswords, setLookupPasswords] = useState<Record<string, string>>({});
   const [closureNotes, setClosureNotes] = useState<Record<string, string>>({});
   const [lookupResults, setLookupResults] = useState<Record<string, ChildLocationSnapshot>>({});
+  const [handoffReports, setHandoffReports] = useState<Record<string, EmergencyHandoffReport>>({});
+
+  const toggleChecklistStep = async (incidentId: string, itemId: string, nextCompleted: boolean) => {
+    setErr(null);
+    try {
+      await apiFetch(`/api/emergency/incidents/${incidentId}/checklist/${itemId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isCompleted: nextCompleted }),
+      });
+      await loadIncidents();
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : 'Unable to update emergency checklist.');
+    }
+  };
+
+  const fetchHandoffReport = async (incidentId: string) => {
+    setErr(null);
+    try {
+      const res = await apiFetch<{ report: EmergencyHandoffReport }>(`/api/emergency/incidents/${incidentId}/handoff-report`);
+      setHandoffReports((p) => ({ ...p, [incidentId]: res.report }));
+      setMsg(`Generated responder handoff summary for ${incidentId} (audited).`);
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : 'Unable to generate responder handoff report.');
+    }
+  };
 
   const loadIncidents = async () => {
     try {
@@ -306,6 +332,108 @@ export const EmergencyRecoveryPanel: React.FC<{
                   <p className="text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/70 p-3 rounded-xl">
                     {inc.reason}
                   </p>
+
+                  {/* 5-Stage Guided Emergency Safeguarding Workflow Stepper */}
+                  <div className="grid grid-cols-5 gap-1.5 text-[10px] font-semibold">
+                    {[
+                      { num: 1, label: 'Activated', done: true },
+                      { num: 2, label: 'Notified', done: true },
+                      {
+                        num: 3,
+                        label: 'Campus Sweep',
+                        done: (inc.checklist || []).filter((c) => c.stage <= 3 && c.isCompleted).length >= 2,
+                      },
+                      {
+                        num: 4,
+                        label: 'Audited GPS',
+                        done: inc.timeline.some((ev) => ev.eventType === 'EMERGENCY_LOCATION_LOOKUP'),
+                      },
+                      {
+                        num: 5,
+                        label: inc.status === 'CLOSED' ? 'Closed' : inc.status === 'ESCALATED' ? 'Escalated' : 'Resolve',
+                        done: inc.status === 'CLOSED' || inc.status === 'ESCALATED',
+                      },
+                    ].map((st) => (
+                      <div
+                        key={st.num}
+                        className={`px-2 py-1.5 rounded-lg border text-center ${
+                          st.done
+                            ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200'
+                            : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-500'
+                        }`}
+                      >
+                        {st.num}. {st.label}
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Child Device Status + Guided 5-Step Campus Sweep Checklist */}
+                  {inc.childDeviceStatus && (
+                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
+                      <span>Device: {inc.childDeviceStatus.deviceLabel}</span>
+                      <span>GPS Permission: {inc.childDeviceStatus.gpsPermissionState.toUpperCase()}</span>
+                      {inc.childDeviceStatus.lastBatteryLevel !== null && <span>Battery: {inc.childDeviceStatus.lastBatteryLevel}%</span>}
+                      <span>Last Seen: {inc.childDeviceStatus.lastSeenAt.replace('T', ' ').slice(0, 19)} UTC</span>
+                    </div>
+                  )}
+
+                  {(inc.checklist || []).length > 0 && (
+                    <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-slate-800 dark:text-white">
+                          Guided Emergency Safeguarding Checklist ({(inc.checklist || []).filter((c) => c.isCompleted).length}/{(inc.checklist || []).length})
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => fetchHandoffReport(inc.id)}
+                          className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] font-semibold"
+                        >
+                          Generate Responder Handoff Report
+                        </button>
+                      </div>
+                      <div className="space-y-1.5">
+                        {(inc.checklist || []).map((item) => (
+                          <label
+                            key={item.id}
+                            className="flex items-start gap-2.5 text-xs p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={!isStaff || !isOpen}
+                              checked={item.isCompleted}
+                              onChange={() => toggleChecklistStep(inc.id, item.id, !item.isCompleted)}
+                              className="mt-0.5 rounded"
+                            />
+                            <div className="flex-1">
+                              <div className={item.isCompleted ? 'line-through text-slate-400' : 'text-slate-800 dark:text-slate-100 font-medium'}>
+                                Stage {item.stage}: {item.stepLabel}
+                              </div>
+                              {item.completedByName && item.completedAt && (
+                                <div className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
+                                  Verified by {item.completedByName} at {item.completedAt.slice(11, 19)} UTC
+                                </div>
+                              )}
+                            </div>
+                          </label>
+                        ))}
+                      </div>
+                      {handoffReports[inc.id] && (
+                        <div className="p-3 rounded-lg bg-white dark:bg-slate-950 border border-blue-200 dark:border-sky-800 text-[11px] space-y-1">
+                          <div className="font-bold text-[#1D4ED8] dark:text-sky-300">
+                            Responder Handoff Summary · {handoffReports[inc.id].schoolName} ({handoffReports[inc.id].incidentId})
+                          </div>
+                          <div>
+                            Student: <strong>{handoffReports[inc.id].studentName}</strong> ({handoffReports[inc.id].studentGrade}) · Last Confirmed Classroom:{' '}
+                            <strong>{handoffReports[inc.id].lastConfirmedClassroom || 'None'}</strong>
+                          </div>
+                          <div>
+                            Checklist: {handoffReports[inc.id].checklistSummary.completed}/{handoffReports[inc.id].checklistSummary.total} complete · Guardians Notified: {handoffReports[inc.id].guardianNotifiedCount}
+                          </div>
+                          <div className="text-slate-500">{handoffReports[inc.id].locationAccessPolicyNote}</div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Designated Safeguarding Emergency GPS Lookup (Fail-Closed) */}
                   {isStaff && isOpen && (

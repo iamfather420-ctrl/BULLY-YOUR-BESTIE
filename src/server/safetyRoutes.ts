@@ -17,11 +17,29 @@ import {
 } from './safetySecurity.ts';
 import { BADGE_CATALOG, DAILY_AFFIRMATIONS_CATALOG } from '../shared/gamification.ts';
 import { BRANCHING_SCENARIOS, FIXES_OR_CORRECTIONS, FLAWS_OR_ERRORS } from '../shared/curriculum.ts';
+import {
+  BYB_BLE_SERVICE_UUID,
+  buildSignedBeaconPacket,
+  getTeacherBleSpec,
+  recordTeacherDeviceHeartbeat,
+  rotateProximitySessionBeacon,
+} from './teacherBleService.ts';
+import {
+  createEncryptedSafeZone,
+  getGpsSchemaSummary,
+  getLatestChildDeviceTelemetry,
+  listConsentLedger,
+  listGuardianSafeZones,
+  recordConsentLedgerEvent,
+  registerOrUpdateChildDevice,
+} from './gpsSchema.ts';
 import type {
   AffirmationCategory,
   BadgesSummary,
   ChildLocationSnapshot,
   DailyAffirmation,
+  EmergencyChecklistItem,
+  EmergencyHandoffReport,
   GamificationBadge,
   SmartSearchResult,
   TodayAffirmationSummary,
@@ -450,6 +468,42 @@ function getLastConfirmedAttendance(studentId: string): {
   return { classroom: null, at: null, method: null };
 }
 
+const DEFAULT_EMERGENCY_CHECKLIST: Array<{ stepKey: string; stepLabel: string; stage: number }> = [
+  { stepKey: 'verify_last_classroom', stepLabel: 'Confirm last verified classroom attendance & teacher visual check', stage: 1 },
+  { stepKey: 'sweep_campus_zones', stepLabel: 'Sweep restrooms, library, nurse office, cafeteria & outdoor courtyard', stage: 2 },
+  { stepKey: 'contact_guardian', stepLabel: 'Call verified parent/guardian directly & confirm dismissal/pickup status', stage: 3 },
+  { stepKey: 'check_device_and_designated_gps', stepLabel: 'Review child device status & (if designated) run audited emergency GPS lookup', stage: 4 },
+  { stepKey: 'emergency_services_assessment', stepLabel: 'Assess immediate safety risk & contact local emergency services (911) if still unaccounted', stage: 5 },
+];
+
+function seedEmergencyChecklist(incidentId: string): void {
+  const ins = db.prepare(
+    `INSERT OR IGNORE INTO emergency_checklist_items (id, incident_id, step_key, step_label, stage, is_completed)
+     VALUES (?, ?, ?, ?, ?, 0)`
+  );
+  for (const step of DEFAULT_EMERGENCY_CHECKLIST) {
+    ins.run(`echk-${crypto.randomUUID().slice(0, 10)}`, incidentId, step.stepKey, step.stepLabel, step.stage);
+  }
+}
+
+function getEmergencyChecklist(incidentId: string): EmergencyChecklistItem[] {
+  const rows = db
+    .prepare('SELECT * FROM emergency_checklist_items WHERE incident_id = ? ORDER BY stage ASC, id ASC')
+    .all(incidentId) as any[];
+  return rows.map((r) => ({
+    id: r.id,
+    incidentId: r.incident_id,
+    stepKey: r.step_key,
+    stepLabel: r.step_label,
+    stage: Number(r.stage),
+    isCompleted: Boolean(r.is_completed),
+    completedById: r.completed_by_id ?? null,
+    completedByName: r.completed_by_name ?? null,
+    completedAt: r.completed_at ?? null,
+    notes: r.notes ?? null,
+  }));
+}
+
 function hydrateEmergencyIncidents(rows: any[]) {
   const getTimeline = db.prepare('SELECT * FROM emergency_timeline_events WHERE incident_id = ? ORDER BY created_at ASC');
   return rows.map((r) => ({
@@ -473,6 +527,8 @@ function hydrateEmergencyIncidents(rows: any[]) {
     closedAt: r.closed_at,
     closedById: r.closed_by_id,
     closureNotes: r.closure_notes,
+    childDeviceStatus: getLatestChildDeviceTelemetry(r.student_id),
+    checklist: getEmergencyChecklist(r.id),
     timeline: (getTimeline.all(r.id) as any[]).map((ev) => ({
       id: ev.id,
       incidentId: ev.incident_id,
@@ -1249,7 +1305,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     const nowMs = Date.now();
     const startedAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + safeWindow * 60000).toISOString();
-    const bleServiceUuid = `0000${crypto.randomBytes(2).toString('hex')}-0000-1000-8000-00805f9b34fb`;
+    const bleServiceUuid = BYB_BLE_SERVICE_UUID;
     const beaconToken = crypto.randomBytes(16).toString('hex');
     const fallbackCode = generateFallbackCode();
 
@@ -1274,6 +1330,14 @@ export function createSafetyAndEngagementRouter(): express.Router {
     );
 
     db.prepare('UPDATE teacher_devices SET last_seen_at = ? WHERE id = ?').run(startedAt, device.id);
+
+    const signedPacket = buildSignedBeaconPacket({
+      sessionId: id,
+      roomCode: cls.room_code,
+      beaconToken,
+      teacherDeviceSecret: device.secret_hmac,
+      expiresAt,
+    });
 
     appendTamperEvidentAudit({
       actorId: req.user!.sub,
@@ -1300,7 +1364,41 @@ export function createSafetyAndEngagementRouter(): express.Router {
         startedAt,
         expiresAt,
       },
+      signedPacket,
     });
+  });
+
+  // Dedicated Teacher BLE Service endpoints: GATT spec, beacon rotation, and device heartbeat
+  router.get('/api/proximity/ble-spec', requireAuth, (req: AuthedRequest, res) => {
+    res.json(getTeacherBleSpec(req.user!.schoolId));
+  });
+
+  router.post('/api/proximity/teacher/devices/:id/heartbeat', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const out = recordTeacherDeviceHeartbeat({
+      deviceId: String(req.params.id || ''),
+      actorId: req.user!.sub,
+      actorRole: req.user!.role,
+      schoolId: req.user!.schoolId,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.json(out);
+  });
+
+  router.post('/api/proximity/sessions/:id/rotate-beacon', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const out = rotateProximitySessionBeacon({
+      sessionId: String(req.params.id || ''),
+      actorId: req.user!.sub,
+      actorRole: req.user!.role,
+      schoolId: req.user!.schoolId,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.json(out);
   });
 
   router.post('/api/proximity/sessions/:id/close', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
@@ -1758,6 +1856,13 @@ export function createSafetyAndEngagementRouter(): express.Router {
         )
         .all(l.student_id);
 
+      const deviceTelemetry = getLatestChildDeviceTelemetry(l.student_id);
+      const consentLedger = listConsentLedger(l.student_id, gid);
+      const safeZones = listGuardianSafeZones(gid, l.student_id, {
+        latitude: location.latitude,
+        longitude: location.longitude,
+      });
+
       return {
         studentId: l.student_id,
         studentName: l.student_name,
@@ -1775,12 +1880,15 @@ export function createSafetyAndEngagementRouter(): express.Router {
           updatedAt: l.updated_at ?? new Date().toISOString(),
         },
         location,
+        deviceTelemetry,
+        consentLedger,
+        safeZones,
         recentAccessLogs,
         recentProximityAttendance,
       };
     });
 
-    res.json({ children });
+    res.json({ children, schemaSummary: getGpsSchemaSummary(req.user!.schoolId) });
   });
 
   router.put('/api/location/parent/settings/:studentId', requireAuth, requireRole('parent'), (req: AuthedRequest, res) => {
@@ -1857,6 +1965,15 @@ export function createSafetyAndEngagementRouter(): express.Router {
       now
     );
 
+    recordConsentLedgerEvent({
+      guardianId: gid,
+      studentId,
+      schoolId: req.user!.schoolId,
+      action: enableSharing ? 'GRANTED' : 'REVOKED',
+      retentionHours: safeRetention,
+      childNotifiedAt: now,
+    });
+
     appendTamperEvidentAudit({
       actorId: gid,
       actorRole: 'parent',
@@ -1882,6 +1999,14 @@ export function createSafetyAndEngagementRouter(): express.Router {
       return;
     }
     const info = db.prepare('DELETE FROM device_location_records WHERE student_id = ?').run(studentId);
+    recordConsentLedgerEvent({
+      guardianId: gid,
+      studentId,
+      schoolId: req.user!.schoolId,
+      action: 'HISTORY_PURGED',
+      retentionHours: 0,
+      childNotifiedAt: null,
+    });
     appendTamperEvidentAudit({
       actorId: gid,
       actorRole: 'parent',
@@ -1892,6 +2017,127 @@ export function createSafetyAndEngagementRouter(): express.Router {
       resultSummary: `Deleted ${info.changes} encrypted location record(s)`,
     });
     res.json({ ok: true, deletedCount: Number(info.changes || 0) });
+  });
+
+  // GPS Schema v6 endpoints: schema summary, student device telemetry, guardian encrypted safe zones & consent ledger
+  router.get('/api/location/schema', requireAuth, (req: AuthedRequest, res) => {
+    res.json(getGpsSchemaSummary(req.user!.schoolId));
+  });
+
+  router.post('/api/location/student/device-status', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+    const { deviceLabel = 'Student Web Browser', platform = 'Web', gpsPermissionState = 'unknown', bleCapable = false, batteryLevel = null } = req.body ?? {};
+    const device = registerOrUpdateChildDevice({
+      studentId: req.user!.sub,
+      schoolId: req.user!.schoolId,
+      deviceLabel: String(deviceLabel),
+      platform: String(platform),
+      gpsPermissionState,
+      bleCapable: Boolean(bleCapable),
+      batteryLevel: typeof batteryLevel === 'number' ? batteryLevel : null,
+    });
+    res.json({ ok: true, device });
+  });
+
+  router.get('/api/location/parent/consent-ledger/:studentId', requireAuth, requireRole('parent'), (req: AuthedRequest, res) => {
+    const gid = req.user!.sub;
+    const studentId = String(req.params.studentId || '').trim();
+    const link = db
+      .prepare('SELECT id FROM guardian_relationships WHERE guardian_id = ? AND student_id = ? AND consent_verified = 1')
+      .get(gid, studentId);
+    if (!link) {
+      res.status(403).json({ error: 'Not authorized for this student account.' });
+      return;
+    }
+    res.json({ entries: listConsentLedger(studentId, gid) });
+  });
+
+  router.get('/api/location/parent/safe-zones/:studentId', requireAuth, requireRole('parent'), (req: AuthedRequest, res) => {
+    const gid = req.user!.sub;
+    const studentId = String(req.params.studentId || '').trim();
+    const link = db
+      .prepare('SELECT id FROM guardian_relationships WHERE guardian_id = ? AND student_id = ? AND consent_verified = 1')
+      .get(gid, studentId);
+    if (!link) {
+      res.status(403).json({ error: 'Not authorized for this student account.' });
+      return;
+    }
+    res.json({ safeZones: listGuardianSafeZones(gid, studentId) });
+  });
+
+  router.post('/api/location/parent/safe-zones/:studentId', requireAuth, requireRole('parent'), (req: AuthedRequest, res) => {
+    const gid = req.user!.sub;
+    const studentId = String(req.params.studentId || '').trim();
+    const link = db
+      .prepare('SELECT id FROM guardian_relationships WHERE guardian_id = ? AND student_id = ? AND consent_verified = 1')
+      .get(gid, studentId);
+    if (!link) {
+      res.status(403).json({ error: 'Not authorized for this student account.' });
+      return;
+    }
+    if (!verifySensitiveStepUp(gid, req.body)) {
+      res.status(401).json({
+        error: 'Strong password confirmation (step-up authentication) is required to configure private family safe zones.',
+        requiresStepUp: true,
+      });
+      return;
+    }
+    const { zoneName, latitude, longitude, radiusMeters = 150, alertOnExit = false } = req.body ?? {};
+    if (
+      typeof zoneName !== 'string' ||
+      zoneName.trim().length < 2 ||
+      typeof latitude !== 'number' ||
+      typeof longitude !== 'number' ||
+      Number.isNaN(latitude) ||
+      Number.isNaN(longitude) ||
+      latitude < -90 ||
+      latitude > 90 ||
+      longitude < -180 ||
+      longitude > 180
+    ) {
+      res.status(400).json({ error: 'Valid zone name and GPS coordinates (latitude/longitude) are required.' });
+      return;
+    }
+    const zone = createEncryptedSafeZone({
+      guardianId: gid,
+      studentId,
+      zoneName: zoneName.trim(),
+      latitude,
+      longitude,
+      radiusMeters: Number(radiusMeters) || 150,
+      alertOnExit: Boolean(alertOnExit),
+    });
+    appendTamperEvidentAudit({
+      actorId: gid,
+      actorRole: 'parent',
+      schoolId: req.user!.schoolId,
+      action: 'GUARDIAN_SAFE_ZONE_CREATED',
+      resourceType: 'guardian_safe_zone',
+      resourceId: zone.id,
+      resultSummary: `Encrypted safe zone "${zone.zoneName}" (${zone.radiusMeters}m radius)`,
+    });
+    res.status(201).json({ ok: true, zone });
+  });
+
+  router.delete('/api/location/parent/safe-zones/:zoneId', requireAuth, requireRole('parent'), (req: AuthedRequest, res) => {
+    const gid = req.user!.sub;
+    const zoneId = String(req.params.zoneId || '').trim();
+    const info = db
+      .prepare('DELETE FROM guardian_safe_zones WHERE id = ? AND guardian_id = ?')
+      .run(zoneId, gid);
+    if (!info.changes) {
+      res.status(404).json({ error: 'Safe zone not found for your guardian account.' });
+      return;
+    }
+    appendTamperEvidentAudit({
+      actorId: gid,
+      actorRole: 'parent',
+      schoolId: req.user!.schoolId,
+      action: 'GUARDIAN_SAFE_ZONE_DELETED',
+      resourceType: 'guardian_safe_zone',
+      resourceId: zoneId,
+      resultSummary: 'Removed private guardian safe zone',
+    });
+    res.json({ ok: true });
   });
 
   router.get('/api/location/student/status', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
@@ -1947,6 +2193,16 @@ export function createSafetyAndEngagementRouter(): express.Router {
       `INSERT INTO device_location_records (id, student_id, school_id, encrypted_payload, iv, auth_tag, accuracy_meters, battery_level, source_type, captured_at, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(id, sid, schoolId, encrypted.encryptedPayload, encrypted.iv, encrypted.authTag, safeAccuracy, safeBattery, safeSource, capturedAt, expiresAt);
+
+    registerOrUpdateChildDevice({
+      studentId: sid,
+      schoolId,
+      deviceLabel: typeof req.body?.deviceLabel === 'string' && req.body.deviceLabel.trim() ? req.body.deviceLabel : 'Student Web Browser',
+      platform: typeof req.body?.platform === 'string' && req.body.platform.trim() ? req.body.platform : 'Web',
+      gpsPermissionState: 'granted',
+      bleCapable: Boolean(req.body?.bleCapable),
+      batteryLevel: safeBattery,
+    });
 
     appendTamperEvidentAudit({
       actorId: sid,
@@ -2062,6 +2318,8 @@ export function createSafetyAndEngagementRouter(): express.Router {
       now
     );
 
+    seedEmergencyChecklist(id);
+
     db.prepare(
       `INSERT INTO emergency_timeline_events (id, incident_id, actor_id, actor_name, actor_role, event_type, summary, details_json, created_at)
        VALUES (?, ?, ?, ?, ?, 'INCIDENT_ACTIVATED', ?, ?, ?)`
@@ -2071,7 +2329,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       uid,
       reporter.display_name,
       req.user!.role,
-      `Emergency unaccounted-child incident activated for ${student.display_name}. Last confirmed classroom: ${lastAtt.classroom || 'None recorded today'}. Contact emergency services immediately if imminent danger is suspected.`,
+      `Emergency unaccounted-child incident activated for ${student.display_name}. Last confirmed classroom: ${lastAtt.classroom || 'None recorded today'}. 5-stage safeguarding checklist initialized. Contact emergency services immediately if imminent danger is suspected.`,
       JSON.stringify({ severity: safeSeverity, accessExpiresAt }),
       now
     );
@@ -2609,6 +2867,209 @@ export function createSafetyAndEngagementRouter(): express.Router {
     });
 
     res.json({ ok: true });
+  });
+
+  // Guided Emergency Workflow endpoints: Checklist toggle, Designated Window Extension, Responder Handoff Report
+  router.patch('/api/emergency/incidents/:id/checklist/:itemId', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const uid = req.user!.sub;
+    const schoolId = req.user!.schoolId;
+    const inc = db
+      .prepare('SELECT * FROM emergency_incidents WHERE id = ? AND school_id = ?')
+      .get(req.params.id, schoolId) as any;
+    if (!inc) {
+      res.status(404).json({ error: 'Emergency incident not found in your school.' });
+      return;
+    }
+    if (inc.status === 'CLOSED') {
+      res.status(400).json({ error: 'Cannot modify checklist on a closed emergency incident.' });
+      return;
+    }
+    const item = db
+      .prepare('SELECT * FROM emergency_checklist_items WHERE id = ? AND incident_id = ?')
+      .get(req.params.itemId, inc.id) as any;
+    if (!item) {
+      res.status(404).json({ error: 'Emergency checklist step not found.' });
+      return;
+    }
+    const actor = db.prepare('SELECT display_name FROM users WHERE id = ?').get(uid) as { display_name: string };
+    const nextCompleted = req.body?.isCompleted !== undefined ? Boolean(req.body.isCompleted) : !Boolean(item.is_completed);
+    const safeNotes = typeof req.body?.notes === 'string' && req.body.notes.trim() ? req.body.notes.trim().slice(0, 300) : item.notes;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE emergency_checklist_items
+       SET is_completed = ?, completed_by_id = ?, completed_by_name = ?, completed_at = ?, notes = ?
+       WHERE id = ?`
+    ).run(nextCompleted ? 1 : 0, nextCompleted ? uid : null, nextCompleted ? actor.display_name : null, nextCompleted ? now : null, safeNotes ?? null, item.id);
+
+    db.prepare(
+      `INSERT INTO emergency_timeline_events (id, incident_id, actor_id, actor_name, actor_role, event_type, summary, created_at)
+       VALUES (?, ?, ?, ?, ?, 'CHECKLIST_UPDATED', ?, ?)`
+    ).run(
+      `etev-${crypto.randomUUID().slice(0, 10)}`,
+      inc.id,
+      uid,
+      actor.display_name,
+      req.user!.role,
+      `${nextCompleted ? 'Completed' : 'Reopened'} Stage ${item.stage}: ${item.step_label}${safeNotes ? ` (${safeNotes})` : ''}`,
+      now
+    );
+
+    appendTamperEvidentAudit({
+      actorId: uid,
+      actorRole: req.user!.role,
+      schoolId,
+      action: 'EMERGENCY_CHECKLIST_UPDATED',
+      resourceType: 'emergency_incident',
+      resourceId: inc.id,
+      reason: safeNotes ?? item.step_key,
+      resultSummary: `${item.step_key}=${nextCompleted}`,
+    });
+
+    res.json({ ok: true, checklist: getEmergencyChecklist(inc.id) });
+  });
+
+  router.post('/api/emergency/incidents/:id/extend-window', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const uid = req.user!.sub;
+    const schoolId = req.user!.schoolId;
+    const inc = db
+      .prepare('SELECT * FROM emergency_incidents WHERE id = ? AND school_id = ?')
+      .get(req.params.id, schoolId) as any;
+    if (!inc) {
+      res.status(404).json({ error: 'Emergency incident not found in your school.' });
+      return;
+    }
+    if (inc.status === 'CLOSED') {
+      res.status(400).json({ error: 'Cannot extend access window on a closed incident.' });
+      return;
+    }
+    const designation = db
+      .prepare('SELECT * FROM safeguarding_designations WHERE user_id = ? AND school_id = ? AND active = 1 AND can_view_emergency_gps = 1')
+      .get(uid, schoolId) as any;
+    if (!designation) {
+      res.status(403).json({ error: 'Only explicitly designated safeguarding personnel may extend an emergency access window.' });
+      return;
+    }
+    const { reason, extendMinutes = 30 } = req.body ?? {};
+    if (typeof reason !== 'string' || reason.trim().length < 5) {
+      res.status(400).json({ error: 'Documented safeguarding justification (min 5 characters) is required.' });
+      return;
+    }
+    if (!verifySensitiveStepUp(uid, req.body)) {
+      res.status(401).json({ error: 'Step-up password confirmation is required to extend the emergency access window.', requiresStepUp: true });
+      return;
+    }
+    const safeExt = Math.max(15, Math.min(60, Number(extendMinutes) || 30));
+    const baseMs = Math.max(Date.now(), Date.parse(inc.access_expires_at) || Date.now());
+    const nextExpiry = new Date(baseMs + safeExt * 60000).toISOString();
+    const now = new Date().toISOString();
+    const actor = db.prepare('SELECT display_name FROM users WHERE id = ?').get(uid) as { display_name: string };
+
+    db.prepare('UPDATE emergency_incidents SET access_expires_at = ? WHERE id = ?').run(nextExpiry, inc.id);
+    db.prepare(
+      `INSERT INTO emergency_timeline_events (id, incident_id, actor_id, actor_name, actor_role, event_type, summary, created_at)
+       VALUES (?, ?, ?, ?, ?, 'ACCESS_WINDOW_EXTENDED', ?, ?)`
+    ).run(
+      `etev-${crypto.randomUUID().slice(0, 10)}`,
+      inc.id,
+      uid,
+      actor.display_name,
+      designation.role_title,
+      `Extended temporary emergency recovery window by ${safeExt} minutes (new expiry: ${nextExpiry}). Reason: ${reason.trim().slice(0, 180)}`,
+      now
+    );
+
+    appendTamperEvidentAudit({
+      actorId: uid,
+      actorRole: req.user!.role,
+      schoolId,
+      action: 'EMERGENCY_WINDOW_EXTENDED',
+      resourceType: 'emergency_incident',
+      resourceId: inc.id,
+      reason: reason.trim().slice(0, 240),
+      resultSummary: `Extended +${safeExt}m to ${nextExpiry}`,
+    });
+
+    res.json({ ok: true, accessExpiresAt: nextExpiry });
+  });
+
+  router.get('/api/emergency/incidents/:id/handoff-report', requireAuth, requireRole('teacher', 'admin', 'parent'), (req: AuthedRequest, res) => {
+    const uid = req.user!.sub;
+    const role = req.user!.role;
+    const schoolId = req.user!.schoolId;
+    const inc = db
+      .prepare(
+        `SELECT ei.*, stu.display_name as student_name, sp.grade as student_grade, rep.display_name as reported_by_name, sc.name as school_name
+         FROM emergency_incidents ei
+         JOIN users stu ON stu.id = ei.student_id
+         LEFT JOIN student_profiles sp ON sp.student_id = stu.id
+         JOIN users rep ON rep.id = ei.reported_by_id
+         JOIN schools sc ON sc.id = ei.school_id
+         WHERE ei.id = ? AND ei.school_id = ?`
+      )
+      .get(req.params.id, schoolId) as any;
+
+    if (!inc) {
+      res.status(404).json({ error: 'Emergency incident not found.' });
+      return;
+    }
+    if (role === 'parent') {
+      const link = db
+        .prepare('SELECT 1 FROM guardian_relationships WHERE guardian_id = ? AND student_id = ? AND consent_verified = 1')
+        .get(uid, inc.student_id);
+      if (!link) {
+        res.status(403).json({ error: 'Not authorized to view this incident report.' });
+        return;
+      }
+    }
+
+    const hydrated = hydrateEmergencyIncidents([inc])[0];
+    const checklist = hydrated.checklist || [];
+    const guardianCount = (
+      db.prepare('SELECT COUNT(*) as c FROM guardian_relationships WHERE student_id = ? AND consent_verified = 1').get(inc.student_id) as { c: number }
+    ).c;
+
+    // Fail-closed: handoff report NEVER leaks raw GPS coordinates directly without a designated step-up lookup
+    const report: EmergencyHandoffReport = {
+      generatedAt: new Date().toISOString(),
+      incidentId: inc.id,
+      schoolName: inc.school_name,
+      studentName: inc.student_name,
+      studentGrade: inc.student_grade || 'Not specified',
+      status: inc.status,
+      severity: inc.severity,
+      reportedBy: `${inc.reported_by_name} (${inc.reported_by_role})`,
+      reportedAt: inc.created_at,
+      reason: inc.reason,
+      lastConfirmedClassroom: inc.last_confirmed_classroom,
+      lastVerifiedAttendanceAt: inc.last_verified_attendance_at,
+      lastVerifiedMethod: inc.last_verified_method,
+      deviceTelemetry: hydrated.childDeviceStatus ?? null,
+      checklistSummary: {
+        completed: checklist.filter((c: EmergencyChecklistItem) => c.isCompleted).length,
+        total: checklist.length,
+        items: checklist,
+      },
+      timelineCount: hydrated.timeline.length,
+      timeline: hydrated.timeline,
+      guardianNotifiedCount: Number(guardianCount),
+      locationAccessPolicyNote:
+        'Raw GPS coordinates are intentionally omitted from general handoff summaries. Only explicitly designated safeguarding personnel with step-up password authentication may execute an audited emergency GPS lookup while an incident is active.',
+      emergencyServicesGuidance:
+        'Contact local emergency services (911) immediately if the child remains unaccounted for or any safety risk is suspected.',
+    };
+
+    appendTamperEvidentAudit({
+      actorId: uid,
+      actorRole: role,
+      schoolId,
+      action: 'EMERGENCY_HANDOFF_REPORT_GENERATED',
+      resourceType: 'emergency_incident',
+      resourceId: inc.id,
+      resultSummary: `Generated responder handoff report (checklist ${report.checklistSummary.completed}/${report.checklistSummary.total})`,
+    });
+
+    res.json({ report });
   });
 
   return router;

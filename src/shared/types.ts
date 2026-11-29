@@ -886,6 +886,109 @@ export interface EmergencyIncident {
   closedById?: string | null;
   closureNotes?: string | null;
   timeline: EmergencyTimelineEvent[];
+  checklist?: EmergencyChecklistItem[];
+  childDeviceStatus?: ChildDeviceTelemetry | null;
+}
+
+export interface EmergencyChecklistItem {
+  id: string;
+  incidentId: string;
+  stepKey: string;
+  stepLabel: string;
+  stage: number;
+  isCompleted: boolean;
+  completedById: string | null;
+  completedByName: string | null;
+  completedAt: string | null;
+  notes: string | null;
+}
+
+export interface EmergencyHandoffReport {
+  generatedAt: string;
+  incidentId: string;
+  schoolName: string;
+  studentName: string;
+  studentGrade: string;
+  status: string;
+  severity: string;
+  reportedBy: string;
+  reportedAt: string;
+  reason: string;
+  lastConfirmedClassroom: string | null;
+  lastVerifiedAttendanceAt: string | null;
+  lastVerifiedMethod: string | null;
+  deviceTelemetry: ChildDeviceTelemetry | null;
+  checklistSummary: { completed: number; total: number; items: EmergencyChecklistItem[] };
+  timelineCount: number;
+  timeline: EmergencyTimelineEvent[];
+  guardianNotifiedCount: number;
+  locationAccessPolicyNote: string;
+  emergencyServicesGuidance: string;
+}
+
+export interface TeacherBleSpec {
+  protocolVersion: string;
+  serviceUuid: string;
+  beaconTokenCharacteristicUuid: string;
+  sessionMetaCharacteristicUuid: string;
+  defaultRssiThresholdDbm: number;
+  defaultWindowMins: number;
+  recommendedRotationMins: number;
+  browserSupportNote: string;
+}
+
+export interface BleCapabilities {
+  webBluetoothSupported: boolean;
+  bluetoothAdapterAvailable: boolean;
+  peripheralAdvertisingSupported: boolean;
+  platformNote: string;
+}
+
+export interface ChildDeviceTelemetry {
+  id: string;
+  studentId: string;
+  deviceLabel: string;
+  platform: string;
+  gpsPermissionState: 'unknown' | 'prompt' | 'granted' | 'denied' | 'unavailable';
+  bleCapable: boolean;
+  lastBatteryLevel: number | null;
+  lastSeenAt: string;
+  isActive: boolean;
+}
+
+export interface LocationConsentLedgerEntry {
+  id: string;
+  guardianId: string;
+  guardianName?: string;
+  studentId: string;
+  action: 'GRANTED' | 'REVOKED' | 'RETENTION_UPDATED' | 'HISTORY_PURGED';
+  retentionHours: number;
+  childNotifiedAt: string | null;
+  createdAt: string;
+}
+
+export interface GuardianSafeZone {
+  id: string;
+  guardianId: string;
+  studentId: string;
+  zoneName: string;
+  latitude: number;
+  longitude: number;
+  radiusMeters: number;
+  alertOnExit: boolean;
+  isActive: boolean;
+  distanceMeters?: number | null;
+  isChildInside?: boolean | null;
+  createdAt: string;
+}
+
+export interface GpsSchemaSummary {
+  schemaVersion: number;
+  encryptionAlgorithm: string;
+  encryptionKeySource: 'env' | 'ephemeral';
+  tables: Array<{ name: string; purpose: string; rowCount: number; encryptedAtRest: boolean }>;
+  defaultRetentionHours: number;
+  zeroFakeCoordinatesEnforced: boolean;
 }
 
 export interface TamperEvidentAuditRecord {

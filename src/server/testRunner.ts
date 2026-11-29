@@ -9,6 +9,8 @@ import {
   hashProximityNonce,
   verifyTamperEvidentAuditChain,
 } from './safetySecurity.ts';
+import { getGpsSchemaSummary } from './gpsSchema.ts';
+import { getTeacherBleSpec } from './teacherBleService.ts';
 import { ACADEMY_LOCATIONS, FLAWS_OR_ERRORS, FIXES_OR_CORRECTIONS, BRANCHING_SCENARIOS } from '../shared/curriculum.ts';
 import type { AcceptanceTestResult } from '../shared/types.ts';
 
@@ -603,6 +605,36 @@ export function runFullAcceptanceTestSuite(actor: string): {
     };
   });
 
+  record('ACC-56', 'acceptance', 'Teacher BLE Service', 'Teacher BLE Service provides canonical GATT UUID specification and RSSI policy thresholds.', 'getTeacherBleSpec() returns BYB-BLE-GATT-1.0 UUIDs and valid RSSI threshold.', () => {
+    const spec = getTeacherBleSpec('school-horizon');
+    const ok = Boolean(spec.serviceUuid && spec.beaconTokenCharacteristicUuid && spec.defaultRssiThresholdDbm <= -40);
+    return {
+      status: ok ? 'PASS' : 'FAIL',
+      actual: `Protocol ${spec.protocolVersion}, service=${spec.serviceUuid}, RSSI=${spec.defaultRssiThresholdDbm} dBm.`,
+      evidence: 'teacherBleService.ts GATT specification check.',
+    };
+  });
+
+  record('ACC-57', 'acceptance', 'GPS Schema v6', 'GPS Schema v6 tables (child_devices, location_consent_ledger, guardian_safe_zones) and encryption policy are initialized.', 'getGpsSchemaSummary() reports schemaVersion 6, AES-256-GCM, and 6 GPS/safeguarding tables.', () => {
+    const summary = getGpsSchemaSummary('school-horizon');
+    const ok = summary.schemaVersion === 6 && summary.encryptionAlgorithm === 'AES-256-GCM' && summary.tables.length === 6 && summary.zeroFakeCoordinatesEnforced;
+    return {
+      status: ok ? 'PASS' : 'FAIL',
+      actual: `GPS Schema v${summary.schemaVersion}, ${summary.tables.length} tables verified, zeroFakeCoordinatesEnforced=${summary.zeroFakeCoordinatesEnforced}.`,
+      evidence: 'SQLite Migration v6 + gpsSchema.ts live verification.',
+    };
+  });
+
+  record('ACC-58', 'acceptance', 'Emergency Workflow', 'Emergency workflow checklist schema (emergency_checklist_items) is initialized with incident foreign key and stage ordering.', 'PRAGMA table_info(emergency_checklist_items) includes incident_id, step_key, stage, is_completed.', () => {
+    const cols = db.prepare('PRAGMA table_info(emergency_checklist_items)').all() as Array<{ name: string }>;
+    const ok = cols.some((c) => c.name === 'incident_id') && cols.some((c) => c.name === 'step_key') && cols.some((c) => c.name === 'stage');
+    return {
+      status: ok ? 'PASS' : 'FAIL',
+      actual: `emergency_checklist_items columns: ${cols.map((c) => c.name).join(', ')}.`,
+      evidence: 'SQLite PRAGMA table_info(emergency_checklist_items).',
+    };
+  });
+
   // --- SECTION 29.12: 16 REPORTING ACCEPTANCE TESTS ---
   record('REP-01', 'reporting', 'Inventory', 'Every major feature appears in feature_inventory.', 'At least 25 major features tracked.', () => {
     const c = (db.prepare('SELECT COUNT(*) as c FROM feature_inventory').get() as { c: number }).c;
@@ -742,9 +774,9 @@ export function runFullAcceptanceTestSuite(actor: string): {
     'feat-badges': ['ACC-47'],
     'feat-affirmations': ['ACC-48'],
     'feat-smart-search': ['ACC-49'],
-    'feat-proximity-attendance': ['ACC-50', 'ACC-55'],
-    'feat-parent-gps': ['ACC-51', 'ACC-52', 'ACC-55'],
-    'feat-emergency-recovery': ['ACC-53', 'ACC-54', 'ACC-55'],
+    'feat-proximity-attendance': ['ACC-50', 'ACC-55', 'ACC-56'],
+    'feat-parent-gps': ['ACC-51', 'ACC-52', 'ACC-55', 'ACC-57'],
+    'feat-emergency-recovery': ['ACC-53', 'ACC-54', 'ACC-55', 'ACC-58'],
   };
 
   const updFeat = db.prepare(

@@ -13,7 +13,18 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import type { ProximityAttendanceRecord, ProximitySession, TeacherDevice } from '../../shared/types';
+import {
+  inspectBleHardwareCapabilities,
+  probeTeacherBleDevice,
+  scanTeacherClassroomBeacon,
+} from '../services/teacherBleService';
+import type {
+  BleCapabilities,
+  ProximityAttendanceRecord,
+  ProximitySession,
+  TeacherBleSpec,
+  TeacherDevice,
+} from '../../shared/types';
 
 function makeClientNonce(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -55,9 +66,18 @@ export const TeacherProximityAttendancePanel: React.FC<{
   const [manualStatus, setManualStatus] = useState<'verified' | 'excused'>('verified');
   const [manualReason, setManualReason] = useState('');
   const [correctionReasons, setCorrectionReasons] = useState<Record<string, string>>({});
+  const [bleSpec, setBleSpec] = useState<TeacherBleSpec | null>(null);
+  const [bleCaps, setBleCaps] = useState<BleCapabilities | null>(null);
+  const [bleProbeMsg, setBleProbeMsg] = useState<string | null>(null);
 
   const loadOverview = async () => {
     try {
+      const [spec, caps] = await Promise.all([
+        apiFetch<TeacherBleSpec>('/api/proximity/ble-spec').catch(() => null),
+        inspectBleHardwareCapabilities(),
+      ]);
+      if (spec) setBleSpec(spec);
+      setBleCaps(caps);
       const res = await apiFetch<any>('/api/proximity/teacher/overview');
       setData(res);
       if (!selClassroomId && res.classrooms?.[0]?.id) setSelClassroomId(res.classrooms[0].id);
@@ -193,9 +213,23 @@ export const TeacherProximityAttendancePanel: React.FC<{
     <div className="space-y-5">
       <div className="p-4 rounded-2xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-xs text-blue-950 dark:text-blue-100 flex items-start gap-2.5">
         <Bluetooth className="w-4 h-4 shrink-0 mt-0.5 text-[#1D4ED8] dark:text-sky-300" />
-        <div>
-          <span className="font-bold">Privacy-First Classroom Proximity Attendance (No GPS Tracking):</span>{' '}
-          Routine classroom presence verifies against your registered classroom device via BLE where supported, or your rotating teacher-approved verification code when Bluetooth is unavailable. Weak BLE signals are flagged for teacher confirmation rather than treated as unquestionable proof. Excused absences never penalize student achievements.
+        <div className="space-y-1.5 flex-1">
+          <div>
+            <span className="font-bold">Privacy-First Classroom Proximity Attendance (No GPS Tracking):</span>{' '}
+            Routine classroom presence verifies against your registered classroom device via BLE where supported, or your rotating teacher-approved verification code when Bluetooth is unavailable. Weak BLE signals are flagged for teacher confirmation rather than treated as unquestionable proof. Excused absences never penalize student achievements.
+          </div>
+          {bleSpec && (
+            <div className="pt-1.5 border-t border-blue-200/70 dark:border-blue-800/70 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-slate-700 dark:text-sky-200/90">
+              <span>Protocol: {bleSpec.protocolVersion}</span>
+              <span>GATT Service UUID: {bleSpec.serviceUuid}</span>
+              <span>Token Char: {bleSpec.beaconTokenCharacteristicUuid.slice(0, 18)}…</span>
+              {bleCaps && (
+                <span>
+                  Browser BLE: {bleCaps.webBluetoothSupported ? (bleCaps.bluetoothAdapterAvailable ? 'CENTRAL READY' : 'ADAPTER OFF') : 'UNSUPPORTED'} · Peripheral Adv: NATIVE/CODE FALLBACK
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -307,12 +341,62 @@ export const TeacherProximityAttendancePanel: React.FC<{
               placeholder="Optional BLE Identifier (auto-generated if blank)"
               className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
             />
-            <button
-              type="submit"
-              className="w-full py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 min-h-[40px]"
-            >
-              <Plus className="w-3.5 h-3.5" /> Register Classroom Device
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="submit"
+                className="flex-1 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 min-h-[40px]"
+              >
+                <Plus className="w-3.5 h-3.5" /> Register Classroom Device
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await probeTeacherBleDevice();
+                  setBleProbeMsg(res.message);
+                  if (res.ok && res.deviceId) {
+                    if (!devLabel) setDevLabel(res.deviceName || 'Classroom BLE Device');
+                    setDevBleId(res.deviceId);
+                  }
+                }}
+                className="px-3 py-2 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-300 dark:border-sky-700 text-[#1D4ED8] dark:text-sky-300 text-xs font-semibold inline-flex items-center gap-1.5 min-h-[40px]"
+              >
+                <Bluetooth className="w-3.5 h-3.5" /> Probe BLE
+              </button>
+            </div>
+            {bleProbeMsg && (
+              <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/70 p-2 rounded-lg">
+                {bleProbeMsg}
+              </div>
+            )}
+            {data.devices.length > 0 && (
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                <div className="text-[11px] font-semibold text-slate-500">Registered Teacher BLE Devices ({data.devices.length})</div>
+                {data.devices.map((d) => (
+                  <div key={d.id} className="flex items-center justify-between gap-2 text-[11px]">
+                    <div className="truncate">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">{d.deviceLabel}</span>
+                      <span className="font-mono text-slate-500"> · {d.bleIdentifier}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setErr(null);
+                        try {
+                          const hb = await apiFetch<{ lastSeenAt: string }>(`/api/proximity/teacher/devices/${d.id}/heartbeat`, { method: 'POST' });
+                          setMsg(`BLE device heartbeat confirmed at ${hb.lastSeenAt.slice(11, 19)} UTC.`);
+                          await loadOverview();
+                        } catch (e2) {
+                          setErr(e2 instanceof Error ? e2.message : 'Unable to ping device heartbeat.');
+                        }
+                      }}
+                      className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-[10px] font-semibold shrink-0"
+                    >
+                      Ping Heartbeat
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </form>
 
           {/* Teacher-Approved Manual Check-In Fallback */}
@@ -422,13 +506,34 @@ export const TeacherProximityAttendancePanel: React.FC<{
                           {s.status.toUpperCase()} · {s.verifiedCount ?? 0} verified
                         </span>
                         {s.status === 'open' && (
-                          <button
-                            type="button"
-                            onClick={() => closeSession(s.id)}
-                            className="px-2.5 py-1 rounded-lg bg-slate-800 dark:bg-slate-700 text-white text-[11px] font-semibold min-h-[32px]"
-                          >
-                            Close Session
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setErr(null);
+                                try {
+                                  const rot = await apiFetch<{ fallbackCode: string; rotatedAt: string }>(
+                                    `/api/proximity/sessions/${s.id}/rotate-beacon`,
+                                    { method: 'POST' }
+                                  );
+                                  setMsg(`Rotated BLE beacon token & classroom code -> ${rot.fallbackCode} at ${rot.rotatedAt.slice(11, 19)} UTC.`);
+                                  await loadOverview();
+                                } catch (e2) {
+                                  setErr(e2 instanceof Error ? e2.message : 'Unable to rotate beacon.');
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-[11px] font-semibold min-h-[32px]"
+                            >
+                              Rotate Beacon
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => closeSession(s.id)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 dark:bg-slate-700 text-white text-[11px] font-semibold min-h-[32px]"
+                            >
+                              Close Session
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>
@@ -564,41 +669,23 @@ export const StudentProximityCheckInCard: React.FC<{
     setError(null);
     setFeedback(null);
     setBleStatus(null);
-    if (!webBluetoothSupported) {
-      setBleStatus(
-        'Bluetooth Low Energy (Web Bluetooth API) is unavailable on this browser or device. Use the Teacher-Approved Classroom Code below instead—no fake signal will be generated.'
-      );
-      return;
-    }
     setBusyId(sess.id);
     try {
-      const bt = (navigator as any).bluetooth;
-      const available = typeof bt.getAvailability === 'function' ? await bt.getAvailability() : true;
-      if (!available) {
-        setBleStatus(
-          'Bluetooth adapter is turned off or unavailable on this device. Please turn on Bluetooth or use your teacher’s classroom verification code.'
-        );
+      const scan = await scanTeacherClassroomBeacon(sess);
+      if (scan.status !== 'detected') {
+        setBleStatus(scan.message);
         return;
       }
-      // Genuine Web Bluetooth device discovery prompt — never faked!
-      const device = await bt.requestDevice({
-        filters: [{ services: [sess.bleServiceUuid] }],
-      });
-      if (!device) {
-        setBleStatus('No authorized teacher classroom beacon was selected. Use the teacher-approved verification code.');
-        return;
-      }
-      // Standard Web Bluetooth in browsers may not expose live RSSI without experimental advertisements;
-      // if RSSI isn't exposed, mark conservative weak RSSI so teacher confirms visually rather than fabricating proof.
-      const measuredRssi = typeof (device as any).rssi === 'number' ? (device as any).rssi : sess.rssiThreshold - 5;
+      // If standard Web Bluetooth does not expose raw RSSI, use conservative weak RSSI so teacher confirms visually rather than fabricating proof.
+      const measuredRssi = typeof scan.rssiDbm === 'number' ? scan.rssiDbm : sess.rssiThreshold - 5;
       const res = await apiFetch<{ message: string }>(`/api/proximity/sessions/${sess.id}/checkin`, {
         method: 'POST',
         body: JSON.stringify({
           method: 'ble_proximity',
-          beaconToken: sess.beaconToken,
+          beaconToken: scan.beaconToken || sess.beaconToken,
           nonce: makeClientNonce(),
           rssiDbm: measuredRssi,
-          deviceNote: `Web Bluetooth matched ${device.name || 'Teacher Device'}`,
+          deviceNote: `Web Bluetooth matched ${scan.deviceName || 'Teacher Device'}`,
         }),
       });
       setFeedback(res.message);
@@ -606,13 +693,7 @@ export const StudentProximityCheckInCard: React.FC<{
       onVerified?.();
     } catch (e: any) {
       const msgText = e instanceof Error ? e.message : String(e);
-      if (/cancel|denied|NotFoundError/i.test(msgText)) {
-        setBleStatus(
-          'No matching teacher BLE beacon found nearby or Bluetooth permission was declined. Use your teacher’s classroom code below.'
-        );
-      } else {
-        setBleStatus(`Bluetooth scan could not complete (${msgText}). Use the teacher-approved classroom code below.`);
-      }
+      setBleStatus(`Bluetooth check-in could not complete (${msgText}). Use the teacher-approved classroom code below.`);
     } finally {
       setBusyId(null);
     }

@@ -9,7 +9,14 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import type { ChildLocationSnapshot, GuardianLocationSettings } from '../../shared/types';
+import type {
+  ChildDeviceTelemetry,
+  ChildLocationSnapshot,
+  GpsSchemaSummary,
+  GuardianLocationSettings,
+  GuardianSafeZone,
+  LocationConsentLedgerEntry,
+} from '../../shared/types';
 
 /* ============================================================================
  * PARENT & GUARDIAN GPS VISIBILITY PANEL (Consent, Step-Up Auth, Honest Status)
@@ -22,6 +29,9 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
       grade?: string;
       settings: GuardianLocationSettings;
       location: ChildLocationSnapshot;
+      deviceTelemetry?: ChildDeviceTelemetry | null;
+      consentLedger?: LocationConsentLedgerEntry[];
+      safeZones?: GuardianSafeZone[];
       recentAccessLogs: Array<{
         seq: number;
         id: string;
@@ -41,17 +51,20 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
       }>;
     }>
   >([]);
+  const [schemaSummary, setSchemaSummary] = useState<GpsSchemaSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [confirmPasswords, setConfirmPasswords] = useState<Record<string, string>>({});
   const [retentionDrafts, setRetentionDrafts] = useState<Record<string, number>>({});
+  const [zoneDrafts, setZoneDrafts] = useState<Record<string, { name: string; lat: string; lng: string; radius: string }>>({});
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const loadChildrenGps = async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<{ children: any[] }>('/api/location/parent/children');
+      const res = await apiFetch<{ children: any[]; schemaSummary?: GpsSchemaSummary }>('/api/location/parent/children');
       setChildren(res.children || []);
+      if (res.schemaSummary) setSchemaSummary(res.schemaSummary);
       const ret: Record<string, number> = {};
       for (const c of res.children || []) {
         ret[c.studentId] = c.settings.retentionHours;
@@ -149,6 +162,15 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
           <RefreshCw className="w-3.5 h-3.5" /> Refresh Status
         </button>
       </div>
+
+      {schemaSummary && (
+        <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
+          <span>GPS Schema v{schemaSummary.schemaVersion} ({schemaSummary.tables.length} tables)</span>
+          <span>At-Rest Cipher: {schemaSummary.encryptionAlgorithm}</span>
+          <span>Default Retention: {schemaSummary.defaultRetentionHours}h</span>
+          <span>Zero Fake Coordinates: ENFORCED</span>
+        </div>
+      )}
 
       {msg && (
         <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-700 text-xs font-medium text-emerald-800 dark:text-emerald-200">
@@ -339,6 +361,144 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
                 )}
               </div>
             </div>
+
+            {/* GPS Schema v6: Device Telemetry, Encrypted Safe Zones & Consent Ledger */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-3 border-t border-slate-200 dark:border-slate-700 text-xs">
+              <div className="space-y-2">
+                <div className="font-semibold text-slate-800 dark:text-slate-200">
+                  Private Family Safe Zones (AES-256-GCM Encrypted)
+                </div>
+                {ch.deviceTelemetry && (
+                  <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                    Device: {ch.deviceTelemetry.deviceLabel} · GPS Perm: {ch.deviceTelemetry.gpsPermissionState.toUpperCase()} · BLE: {ch.deviceTelemetry.bleCapable ? 'YES' : 'NO'}
+                    {ch.deviceTelemetry.lastBatteryLevel !== null ? ` · Battery: ${ch.deviceTelemetry.lastBatteryLevel}%` : ''}
+                  </div>
+                )}
+                {(ch.safeZones || []).length > 0 && (
+                  <div className="space-y-1.5">
+                    {(ch.safeZones || []).map((z) => (
+                      <div key={z.id} className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                        <div>
+                          <div className="font-semibold text-slate-800 dark:text-white">{z.zoneName} ({z.radiusMeters}m)</div>
+                          <div className="text-[11px] font-mono text-slate-500">
+                            {z.isChildInside === true
+                              ? `INSIDE (${z.distanceMeters}m from center)`
+                              : z.isChildInside === false
+                              ? `OUTSIDE (${z.distanceMeters}m away)`
+                              : 'Waiting for live child GPS fix'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiFetch(`/api/location/parent/safe-zones/${z.id}`, { method: 'DELETE' });
+                            setMsg(`Removed private safe zone "${z.zoneName}".`);
+                            await loadChildrenGps();
+                          }}
+                          className="text-[11px] text-rose-600 hover:underline font-semibold"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  <input
+                    type="text"
+                    placeholder="Zone (e.g. Home)"
+                    value={zoneDrafts[ch.studentId]?.name || ''}
+                    onChange={(e) =>
+                      setZoneDrafts((p) => ({
+                        ...p,
+                        [ch.studentId]: { ...(p[ch.studentId] || { name: '', lat: '', lng: '', radius: '150' }), name: e.target.value },
+                      }))
+                    }
+                    className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
+                  />
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="Latitude"
+                    value={zoneDrafts[ch.studentId]?.lat || ''}
+                    onChange={(e) =>
+                      setZoneDrafts((p) => ({
+                        ...p,
+                        [ch.studentId]: { ...(p[ch.studentId] || { name: '', lat: '', lng: '', radius: '150' }), lat: e.target.value },
+                      }))
+                    }
+                    className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
+                  />
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="Longitude"
+                    value={zoneDrafts[ch.studentId]?.lng || ''}
+                    onChange={(e) =>
+                      setZoneDrafts((p) => ({
+                        ...p,
+                        [ch.studentId]: { ...(p[ch.studentId] || { name: '', lat: '', lng: '', radius: '150' }), lng: e.target.value },
+                      }))
+                    }
+                    className="px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const d = zoneDrafts[ch.studentId];
+                      const pwd = confirmPasswords[ch.studentId] || '';
+                      if (!d?.name || !d.lat || !d.lng) {
+                        setErr('Enter safe zone name, latitude, and longitude.');
+                        return;
+                      }
+                      if (!pwd) {
+                        setErr('Enter your Guardian Step-Up Password above before creating an encrypted safe zone.');
+                        return;
+                      }
+                      setErr(null);
+                      try {
+                        await apiFetch(`/api/location/parent/safe-zones/${ch.studentId}`, {
+                          method: 'POST',
+                          body: JSON.stringify({
+                            zoneName: d.name,
+                            latitude: Number(d.lat),
+                            longitude: Number(d.lng),
+                            radiusMeters: Number(d.radius || 150),
+                            confirmPassword: pwd,
+                          }),
+                        });
+                        setZoneDrafts((p) => ({ ...p, [ch.studentId]: { name: '', lat: '', lng: '', radius: '150' } }));
+                        setMsg(`Saved encrypted private safe zone "${d.name}".`);
+                        await loadChildrenGps();
+                      } catch (e2) {
+                        setErr(e2 instanceof Error ? e2.message : 'Unable to add safe zone.');
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded bg-[#1D4ED8] text-white text-[11px] font-semibold"
+                  >
+                    + Add Zone
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="font-semibold text-slate-800 dark:text-slate-200">
+                  Consent Ledger (Immutable History)
+                </div>
+                {(ch.consentLedger || []).length === 0 ? (
+                  <p className="text-slate-500">No consent changes recorded yet.</p>
+                ) : (
+                  (ch.consentLedger || []).slice(0, 5).map((entry) => (
+                    <div key={entry.id} className="flex justify-between gap-2 text-slate-600 dark:text-slate-300">
+                      <span>
+                        <span className="font-mono font-semibold">{entry.action}</span> · Retention {entry.retentionHours}h
+                      </span>
+                      <span className="font-mono shrink-0">{entry.createdAt.replace('T', ' ').slice(0, 16)} UTC</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
           </div>
         );
       })}
@@ -366,6 +526,29 @@ export const StudentLocationTransparencyCard: React.FC = () => {
 
   useEffect(() => {
     loadStatus();
+    // Report honest browser permission & BLE capability telemetry (never captures GPS coordinates!)
+    (async () => {
+      try {
+        let permState: 'unknown' | 'prompt' | 'granted' | 'denied' | 'unavailable' =
+          typeof navigator !== 'undefined' && navigator.geolocation ? 'prompt' : 'unavailable';
+        if (typeof navigator !== 'undefined' && (navigator as any).permissions?.query) {
+          const p = await (navigator as any).permissions.query({ name: 'geolocation' as PermissionName });
+          if (p?.state === 'granted' || p?.state === 'denied' || p?.state === 'prompt') permState = p.state;
+        }
+        const bleCapable = typeof navigator !== 'undefined' && typeof (navigator as any).bluetooth !== 'undefined';
+        await apiFetch('/api/location/student/device-status', {
+          method: 'POST',
+          body: JSON.stringify({
+            deviceLabel: 'Student Web Browser',
+            platform: typeof navigator !== 'undefined' ? navigator.platform || 'Web' : 'Web',
+            gpsPermissionState: permState,
+            bleCapable,
+          }),
+        });
+      } catch {
+        // non-blocking telemetry
+      }
+    })();
   }, []);
 
   const shareCurrentBrowserLocation = async () => {

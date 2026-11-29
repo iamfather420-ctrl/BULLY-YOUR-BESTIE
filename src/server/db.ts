@@ -1240,6 +1240,79 @@ export function runMigrations(): void {
       now
     );
   }
+
+  // Migration v6: Dedicated GPS Schema Extensions (child_devices, location_consent_ledger, guardian_safe_zones)
+  // and Guided Emergency Safeguarding Workflow Checklist (emergency_checklist_items)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS child_devices (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      device_label TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      gps_permission_state TEXT NOT NULL DEFAULT 'unknown' CHECK(gps_permission_state IN ('unknown','prompt','granted','denied','unavailable')),
+      ble_capable INTEGER NOT NULL DEFAULT 0,
+      last_battery_level REAL,
+      last_seen_at TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_child_devices_student ON child_devices(student_id, last_seen_at DESC);
+
+    CREATE TABLE IF NOT EXISTS location_consent_ledger (
+      id TEXT PRIMARY KEY,
+      guardian_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      action TEXT NOT NULL CHECK(action IN ('GRANTED','REVOKED','RETENTION_UPDATED','HISTORY_PURGED')),
+      retention_hours INTEGER NOT NULL DEFAULT 24,
+      child_notified_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_consent_ledger_student ON location_consent_ledger(student_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS guardian_safe_zones (
+      id TEXT PRIMARY KEY,
+      guardian_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      zone_name TEXT NOT NULL,
+      encrypted_center TEXT NOT NULL,
+      iv TEXT NOT NULL,
+      auth_tag TEXT NOT NULL,
+      radius_meters INTEGER NOT NULL DEFAULT 150,
+      alert_on_exit INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_safe_zones_guardian_student ON guardian_safe_zones(guardian_id, student_id);
+
+    CREATE TABLE IF NOT EXISTS emergency_checklist_items (
+      id TEXT PRIMARY KEY,
+      incident_id TEXT NOT NULL REFERENCES emergency_incidents(id) ON DELETE CASCADE,
+      step_key TEXT NOT NULL,
+      step_label TEXT NOT NULL,
+      stage INTEGER NOT NULL DEFAULT 1,
+      is_completed INTEGER NOT NULL DEFAULT 0,
+      completed_by_id TEXT,
+      completed_by_name TEXT,
+      completed_at TEXT,
+      notes TEXT,
+      UNIQUE(incident_id, step_key)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_emergency_checklist_incident ON emergency_checklist_items(incident_id, stage ASC);
+  `);
+
+  const hasMig6 = db.prepare('SELECT 1 FROM schema_migrations WHERE version = 6').get();
+  if (!hasMig6) {
+    db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (6, ?, ?)').run(
+      'gps_schema_extensions_and_emergency_workflow_checklist',
+      new Date().toISOString()
+    );
+  }
 }
 
 export function logAudit(params: {
