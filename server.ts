@@ -1,0 +1,2856 @@
+import 'dotenv/config';
+import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createServer as createViteServer } from 'vite';
+import {
+  db,
+  DB_META,
+  logAudit,
+  logDevActivity,
+  createDatabaseBackup,
+  verifyDatabaseBackup,
+} from './src/server/db.ts';
+import {
+  hashPassword,
+  verifyPassword,
+  signSessionToken,
+  requireAuth,
+  requireRole,
+  type AuthedRequest,
+} from './src/server/auth.ts';
+import { generateMiraReply, getMiraAvailabilityStatus } from './src/server/mira.ts';
+import { runFullAcceptanceTestSuite } from './src/server/testRunner.ts';
+import { ACADEMY_LOCATIONS } from './src/shared/curriculum.ts';
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '1mb' }));
+
+// Production security headers (iframe-safe for preview & embedded school portals)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'geolocation=(), camera=()');
+  next();
+});
+
+// Lightweight in-memory rate limiter for auth & AI endpoints
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+function rateLimit(maxReqs: number, windowMs: number) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const key = `${req.path}:${req.ip || 'local'}`;
+    const now = Date.now();
+    const bucket = rateBuckets.get(key);
+    if (!bucket || now > bucket.resetAt) {
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    bucket.count += 1;
+    if (bucket.count > maxReqs) {
+      res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
+      return;
+    }
+    next();
+  };
+}
+
+function getUserPayload(userId: string) {
+  const row = db
+    .prepare(
+      `SELECT u.id, u.email, u.display_name, u.role, u.school_id, u.org_id, s.name as school_name,
+              sp.grade, sp.age_group, sp.weekly_credits, sp.accessibility_prefs_json,
+              vp.real_school_name
+       FROM users u
+       JOIN schools s ON s.id = u.school_id
+       LEFT JOIN student_profiles sp ON sp.student_id = u.id
+       LEFT JOIN student_vision_profiles vp ON vp.student_id = u.id
+       WHERE u.id = ? AND u.is_active = 1`
+    )
+    .get(userId) as
+    | {
+        id: string;
+        email: string;
+        display_name: string;
+        role: 'student' | 'teacher' | 'parent' | 'admin';
+        school_id: string;
+        org_id: string;
+        school_name: string;
+        grade?: string;
+        age_group?: string;
+        weekly_credits?: number;
+        accessibility_prefs_json?: string;
+        real_school_name?: string;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    id: row.id,
+    email: row.email,
+    displayName: row.display_name,
+    role: row.role,
+    schoolId: row.school_id,
+    schoolName: row.real_school_name?.trim() || row.school_name,
+    realSchoolName: row.real_school_name?.trim() || undefined,
+    orgId: row.org_id,
+    grade: row.grade,
+    ageGroup: row.age_group,
+    weeklyCredits: row.weekly_credits ?? 0,
+    accessibilityPrefs: row.accessibility_prefs_json ? JSON.parse(row.accessibility_prefs_json) : undefined,
+  };
+}
+
+// --- HEALTH ---
+app.get('/api/health', (_req, res) => {
+  try {
+    const ping = db.prepare('SELECT 1 as ok').get() as { ok: number };
+    res.json({
+      ok: ping.ok === 1,
+      database: 'connected',
+      mira: getMiraAvailabilityStatus(),
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    DB_META.queryErrors += 1;
+    res.status(503).json({ ok: false, database: 'error', error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// --- AUTHENTICATION ---
+app.post('/api/auth/login', (req, res) => {
+  const { email, password } = req.body ?? {};
+  if (typeof email !== 'string' || typeof password !== 'string') {
+    res.status(400).json({ error: 'Email and password are required.' });
+    return;
+  }
+  const user = db.prepare('SELECT id, email, password_hash, role, school_id, org_id, is_active FROM users WHERE lower(email) = lower(?)').get(email.trim()) as
+    | { id: string; email: string; password_hash: string; role: 'student' | 'teacher' | 'parent' | 'admin'; school_id: string; org_id: string; is_active: number }
+    | undefined;
+
+  if (!user || !user.is_active || !verifyPassword(password, user.password_hash)) {
+    DB_META.authFailures += 1;
+    res.status(401).json({ error: 'Invalid email or password.' });
+    return;
+  }
+  const token = signSessionToken({ sub: user.id, email: user.email, role: user.role, schoolId: user.school_id, orgId: user.org_id });
+  logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'LOGIN', resourceType: 'session', resourceId: user.id });
+  res.json({ token, user: getUserPayload(user.id) });
+});
+
+// Preview-friendly seeded account selector (issues genuine signed Bearer tokens for seeded demo roles)
+app.post('/api/auth/demo-login', (req, res) => {
+  const { userId } = req.body ?? {};
+  const allowedDemoIds = ['student-maya', 'student-leo', 'student-sam', 'teacher-brooks', 'parent-david', 'admin-owner'];
+  if (typeof userId !== 'string' || !allowedDemoIds.includes(userId)) {
+    res.status(400).json({ error: 'Invalid preview account selection.' });
+    return;
+  }
+  const user = db.prepare('SELECT id, email, role, school_id, org_id FROM users WHERE id = ? AND is_active = 1').get(userId) as
+    | { id: string; email: string; role: 'student' | 'teacher' | 'parent' | 'admin'; school_id: string; org_id: string }
+    | undefined;
+  if (!user) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+  const token = signSessionToken({ sub: user.id, email: user.email, role: user.role, schoolId: user.school_id, orgId: user.org_id });
+  logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'PREVIEW_LOGIN', resourceType: 'session', resourceId: user.id });
+  res.json({ token, user: getUserPayload(user.id) });
+});
+
+app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
+  const {
+    email,
+    password,
+    displayName,
+    role,
+    grade,
+    realSchoolName,
+    visionStatement,
+    initialAgenda,
+    guardianEmail,
+    guardianConsent,
+  } = req.body ?? {};
+  if (typeof email !== 'string' || typeof password !== 'string' || typeof displayName !== 'string' || password.length < 8) {
+    res.status(400).json({ error: 'Valid name, email, and password (at least 8 characters) are required.' });
+    return;
+  }
+  const safeRole: 'student' | 'teacher' | 'parent' = role === 'teacher' || role === 'parent' ? role : 'student';
+  if (safeRole === 'student' && !guardianConsent) {
+    res.status(400).json({ error: 'Parent or guardian consent acknowledgment is required for student onboarding.' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM users WHERE lower(email) = lower(?)').get(email.trim());
+  if (existing) {
+    res.status(409).json({ error: 'An account with that email already exists.' });
+    return;
+  }
+  const id = `${safeRole}-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  try {
+    db.prepare(
+      `INSERT INTO users (id, org_id, school_id, email, password_hash, display_name, role, is_active, created_at)
+       VALUES (?, 'org-horizon', 'school-horizon', ?, ?, ?, ?, 1, ?)`
+    ).run(id, email.trim().toLowerCase(), hashPassword(password), displayName.trim().slice(0, 80), safeRole, now);
+
+    if (safeRole === 'student') {
+      db.prepare(
+        `INSERT INTO student_profiles (student_id, grade, age_group, bio, privacy_level, weekly_credits, accessibility_prefs_json, updated_at)
+         VALUES (?, ?, '9-12', '', 'private', 10, ?, ?)`
+      ).run(
+        id,
+        typeof grade === 'string' && grade.trim() ? grade.trim().slice(0, 30) : 'Grade 5',
+        JSON.stringify({ textScale: 'md', darkMode: false, highContrast: false, reducedMotion: false, graphicsQuality: 'balanced', captionsEnabled: true, ttsEnabled: false, prefer2DWorlds: false }),
+        now
+      );
+      db.prepare(
+        `INSERT INTO student_vision_profiles (student_id, real_school_name, vision_statement, target_goals_json, updated_at)
+         VALUES (?, ?, ?, '[]', ?)`
+      ).run(
+        id,
+        typeof realSchoolName === 'string' ? realSchoolName.trim().slice(0, 120) : '',
+        typeof visionStatement === 'string' ? visionStatement.trim().slice(0, 400) : '',
+        now
+      );
+      db.prepare(`INSERT INTO avatar_customization (student_id, updated_at) VALUES (?, ?)`).run(id, now);
+      db.prepare(
+        `INSERT INTO digital_bedrooms (student_id, wall_color, floor_style, lighting_mode, privacy_mode, furniture_json, collectibles_json, updated_at)
+         VALUES (?, '#F4EFE6', 'oak', 'afternoon', 'private', ?, '[]', ?)`
+      ).run(
+        id,
+        JSON.stringify([
+          { id: 'init-bed', type: 'bed', label: 'Starter Cozy Bed', x: -2.2, y: 0, z: -2.0, rotationY: 0, color: '#1D4ED8' },
+          { id: 'init-desk', type: 'desk', label: 'Study Desk', x: 2.0, y: 0, z: -2.0, rotationY: 0, color: '#B45309' },
+        ]),
+        now
+      );
+
+      // Save student's own entered initial daily agenda right on sign-up
+      if (Array.isArray(initialAgenda) && initialAgenda.length > 0) {
+        const insertPeriod = db.prepare(
+          `INSERT INTO timetables (id, student_id, school_id, schedule_type, day_key, period_num, start_time, end_time, classroom_id, title, academy_location, custom_teacher, subject_tag, is_break, is_extracurricular)
+           VALUES (?, ?, 'school-horizon', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
+        );
+        initialAgenda.slice(0, 12).forEach((row: any, idx: number) => {
+          if (!row?.title || !row?.academyLocation) return;
+          insertPeriod.run(
+            `tt-${crypto.randomUUID().slice(0, 8)}`,
+            id,
+            ['weekday', 'ab_day', 'rotating', 'block', 'alternating_week'].includes(row.scheduleType) ? row.scheduleType : 'weekday',
+            String(row.dayKey || 'Mon-Fri').slice(0, 30),
+            Number(row.periodNum) || idx + 1,
+            String(row.startTime || '08:30').slice(0, 10),
+            String(row.endTime || '09:20').slice(0, 10),
+            String(row.title).trim().slice(0, 80),
+            String(row.academyLocation).trim().slice(0, 80),
+            row.teacherName ? String(row.teacherName).trim().slice(0, 60) : null,
+            row.subjectTag ? String(row.subjectTag).trim().slice(0, 40) : String(row.title).trim().slice(0, 40),
+            row.isBreak ? 1 : 0,
+            row.isExtracurricular ? 1 : 0
+          );
+        });
+      }
+
+      if (typeof guardianEmail === 'string' && guardianEmail.trim()) {
+        const gUser = db.prepare("SELECT id FROM users WHERE lower(email) = lower(?) AND role = 'parent'").get(guardianEmail.trim()) as { id: string } | undefined;
+        if (gUser) {
+          db.prepare(
+            `INSERT INTO guardian_relationships (id, guardian_id, student_id, relationship_type, consent_verified, created_at) VALUES (?, ?, ?, 'Guardian', 1, ?)`
+          ).run(`gr-${crypto.randomUUID().slice(0, 8)}`, gUser.id, id, now);
+        }
+      }
+      db.prepare(
+        `INSERT OR IGNORE INTO attendance_streaks (student_id, current_streak, longest_streak, total_checkins, total_xp, level, streak_badge)
+         VALUES (?, 0, 0, 0, 0, 1, 'Rising Bulldog')`
+      ).run(id);
+    }
+    const token = signSessionToken({ sub: id, email: email.trim().toLowerCase(), role: safeRole, schoolId: 'school-horizon', orgId: 'org-horizon' });
+    logAudit({ actorId: id, actorRole: safeRole, schoolId: 'school-horizon', action: 'REGISTER', resourceType: 'user', resourceId: id });
+    res.status(201).json({ token, user: getUserPayload(id) });
+  } catch (err) {
+    DB_META.queryErrors += 1;
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Registration failed.' });
+  }
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  const payload = getUserPayload(req.user!.sub);
+  if (!payload) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+  res.json({ user: payload });
+});
+
+function computeStreakBadge(streak: number, totalCheckins: number): string {
+  if (streak >= 14 || totalCheckins >= 30) return 'Bulldog Legend';
+  if (streak >= 7 || totalCheckins >= 15) return 'Campus Trailblazer';
+  if (streak >= 3 || totalCheckins >= 5) return 'Consistent Scholar';
+  return 'Rising Bulldog';
+}
+
+function getStudentAttendanceSummary(sid: string) {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  let row = db.prepare('SELECT * FROM attendance_streaks WHERE student_id = ?').get(sid) as any;
+  if (!row) {
+    db.prepare(
+      `INSERT OR IGNORE INTO attendance_streaks (student_id, current_streak, longest_streak, total_checkins, total_xp, level, streak_badge)
+       VALUES (?, 0, 0, 0, 0, 1, 'Rising Bulldog')`
+    ).run(sid);
+    row = db.prepare('SELECT * FROM attendance_streaks WHERE student_id = ?').get(sid) as any;
+  }
+  const todayLogs = db
+    .prepare('SELECT period_num FROM attendance_logs WHERE student_id = ? AND attendance_date = ?')
+    .all(sid, todayStr) as Array<{ period_num: number }>;
+  const totalXp = Number(row?.total_xp ?? 0);
+  const level = Math.floor(totalXp / 100) + 1;
+  return {
+    studentId: sid,
+    currentStreak: Number(row?.current_streak ?? 0),
+    longestStreak: Number(row?.longest_streak ?? 0),
+    totalCheckins: Number(row?.total_checkins ?? 0),
+    totalXp,
+    level,
+    nextLevelXp: level * 100,
+    xpIntoLevel: totalXp % 100,
+    lastCheckinDate: row?.last_checkin_date ?? null,
+    streakBadge: row?.streak_badge || computeStreakBadge(Number(row?.current_streak ?? 0), Number(row?.total_checkins ?? 0)),
+    todayDailyCheckedIn: todayLogs.some((l) => l.period_num === 0),
+    checkedPeriodNumsToday: todayLogs.map((l) => l.period_num),
+  };
+}
+
+function mapAttendanceLog(a: any) {
+  return {
+    id: a.id,
+    studentId: a.student_id,
+    schoolId: a.school_id,
+    timetableEntryId: a.timetable_entry_id,
+    attendanceDate: a.attendance_date,
+    periodNum: a.period_num,
+    classTitle: a.class_title,
+    academyLocation: a.academy_location,
+    status: a.status,
+    xpEarned: a.xp_earned,
+    moodNote: a.mood_note,
+    checkedInAt: a.checked_in_at,
+    verifiedBy: a.verified_by,
+  };
+}
+
+function mapSmartGoal(g: any) {
+  return {
+    id: g.id,
+    studentId: g.student_id,
+    title: g.title,
+    specificDetail: g.specific_detail,
+    measurableMetric: g.measurable_metric,
+    targetValue: Number(g.target_value),
+    currentValue: Number(g.current_value),
+    unitLabel: g.unit_label,
+    achievablePlan: g.achievable_plan,
+    relevantVision: g.relevant_vision,
+    targetDate: g.target_date,
+    category: g.category,
+    steps: JSON.parse(g.steps_json || '[]'),
+    status: g.status,
+    linkedLoopId: g.linked_loop_id,
+    xpReward: Number(g.xp_reward ?? 50),
+    createdAt: g.created_at,
+    updatedAt: g.updated_at,
+    completedAt: g.completed_at,
+  };
+}
+
+// --- STUDENT DASHBOARD & ACCESSIBILITY ---
+app.get('/api/student/dashboard', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const schoolId = req.user!.schoolId;
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  const timetable = db
+    .prepare(
+      `SELECT t.*, COALESCE(t.custom_teacher, u.display_name) as teacher_name
+       FROM timetables t
+       LEFT JOIN classrooms c ON c.id = t.classroom_id
+       LEFT JOIN users u ON u.id = c.teacher_id
+       WHERE t.student_id = ?
+       ORDER BY t.period_num ASC, t.start_time ASC`
+    )
+    .all(sid);
+
+  const exceptions = db
+    .prepare(
+      `SELECT * FROM schedule_exceptions
+       WHERE school_id = ? AND (target_student_id = ? OR target_classroom_id IN (SELECT classroom_id FROM enrollments WHERE student_id = ?) OR (target_student_id IS NULL AND target_classroom_id IS NULL))
+       ORDER BY exception_date DESC`
+    )
+    .all(schoolId, sid, sid);
+
+  const classes = db
+    .prepare(
+      `SELECT c.*, u.display_name as teacher_name
+       FROM classrooms c
+       JOIN enrollments e ON e.classroom_id = c.id
+       JOIN users u ON u.id = c.teacher_id
+       WHERE e.student_id = ? AND c.school_id = ?`
+    )
+    .all(sid, schoolId)
+    .map((c: any) => ({
+      id: c.id,
+      schoolId: c.school_id,
+      teacherId: c.teacher_id,
+      teacherName: c.teacher_name,
+      name: c.name,
+      subject: c.subject,
+      roomCode: c.room_code,
+      academyZone: c.academy_zone,
+      description: c.description,
+      materials: JSON.parse(c.materials_json || '[]'),
+    }));
+
+  const assignments = db
+    .prepare(
+      `SELECT a.*, c.name as classroom_name, u.display_name as teacher_name,
+              s.id as sub_id, s.content_text, s.worksheet_answers_json, s.attachment_name, s.status as sub_status, s.submitted_at, s.updated_at as sub_updated_at, s.version as sub_version,
+              f.id as fb_id, f.comment as fb_comment, f.grade_display, f.points_earned, f.rubric_notes, f.returned_at
+       FROM assignments a
+       JOIN classrooms c ON c.id = a.classroom_id
+       JOIN enrollments e ON e.classroom_id = a.classroom_id AND e.student_id = ?
+       JOIN users u ON u.id = a.teacher_id
+       LEFT JOIN submissions s ON s.assignment_id = a.id AND s.student_id = ?
+       LEFT JOIN feedback f ON f.submission_id = s.id
+       WHERE a.school_id = ?
+       ORDER BY a.due_date ASC`
+    )
+    .all(sid, sid, schoolId)
+    .map((a: any) => ({
+      id: a.id,
+      classroomId: a.classroom_id,
+      classroomName: a.classroom_name,
+      schoolId: a.school_id,
+      teacherId: a.teacher_id,
+      teacherName: a.teacher_name,
+      title: a.title,
+      instructions: a.instructions,
+      subject: a.subject,
+      worksheetQuestions: JSON.parse(a.worksheet_json || '[]'),
+      resources: JSON.parse(a.resources_json || '[]'),
+      dueDate: a.due_date,
+      paperOptional: Boolean(a.paper_optional),
+      maxPoints: a.max_points,
+      submission: a.sub_id
+        ? {
+            id: a.sub_id,
+            assignmentId: a.id,
+            studentId: sid,
+            contentText: a.content_text,
+            worksheetAnswers: JSON.parse(a.worksheet_answers_json || '{}'),
+            attachmentName: a.attachment_name,
+            status: a.sub_status,
+            submittedAt: a.submitted_at,
+            updatedAt: a.sub_updated_at,
+            version: a.sub_version,
+            feedback: a.fb_id
+              ? {
+                  id: a.fb_id,
+                  submissionId: a.sub_id,
+                  teacherId: a.teacher_id,
+                  teacherName: a.teacher_name,
+                  comment: a.fb_comment,
+                  gradeDisplay: a.grade_display,
+                  pointsEarned: a.points_earned,
+                  rubricNotes: a.rubric_notes,
+                  returnedAt: a.returned_at,
+                }
+              : null,
+          }
+        : null,
+    }));
+
+  const announcements = db
+    .prepare(
+      `SELECT a.*, u.display_name as author_name
+       FROM announcements a
+       JOIN users u ON u.id = a.author_id
+       WHERE a.school_id = ? AND (a.audience = 'school' OR a.classroom_id IN (SELECT classroom_id FROM enrollments WHERE student_id = ?))
+       ORDER BY a.created_at DESC LIMIT 12`
+    )
+    .all(schoolId, sid);
+
+  const achievements = db.prepare('SELECT * FROM achievements WHERE student_id = ? ORDER BY earned_at DESC').all(sid);
+  const growthRecords = db.prepare('SELECT * FROM growth_records WHERE student_id = ? ORDER BY documented_at DESC').all(sid);
+  const avatar = db.prepare('SELECT * FROM avatar_customization WHERE student_id = ?').get(sid) as any;
+  const goals = db
+    .prepare(
+      `SELECT g.*, cu.display_name as creator_name, pu.display_name as partner_name
+       FROM bestie_shared_goals g
+       JOIN users cu ON cu.id = g.creator_id
+       LEFT JOIN users pu ON pu.id = g.partner_id
+       WHERE g.creator_id = ? OR g.partner_id = ?
+       ORDER BY g.created_at DESC`
+    )
+    .all(sid, sid);
+
+  const visionRow = db.prepare('SELECT * FROM student_vision_profiles WHERE student_id = ?').get(sid) as any;
+  const loopRows = db
+    .prepare('SELECT * FROM student_loop_breakers WHERE student_id = ? ORDER BY status ASC, created_at DESC')
+    .all(sid) as any[];
+
+  res.json({
+    today: todayStr,
+    timetable: timetable.map((t: any) => ({
+      id: t.id,
+      studentId: t.student_id,
+      schoolId: t.school_id,
+      scheduleType: t.schedule_type,
+      dayKey: t.day_key,
+      periodNum: t.period_num,
+      startTime: t.start_time,
+      endTime: t.end_time,
+      classroomId: t.classroom_id,
+      title: t.title,
+      subjectTag: t.subject_tag || t.title,
+      academyLocation: t.academy_location,
+      teacherName: t.teacher_name,
+      isBreak: Boolean(t.is_break),
+      isExtracurricular: Boolean(t.is_extracurricular),
+    })),
+    exceptions: exceptions.map((e: any) => ({
+      id: e.id,
+      schoolId: e.school_id,
+      targetStudentId: e.target_student_id,
+      targetClassroomId: e.target_classroom_id,
+      exceptionDate: e.exception_date,
+      exceptionType: e.exception_type,
+      title: e.title,
+      notes: e.notes,
+      newLocation: e.new_location,
+      substituteTeacher: e.substitute_teacher,
+      createdBy: e.created_by,
+    })),
+    classes,
+    assignments,
+    announcements: announcements.map((a: any) => ({
+      id: a.id,
+      schoolId: a.school_id,
+      classroomId: a.classroom_id,
+      authorId: a.author_id,
+      authorName: a.author_name,
+      audience: a.audience,
+      title: a.title,
+      body: a.body,
+      priority: a.priority,
+      createdAt: a.created_at,
+    })),
+    achievements: achievements.map((a: any) => ({
+      id: a.id,
+      studentId: a.student_id,
+      category: a.category,
+      title: a.title,
+      description: a.description,
+      evidenceRef: a.evidence_ref,
+      weekLabel: a.week_label,
+      creativeUnlockKey: a.creative_unlock_key,
+      earnedAt: a.earned_at,
+    })),
+    growthRecords: growthRecords.map((g: any) => ({
+      id: g.id,
+      studentId: g.student_id,
+      category: g.category,
+      title: g.title,
+      evidenceType: g.evidence_type,
+      evidenceId: g.evidence_id,
+      timeframeTag: g.timeframe_tag,
+      documentedAt: g.documented_at,
+    })),
+    avatar: avatar
+      ? {
+          studentId: avatar.student_id,
+          skinTone: avatar.skin_tone,
+          hairStyle: avatar.hair_style,
+          hairColor: avatar.hair_color,
+          outfitStyle: avatar.outfit_style,
+          outfitColor: avatar.outfit_color,
+          accessory: avatar.accessory,
+          miraName: avatar.mira_name,
+          miraStyle: avatar.mira_style,
+          miraOutfit: avatar.mira_outfit,
+          miraHair: avatar.mira_hair,
+          miraAccessory: avatar.mira_accessory,
+          miraVoice: avatar.mira_voice,
+          miraTone: avatar.mira_tone,
+          miraInterests: JSON.parse(avatar.mira_interests_json || '[]'),
+        }
+      : null,
+    sharedGoals: goals.map((g: any) => ({
+      id: g.id,
+      creatorId: g.creator_id,
+      creatorName: g.creator_name,
+      partnerId: g.partner_id,
+      partnerName: g.partner_name,
+      title: g.title,
+      goalType: g.goal_type,
+      progressNotes: g.progress_notes,
+      status: g.status,
+      encouragements: JSON.parse(g.encouragements_json || '[]'),
+      createdAt: g.created_at,
+    })),
+    visionProfile: visionRow
+      ? {
+          studentId: visionRow.student_id,
+          realSchoolName: visionRow.real_school_name || '',
+          visionStatement: visionRow.vision_statement || '',
+          targetGoals: JSON.parse(visionRow.target_goals_json || '[]'),
+          updatedAt: visionRow.updated_at,
+        }
+      : {
+          studentId: sid,
+          realSchoolName: '',
+          visionStatement: '',
+          targetGoals: [],
+          updatedAt: new Date().toISOString(),
+        },
+    loopBreakers: loopRows.map((l: any) => ({
+      id: l.id,
+      studentId: l.student_id,
+      loopPattern: l.loop_pattern,
+      triggerNote: l.trigger_note,
+      steeredAwayFrom: l.steered_away_from,
+      visionAction: l.vision_action,
+      status: l.status,
+      createdAt: l.created_at,
+      brokenAt: l.broken_at,
+    })),
+    attendanceSummary: getStudentAttendanceSummary(sid),
+    todayAttendanceLogs: db
+      .prepare('SELECT * FROM attendance_logs WHERE student_id = ? AND attendance_date = ? ORDER BY period_num ASC')
+      .all(sid, todayStr)
+      .map(mapAttendanceLog),
+    smartGoals: db
+      .prepare("SELECT * FROM smart_goals WHERE student_id = ? AND status != 'archived' ORDER BY status ASC, target_date ASC")
+      .all(sid)
+      .map(mapSmartGoal),
+  });
+});
+
+// --- REAL STUDENT AGENDA CRUD (FOLLOWS STUDENT'S OWN CLASSROOMS & LOCATIONS) ---
+app.post('/api/student/timetable', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { scheduleType = 'weekday', dayKey = 'Mon-Fri', periodNum, startTime, endTime, title, academyLocation, teacherName, subjectTag, isBreak = false, isExtracurricular = false } = req.body ?? {};
+  if (typeof title !== 'string' || !title.trim() || typeof academyLocation !== 'string' || !academyLocation.trim()) {
+    res.status(400).json({ error: 'Class name and exact classroom/location are required.' });
+    return;
+  }
+  const validType = ['weekday', 'ab_day', 'rotating', 'block', 'alternating_week'].includes(scheduleType) ? scheduleType : 'weekday';
+  const countRow = db.prepare('SELECT COUNT(*) as c FROM timetables WHERE student_id = ?').get(sid) as { c: number };
+  const id = `tt-${crypto.randomUUID().slice(0, 8)}`;
+  db.prepare(
+    `INSERT INTO timetables (id, student_id, school_id, schedule_type, day_key, period_num, start_time, end_time, classroom_id, title, academy_location, custom_teacher, subject_tag, is_break, is_extracurricular)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    sid,
+    req.user!.schoolId,
+    validType,
+    String(dayKey).trim().slice(0, 30),
+    Number(periodNum) || countRow.c + 1,
+    String(startTime || '08:30').trim().slice(0, 10),
+    String(endTime || '09:20').trim().slice(0, 10),
+    title.trim().slice(0, 80),
+    academyLocation.trim().slice(0, 80),
+    teacherName ? String(teacherName).trim().slice(0, 60) : null,
+    subjectTag ? String(subjectTag).trim().slice(0, 40) : title.trim().slice(0, 40),
+    isBreak ? 1 : 0,
+    isExtracurricular ? 1 : 0
+  );
+  logAudit({ actorId: sid, actorRole: 'student', schoolId: req.user!.schoolId, action: 'TIMETABLE_ENTRY_ADDED', resourceType: 'timetable', resourceId: id });
+  res.status(201).json({ ok: true, id });
+});
+
+app.put('/api/student/timetable/:id', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const existing = db.prepare('SELECT id FROM timetables WHERE id = ? AND student_id = ?').get(req.params.id, sid);
+  if (!existing) {
+    res.status(404).json({ error: 'Agenda entry not found.' });
+    return;
+  }
+  const { scheduleType, dayKey, periodNum, startTime, endTime, title, academyLocation, teacherName, subjectTag, isBreak, isExtracurricular } = req.body ?? {};
+  const validType = ['weekday', 'ab_day', 'rotating', 'block', 'alternating_week'].includes(scheduleType) ? scheduleType : 'weekday';
+  db.prepare(
+    `UPDATE timetables
+     SET schedule_type = ?, day_key = ?, period_num = ?, start_time = ?, end_time = ?, title = ?, academy_location = ?, custom_teacher = ?, subject_tag = ?, is_break = ?, is_extracurricular = ?
+     WHERE id = ? AND student_id = ?`
+  ).run(
+    validType,
+    String(dayKey || 'Mon-Fri').trim().slice(0, 30),
+    Number(periodNum) || 1,
+    String(startTime || '08:30').trim().slice(0, 10),
+    String(endTime || '09:20').trim().slice(0, 10),
+    String(title || 'Class').trim().slice(0, 80),
+    String(academyLocation || 'Room 101').trim().slice(0, 80),
+    teacherName ? String(teacherName).trim().slice(0, 60) : null,
+    subjectTag ? String(subjectTag).trim().slice(0, 40) : String(title || 'General').trim().slice(0, 40),
+    isBreak ? 1 : 0,
+    isExtracurricular ? 1 : 0,
+    req.params.id,
+    sid
+  );
+  res.json({ ok: true });
+});
+
+app.delete('/api/student/timetable/:id', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  db.prepare('DELETE FROM timetables WHERE id = ? AND student_id = ?').run(req.params.id, req.user!.sub);
+  res.json({ ok: true });
+});
+
+// --- "NO MORE LIVING IN LOOPS" VISION & GOAL ALIGNMENT ---
+app.get('/api/student/vision', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const row = db.prepare('SELECT * FROM student_vision_profiles WHERE student_id = ?').get(sid) as any;
+  const loops = db.prepare('SELECT * FROM student_loop_breakers WHERE student_id = ? ORDER BY status ASC, created_at DESC').all(sid) as any[];
+  res.json({
+    visionProfile: row
+      ? {
+          studentId: row.student_id,
+          realSchoolName: row.real_school_name || '',
+          visionStatement: row.vision_statement || '',
+          targetGoals: JSON.parse(row.target_goals_json || '[]'),
+          updatedAt: row.updated_at,
+        }
+      : { studentId: sid, realSchoolName: '', visionStatement: '', targetGoals: [], updatedAt: new Date().toISOString() },
+    loopBreakers: loops.map((l) => ({
+      id: l.id,
+      studentId: l.student_id,
+      loopPattern: l.loop_pattern,
+      triggerNote: l.trigger_note,
+      steeredAwayFrom: l.steered_away_from,
+      visionAction: l.vision_action,
+      status: l.status,
+      createdAt: l.created_at,
+      brokenAt: l.broken_at,
+    })),
+  });
+});
+
+app.put('/api/student/vision', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { realSchoolName = '', visionStatement = '', targetGoals = [] } = req.body ?? {};
+  const cleanGoals = Array.isArray(targetGoals)
+    ? targetGoals.map((g) => String(g).trim().slice(0, 140)).filter(Boolean).slice(0, 8)
+    : [];
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO student_vision_profiles (student_id, real_school_name, vision_statement, target_goals_json, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(student_id) DO UPDATE SET
+       real_school_name = excluded.real_school_name,
+       vision_statement = excluded.vision_statement,
+       target_goals_json = excluded.target_goals_json,
+       updated_at = excluded.updated_at`
+  ).run(sid, String(realSchoolName).trim().slice(0, 120), String(visionStatement).trim().slice(0, 400), JSON.stringify(cleanGoals), now);
+  res.json({ ok: true, updatedAt: now });
+});
+
+app.post('/api/student/loops', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { loopPattern, triggerNote = '', steeredAwayFrom = '', visionAction } = req.body ?? {};
+  if (typeof loopPattern !== 'string' || !loopPattern.trim() || typeof visionAction !== 'string' || !visionAction.trim()) {
+    res.status(400).json({ error: 'Describe the loop pattern and your new vision-aligned action.' });
+    return;
+  }
+  const id = `loop-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO student_loop_breakers (id, student_id, loop_pattern, trigger_note, steered_away_from, vision_action, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE_LOOP', ?)`
+  ).run(
+    id,
+    sid,
+    loopPattern.trim().slice(0, 240),
+    String(triggerNote).trim().slice(0, 200),
+    String(steeredAwayFrom).trim().slice(0, 200),
+    visionAction.trim().slice(0, 240),
+    now
+  );
+  res.status(201).json({ ok: true, id });
+});
+
+app.patch('/api/student/loops/:id/break', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const row = db.prepare('SELECT * FROM student_loop_breakers WHERE id = ? AND student_id = ?').get(req.params.id, sid) as any;
+  if (!row) {
+    res.status(404).json({ error: 'Loop entry not found.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  db.prepare("UPDATE student_loop_breakers SET status = 'LOOP_BROKEN', broken_at = ? WHERE id = ? AND student_id = ?").run(now, row.id, sid);
+  db.prepare(
+    `INSERT INTO growth_records (id, student_id, category, title, evidence_type, evidence_id, timeframe_tag, documented_at)
+     VALUES (?, ?, 'Loop Broken', ?, 'loop_breaker', ?, '30-day', ?)`
+  ).run(`gr-${crypto.randomUUID().slice(0, 8)}`, sid, `Broke loop: ${row.vision_action.slice(0, 100)}`, row.id, now);
+  db.prepare('UPDATE student_profiles SET weekly_credits = weekly_credits + 10 WHERE student_id = ?').run(sid);
+  res.json({ ok: true, brokenAt: now });
+});
+
+// --- GAMIFIED ATTENDANCE (DAILY & PERIOD CHECK-INS, STREAKS, XP) ---
+app.get('/api/student/attendance', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const summary = getStudentAttendanceSummary(sid);
+  const logs = db
+    .prepare('SELECT * FROM attendance_logs WHERE student_id = ? ORDER BY attendance_date DESC, period_num ASC LIMIT 30')
+    .all(sid)
+    .map(mapAttendanceLog);
+  res.json({ summary, logs });
+});
+
+app.post('/api/student/attendance/checkin', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const schoolId = req.user!.schoolId;
+  const { timetableEntryId, moodNote, status = 'on_time' } = req.body ?? {};
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const now = new Date().toISOString();
+
+  let periodNum = 0;
+  let classTitle = 'Daily Morning Arrival';
+  let academyLocation = 'Main Entrance Quad';
+  let ttId: string | null = null;
+
+  if (timetableEntryId) {
+    const tt = db
+      .prepare('SELECT * FROM timetables WHERE id = ? AND student_id = ?')
+      .get(String(timetableEntryId), sid) as any;
+    if (!tt) {
+      res.status(404).json({ error: 'Timetable classroom entry not found.' });
+      return;
+    }
+    periodNum = Number(tt.period_num);
+    classTitle = tt.title;
+    academyLocation = tt.academy_location;
+    ttId = tt.id;
+  }
+
+  const existing = db
+    .prepare('SELECT id FROM attendance_logs WHERE student_id = ? AND attendance_date = ? AND period_num = ?')
+    .get(sid, todayStr, periodNum);
+  if (existing) {
+    res.status(409).json({
+      error: periodNum === 0 ? 'You already checked in for today! Keep building your momentum.' : `Already checked in to Period ${periodNum} today.`,
+    });
+    return;
+  }
+
+  const xpEarned = periodNum === 0 ? 15 : 10;
+  const safeStatus = ['on_time', 'present', 'late', 'excused'].includes(status) ? status : 'on_time';
+  const id = `att-${crypto.randomUUID().slice(0, 8)}`;
+
+  db.prepare(
+    `INSERT INTO attendance_logs (id, student_id, school_id, timetable_entry_id, attendance_date, period_num, class_title, academy_location, status, xp_earned, mood_note, checked_in_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    sid,
+    schoolId,
+    ttId,
+    todayStr,
+    periodNum,
+    classTitle,
+    academyLocation,
+    safeStatus,
+    xpEarned,
+    moodNote ? String(moodNote).trim().slice(0, 200) : null,
+    now
+  );
+
+  // Update streak & XP (never punitive on missed days — resets cleanly to 1 and celebrates returning!)
+  const prev = db.prepare('SELECT * FROM attendance_streaks WHERE student_id = ?').get(sid) as any;
+  const yesterdayStr = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  let nextStreak = Number(prev?.current_streak ?? 0);
+  const lastDate = prev?.last_checkin_date;
+  if (!lastDate) {
+    nextStreak = 1;
+  } else if (lastDate === todayStr) {
+    nextStreak = Math.max(1, nextStreak);
+  } else if (lastDate === yesterdayStr) {
+    nextStreak = nextStreak + 1;
+  } else {
+    nextStreak = 1;
+  }
+  const nextTotalCheckins = Number(prev?.total_checkins ?? 0) + 1;
+  const nextLongest = Math.max(Number(prev?.longest_streak ?? 0), nextStreak);
+  const nextXp = Number(prev?.total_xp ?? 0) + xpEarned;
+  const nextLevel = Math.floor(nextXp / 100) + 1;
+  const badge = computeStreakBadge(nextStreak, nextTotalCheckins);
+
+  db.prepare(
+    `INSERT INTO attendance_streaks (student_id, current_streak, longest_streak, total_checkins, total_xp, level, last_checkin_date, streak_badge)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(student_id) DO UPDATE SET
+       current_streak = excluded.current_streak,
+       longest_streak = excluded.longest_streak,
+       total_checkins = excluded.total_checkins,
+       total_xp = excluded.total_xp,
+       level = excluded.level,
+       last_checkin_date = excluded.last_checkin_date,
+       streak_badge = excluded.streak_badge`
+  ).run(sid, nextStreak, nextLongest, nextTotalCheckins, nextXp, nextLevel, todayStr, badge);
+
+  db.prepare('UPDATE student_profiles SET weekly_credits = weekly_credits + 5 WHERE student_id = ?').run(sid);
+  if (periodNum === 0) {
+    db.prepare(
+      `INSERT INTO growth_records (id, student_id, category, title, evidence_type, evidence_id, timeframe_tag, documented_at)
+       VALUES (?, ?, 'Attendance Quest', ?, 'attendance', ?, '30-day', ?)`
+    ).run(`gr-${crypto.randomUUID().slice(0, 8)}`, sid, `Daily Check-In Streak Day ${nextStreak} (${academyLocation})`, id, now);
+  }
+
+  // Unlock milestone badge permanently at 5+ total check-ins
+  if (nextTotalCheckins >= 5) {
+    const hasBadge = db.prepare("SELECT 1 FROM achievements WHERE student_id = ? AND creative_unlock_key = 'unlock_attendance_compass'").get(sid);
+    if (!hasBadge) {
+      db.prepare(
+        `INSERT INTO achievements (id, student_id, category, title, description, evidence_ref, week_label, creative_unlock_key, earned_at)
+         VALUES (?, ?, 'learning', 'Steady Arrival Explorer', 'Checked into 5 or more classes and daily sessions with steady momentum.', ?, 'Attendance Milestone', 'unlock_attendance_compass', ?)`
+      ).run(`ach-${crypto.randomUUID().slice(0, 8)}`, sid, id, now);
+    }
+  }
+
+  logAudit({ actorId: sid, actorRole: 'student', schoolId, action: 'ATTENDANCE_CHECKIN', resourceType: 'attendance_log', resourceId: id, details: { periodNum, xpEarned } });
+  res.status(201).json({
+    ok: true,
+    id,
+    xpEarned,
+    summary: getStudentAttendanceSummary(sid),
+  });
+});
+
+// --- SMART GOAL TRACKER (S-M-A-R-T GOALS + STEP CHECKLISTS + REWARDS) ---
+app.get('/api/student/smart-goals', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const rows = db
+    .prepare('SELECT * FROM smart_goals WHERE student_id = ? ORDER BY status ASC, target_date ASC, created_at DESC')
+    .all(req.user!.sub);
+  res.json({ smartGoals: rows.map(mapSmartGoal) });
+});
+
+app.post('/api/student/smart-goals', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const b = req.body ?? {};
+  const title = typeof b.title === 'string' ? b.title.trim() : '';
+  const specificDetail = typeof b.specificDetail === 'string' ? b.specificDetail.trim() : '';
+  const measurableMetric = typeof b.measurableMetric === 'string' ? b.measurableMetric.trim() : '';
+  const achievablePlan = typeof b.achievablePlan === 'string' ? b.achievablePlan.trim() : '';
+  const relevantVision = typeof b.relevantVision === 'string' ? b.relevantVision.trim() : '';
+  const targetDate = typeof b.targetDate === 'string' && b.targetDate.trim() ? b.targetDate.trim().slice(0, 20) : new Date(Date.now() + 86400000 * 14).toISOString().slice(0, 10);
+
+  if (!title || !specificDetail || !measurableMetric) {
+    res.status(400).json({ error: 'Goal title, Specific plan, and Measurable target are required.' });
+    return;
+  }
+
+  const targetValue = Math.max(1, Math.min(1000, Number(b.targetValue) || 5));
+  const unitLabel = typeof b.unitLabel === 'string' && b.unitLabel.trim() ? b.unitLabel.trim().slice(0, 30) : 'steps';
+  const category = ['academic', 'personal', 'habit', 'friendship', 'creative'].includes(b.category) ? b.category : 'academic';
+  const rawSteps = Array.isArray(b.steps)
+    ? b.steps
+        .map((s: any, idx: number) => ({
+          id: typeof s?.id === 'string' ? s.id : `st-${idx + 1}-${crypto.randomUUID().slice(0, 4)}`,
+          label: typeof s === 'string' ? s.trim() : String(s?.label || '').trim(),
+          done: Boolean(s?.done),
+        }))
+        .filter((s: any) => s.label.length > 0)
+        .slice(0, 12)
+    : [];
+
+  const id = `sg-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO smart_goals (id, student_id, title, specific_detail, measurable_metric, target_value, current_value, unit_label, achievable_plan, relevant_vision, target_date, category, steps_json, status, linked_loop_id, xp_reward, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'active', ?, 50, ?, ?)`
+  ).run(
+    id,
+    sid,
+    title.slice(0, 120),
+    specificDetail.slice(0, 300),
+    measurableMetric.slice(0, 160),
+    targetValue,
+    unitLabel,
+    (achievablePlan || 'Take one steady step every school day.').slice(0, 300),
+    (relevantVision || 'Aligned with my personal vision.').slice(0, 300),
+    targetDate,
+    category,
+    JSON.stringify(rawSteps),
+    b.linkedLoopId ? String(b.linkedLoopId) : null,
+    now,
+    now
+  );
+
+  logAudit({ actorId: sid, actorRole: 'student', schoolId: req.user!.schoolId, action: 'SMART_GOAL_CREATED', resourceType: 'smart_goal', resourceId: id });
+  const created = db.prepare('SELECT * FROM smart_goals WHERE id = ?').get(id);
+  res.status(201).json({ ok: true, goal: mapSmartGoal(created) });
+});
+
+app.patch('/api/student/smart-goals/:id', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const row = db.prepare('SELECT * FROM smart_goals WHERE id = ? AND student_id = ?').get(req.params.id, sid) as any;
+  if (!row) {
+    res.status(404).json({ error: 'SMART goal not found.' });
+    return;
+  }
+
+  const b = req.body ?? {};
+  const now = new Date().toISOString();
+  let steps = JSON.parse(row.steps_json || '[]');
+  if (Array.isArray(b.steps)) {
+    steps = b.steps.map((s: any, idx: number) => ({
+      id: String(s.id || `st-${idx + 1}`),
+      label: String(s.label || '').trim().slice(0, 140),
+      done: Boolean(s.done),
+    }));
+  }
+
+  const targetValue = b.targetValue !== undefined ? Math.max(1, Number(b.targetValue) || row.target_value) : Number(row.target_value);
+  let currentValue = row.current_value;
+  if (typeof b.delta === 'number') {
+    currentValue = Math.max(0, Math.min(targetValue, Number(row.current_value) + b.delta));
+  } else if (typeof b.currentValue === 'number') {
+    currentValue = Math.max(0, Math.min(targetValue, b.currentValue));
+  }
+
+  let nextStatus = row.status;
+  if (['active', 'completed', 'archived'].includes(b.status)) {
+    nextStatus = b.status;
+  } else if (currentValue >= targetValue && row.status === 'active') {
+    nextStatus = 'completed';
+  }
+
+  const justCompleted = row.status !== 'completed' && nextStatus === 'completed';
+  if (justCompleted) {
+    currentValue = targetValue;
+  }
+
+  db.prepare(
+    `UPDATE smart_goals
+     SET current_value = ?, target_value = ?, steps_json = ?, status = ?, updated_at = ?, completed_at = COALESCE(?, completed_at)
+     WHERE id = ? AND student_id = ?`
+  ).run(
+    currentValue,
+    targetValue,
+    JSON.stringify(steps),
+    nextStatus,
+    now,
+    justCompleted ? now : null,
+    row.id,
+    sid
+  );
+
+  if (justCompleted) {
+    db.prepare('UPDATE student_profiles SET weekly_credits = weekly_credits + 15 WHERE student_id = ?').run(sid);
+    db.prepare(
+      `INSERT INTO attendance_streaks (student_id, current_streak, longest_streak, total_checkins, total_xp, level, streak_badge)
+       VALUES (?, 0, 0, 0, ?, 1, 'Rising Bulldog')
+       ON CONFLICT(student_id) DO UPDATE SET
+         total_xp = attendance_streaks.total_xp + ?,
+         level = CAST((attendance_streaks.total_xp + ?) / 100 AS INTEGER) + 1`
+    ).run(sid, Number(row.xp_reward ?? 50), Number(row.xp_reward ?? 50), Number(row.xp_reward ?? 50));
+    db.prepare(
+      `INSERT INTO growth_records (id, student_id, category, title, evidence_type, evidence_id, timeframe_tag, documented_at)
+       VALUES (?, ?, 'SMART Goal Completed', ?, 'smart_goal', ?, '30-day', ?)`
+    ).run(`gr-${crypto.randomUUID().slice(0, 8)}`, sid, `Achieved SMART Goal: ${row.title.slice(0, 90)}`, row.id, now);
+    logAudit({ actorId: sid, actorRole: 'student', schoolId: req.user!.schoolId, action: 'SMART_GOAL_COMPLETED', resourceType: 'smart_goal', resourceId: row.id });
+  }
+
+  const updated = db.prepare('SELECT * FROM smart_goals WHERE id = ?').get(row.id);
+  res.json({ ok: true, justCompleted, goal: mapSmartGoal(updated) });
+});
+
+app.delete('/api/student/smart-goals/:id', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const result = db.prepare('DELETE FROM smart_goals WHERE id = ? AND student_id = ?').run(req.params.id, req.user!.sub);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'SMART goal not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// --- INTERACTIVE CAMPUS ROUTE MAP (ALIGNED WITH REAL AGENDA + 3D QUAD, ZERO REAL-WORLD GPS) ---
+app.get('/api/academy/map', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const schoolId = req.user!.schoolId;
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const userRow = db
+    .prepare(
+      `SELECT COALESCE(NULLIF(TRIM(vp.real_school_name), ''), s.name) as school_name
+       FROM users u JOIN schools s ON s.id = u.school_id LEFT JOIN student_vision_profiles vp ON vp.student_id = u.id
+       WHERE u.id = ?`
+    )
+    .get(sid) as { school_name: string } | undefined;
+
+  const timetable = db
+    .prepare(
+      `SELECT t.*, COALESCE(t.custom_teacher, u.display_name) as teacher_name
+       FROM timetables t
+       LEFT JOIN classrooms c ON c.id = t.classroom_id
+       LEFT JOIN users u ON u.id = c.teacher_id
+       WHERE t.student_id = ?
+       ORDER BY t.period_num ASC, t.start_time ASC`
+    )
+    .all(sid) as any[];
+
+  const exceptions = db
+    .prepare(
+      `SELECT * FROM schedule_exceptions
+       WHERE school_id = ? AND (target_student_id = ? OR target_classroom_id IN (SELECT classroom_id FROM enrollments WHERE student_id = ?) OR (target_student_id IS NULL AND target_classroom_id IS NULL))
+       ORDER BY exception_date DESC`
+    )
+    .all(schoolId, sid, sid) as any[];
+
+  const todayLogs = db
+    .prepare('SELECT period_num FROM attendance_logs WHERE student_id = ? AND attendance_date = ?')
+    .all(sid, todayStr) as Array<{ period_num: number }>;
+  const checkedSet = new Set(todayLogs.map((l) => l.period_num));
+
+  const roomsSource =
+    timetable.length > 0
+      ? timetable
+      : ACADEMY_LOCATIONS.slice(0, 6).map((loc, idx) => ({
+          id: loc.id,
+          period_num: idx + 1,
+          title: loc.name,
+          academy_location: loc.name,
+          teacher_name: null,
+          start_time: `0${8 + idx}:30`,
+          end_time: `0${9 + idx}:20`,
+          classroom_id: null,
+          is_break: 0,
+        }));
+
+  // Compute current & next period based on current server time or first entry
+  const nowDate = new Date();
+  const nowMins = nowDate.getHours() * 60 + nowDate.getMinutes();
+  let currentIdx = 0;
+  for (let i = 0; i < roomsSource.length; i++) {
+    const [sh, sm] = String(roomsSource[i].start_time || '08:30').split(':').map(Number);
+    const [eh, em] = String(roomsSource[i].end_time || '09:20').split(':').map(Number);
+    const sMins = (sh || 0) * 60 + (sm || 0);
+    const eMins = (eh || 0) * 60 + (em || 0);
+    if (nowMins >= sMins && nowMins <= eMins) {
+      currentIdx = i;
+      break;
+    }
+    if (nowMins < sMins) {
+      currentIdx = i;
+      break;
+    }
+  }
+  const nextIdx = roomsSource.length > 1 ? (currentIdx + 1) % roomsSource.length : -1;
+
+  const subjectColor = (title: string): string => {
+    if (/math|algebra|geom/i.test(title)) return '#2563EB';
+    if (/sci|bio|chem|lab/i.test(title)) return '#0D9488';
+    if (/eng|read|lit|writ/i.test(title)) return '#D97706';
+    if (/hist|soc|civ/i.test(title)) return '#EA580C';
+    if (/art|music|studio/i.test(title)) return '#7C3AED';
+    if (/gym|sport|lunch|break/i.test(title)) return '#16A34A';
+    return '#1D4ED8';
+  };
+
+  // Match ThreeWorldEngine.computeCampusSlots semicircular campus layout projected onto 800x520 SVG map
+  const count = roomsSource.length;
+  const radius = count <= 4 ? 14 : count <= 7 ? 17.5 : 21;
+  const scale = 200 / radius;
+  const nodes: any[] = roomsSource.map((r, i) => {
+    const t = count === 1 ? 0 : i / (count - 1);
+    const angle = -Math.PI * 0.78 + t * Math.PI * 1.56;
+    const worldX = Math.sin(angle) * radius;
+    const worldZ = -Math.cos(angle) * radius * 0.86;
+    const x = Math.round(400 + worldX * scale * 1.35);
+    const y = Math.round(270 + worldZ * scale * 0.92);
+    const matchingExc = exceptions.find(
+      (ex) => (r.classroom_id && ex.target_classroom_id === r.classroom_id) || ex.exception_date === todayStr
+    );
+    return {
+      id: r.id,
+      kind: 'agenda_room',
+      periodNum: r.period_num,
+      title: r.title,
+      locationName: r.academy_location,
+      teacherName: r.teacher_name || null,
+      startTime: r.start_time,
+      endTime: r.end_time,
+      x,
+      y,
+      accentColor: subjectColor(r.title),
+      isCurrentPeriod: i === currentIdx,
+      isNextPeriod: i === nextIdx,
+      checkedInToday: checkedSet.has(Number(r.period_num)),
+      hasException: Boolean(matchingExc),
+      exceptionNote: matchingExc ? `${matchingExc.title}: ${matchingExc.new_location || matchingExc.notes}` : null,
+      isBreak: Boolean(r.is_break),
+      category: r.is_break ? 'Break / Commons' : 'Class Period',
+    };
+  });
+
+  // Add 4 outer campus zone landmarks (Main Quad, Botanical Gardens, Library, Courtyard)
+  const landmarks = [
+    { id: 'zone-quad', title: 'Main Compass Quad', locationName: 'Central Gathering Plaza', x: 400, y: 270, accentColor: '#38BDF8', category: 'Central Hub' },
+    { id: 'zone-gardens', title: 'Botanical Learning Gardens', locationName: 'Terrace B & Eco Plots', x: 110, y: 440, accentColor: '#16A34A', category: 'Outdoor Lab' },
+    { id: 'zone-library', title: 'Reading & Reflection Library', locationName: 'Quiet Study Dome', x: 690, y: 440, accentColor: '#D97706', category: 'Study Zone' },
+    { id: 'zone-pavilion', title: 'Indoor Sports & Wellness', locationName: 'Teamwork Court', x: 400, y: 455, accentColor: '#0EA5E9', category: 'Athletics' },
+  ];
+  for (const lm of landmarks) {
+    nodes.push({
+      ...lm,
+      kind: 'campus_zone',
+      isCurrentPeriod: false,
+      isNextPeriod: false,
+      checkedInToday: false,
+      hasException: false,
+      exceptionNote: null,
+    });
+  }
+
+  res.json({
+    schoolName: userRow?.school_name || 'My Academy',
+    today: todayStr,
+    nodes,
+    currentPeriodId: roomsSource[currentIdx]?.id ?? null,
+    nextPeriodId: nextIdx >= 0 ? roomsSource[nextIdx]?.id ?? null : null,
+    checkedInCountToday: todayLogs.length,
+    exceptionsCount: exceptions.length,
+  });
+});
+
+app.put('/api/student/accessibility', requireAuth, (req: AuthedRequest, res) => {
+  const prefs = req.body;
+  if (!prefs || typeof prefs !== 'object') {
+    res.status(400).json({ error: 'Invalid preferences object.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  if (req.user!.role === 'student') {
+    db.prepare('UPDATE student_profiles SET accessibility_prefs_json = ?, updated_at = ? WHERE student_id = ?').run(
+      JSON.stringify(prefs),
+      now,
+      req.user!.sub
+    );
+  }
+  res.json({ ok: true, accessibilityPrefs: prefs });
+});
+
+// --- ASSIGNMENTS & OFFLINE SYNC WITH CONFLICT DETECTION ---
+app.post('/api/assignments/:id/submit', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const assignmentId = req.params.id;
+  const sid = req.user!.sub;
+  const { contentText, worksheetAnswers, attachmentName, status, expectedVersion } = req.body ?? {};
+
+  const assignment = db
+    .prepare(
+      `SELECT a.id, a.school_id, a.teacher_id, a.title FROM assignments a
+       JOIN enrollments e ON e.classroom_id = a.classroom_id
+       WHERE a.id = ? AND e.student_id = ? AND a.school_id = ?`
+    )
+    .get(assignmentId, sid, req.user!.schoolId) as { id: string; school_id: string; teacher_id: string; title: string } | undefined;
+
+  if (!assignment) {
+    res.status(404).json({ error: 'Assignment not found or not enrolled.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT id, version, content_text, updated_at FROM submissions WHERE assignment_id = ? AND student_id = ?').get(assignmentId, sid) as
+    | { id: string; version: number; content_text: string; updated_at: string }
+    | undefined;
+
+  if (existing && typeof expectedVersion === 'number' && expectedVersion < existing.version) {
+    res.status(409).json({
+      error: 'Sync conflict detected: a newer version of your work already exists on the server. Your draft was not silently overwritten.',
+      serverVersion: existing.version,
+      serverContent: existing.content_text,
+      serverUpdatedAt: existing.updated_at,
+    });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const safeStatus = status === 'draft' ? 'draft' : 'submitted';
+  const nextVersion = existing ? existing.version + 1 : 1;
+  const subId = existing?.id ?? `sub-${crypto.randomUUID().slice(0, 8)}`;
+
+  db.prepare(
+    `INSERT INTO submissions (id, assignment_id, student_id, content_text, worksheet_answers_json, attachment_name, status, submitted_at, updated_at, version)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(assignment_id, student_id) DO UPDATE SET
+       content_text = excluded.content_text,
+       worksheet_answers_json = excluded.worksheet_answers_json,
+       attachment_name = excluded.attachment_name,
+       status = excluded.status,
+       submitted_at = COALESCE(excluded.submitted_at, submissions.submitted_at),
+       updated_at = excluded.updated_at,
+       version = excluded.version`
+  ).run(
+    subId,
+    assignmentId,
+    sid,
+    String(contentText ?? '').slice(0, 5000),
+    JSON.stringify(worksheetAnswers ?? {}),
+    attachmentName ? String(attachmentName).slice(0, 140) : null,
+    safeStatus,
+    safeStatus === 'submitted' ? now : null,
+    now,
+    nextVersion
+  );
+
+  if (safeStatus === 'submitted') {
+    db.prepare(
+      `INSERT INTO notifications (id, user_id, category, title, body, link_route, is_read, created_at)
+       VALUES (?, ?, 'submission', ?, ?, 'teacher-portal', 0, ?)`
+    ).run(`notif-${crypto.randomUUID().slice(0, 8)}`, assignment.teacher_id, 'New Student Submission', `A student submitted "${assignment.title}".`, now);
+    db.prepare(
+      `INSERT INTO growth_records (id, student_id, category, title, evidence_type, evidence_id, timeframe_tag, documented_at)
+       VALUES (?, ?, 'Academic Effort', ?, 'submission', ?, '30-day', ?)`
+    ).run(`gr-${crypto.randomUUID().slice(0, 8)}`, sid, `Submitted: ${assignment.title}`, subId, now);
+  }
+
+  logAudit({ actorId: sid, actorRole: 'student', schoolId: req.user!.schoolId, action: `ASSIGNMENT_${safeStatus.toUpperCase()}`, resourceType: 'submission', resourceId: subId });
+  res.json({ ok: true, id: subId, status: safeStatus, version: nextVersion, updatedAt: now });
+});
+
+// --- MIRA REFLECTA AI, LEARNING PREFERENCES & MEMORY ---
+app.get('/api/mira/state', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const prefs = db.prepare('SELECT * FROM learning_preferences WHERE student_id = ?').all(sid);
+  const memories = db.prepare('SELECT * FROM authorized_learning_memory WHERE student_id = ? ORDER BY updated_at DESC').all(sid);
+  const conversations = db.prepare('SELECT * FROM mira_conversations WHERE student_id = ? ORDER BY updated_at DESC LIMIT 10').all(sid);
+  const avatar = db.prepare('SELECT * FROM avatar_customization WHERE student_id = ?').get(sid) as any;
+
+  res.json({
+    availability: getMiraAvailabilityStatus(),
+    preferences: prefs.map((p: any) => ({
+      id: p.id,
+      studentId: p.student_id,
+      subject: p.subject,
+      preferredFormat: p.preferred_format,
+      readingLevel: p.reading_level,
+      pacing: p.pacing,
+      ttsEnabled: Boolean(p.tts_enabled),
+      sttEnabled: Boolean(p.stt_enabled),
+      language: p.language,
+    })),
+    memories: memories.map((m: any) => ({
+      id: m.id,
+      studentId: m.student_id,
+      category: m.category,
+      summary: m.summary,
+      helpfulMethod: m.helpful_method,
+      consentGranted: Boolean(m.consent_granted),
+      createdAt: m.created_at,
+      updatedAt: m.updated_at,
+    })),
+    conversations: conversations.map((c: any) => ({
+      id: c.id,
+      title: c.title,
+      subject: c.subject,
+      messages: JSON.parse(c.messages_json || '[]'),
+      updatedAt: c.updated_at,
+    })),
+    companion: avatar
+      ? {
+          miraName: avatar.mira_name,
+          miraStyle: avatar.mira_style,
+          miraOutfit: avatar.mira_outfit,
+          miraHair: avatar.mira_hair,
+          miraAccessory: avatar.mira_accessory,
+          miraVoice: avatar.mira_voice,
+          miraTone: avatar.mira_tone,
+          miraInterests: JSON.parse(avatar.mira_interests_json || '[]'),
+        }
+      : null,
+  });
+});
+
+app.post('/api/mira/chat', requireAuth, requireRole('student'), async (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { message, subject = 'General', conversationId, mode = 'tutor' } = req.body ?? {};
+  if (typeof message !== 'string' || !message.trim()) {
+    res.status(400).json({ error: 'Please type a question or message for Mira Reflecta.' });
+    return;
+  }
+
+  const profile = db
+    .prepare(`SELECT u.display_name, sp.grade FROM users u JOIN student_profiles sp ON sp.student_id = u.id WHERE u.id = ?`)
+    .get(sid) as { display_name: string; grade: string };
+  const avatar = db.prepare('SELECT mira_name, mira_tone, mira_style FROM avatar_customization WHERE student_id = ?').get(sid) as
+    | { mira_name: string; mira_tone: string; mira_style: string }
+    | undefined;
+  const prefs = db.prepare('SELECT subject, preferred_format, reading_level, pacing FROM learning_preferences WHERE student_id = ?').all(sid) as any[];
+  const memories = db
+    .prepare('SELECT category, summary, helpful_method FROM authorized_learning_memory WHERE student_id = ? AND consent_granted = 1 ORDER BY updated_at DESC LIMIT 8')
+    .all(sid) as any[];
+  const todayClasses = db.prepare('SELECT title, start_time, end_time, academy_location FROM timetables WHERE student_id = ? AND is_break = 0 ORDER BY period_num ASC LIMIT 10').all(sid) as any[];
+  const upcomingAssignments = db
+    .prepare(
+      `SELECT a.title, a.subject, a.due_date FROM assignments a
+       JOIN enrollments e ON e.classroom_id = a.classroom_id
+       WHERE e.student_id = ? ORDER BY a.due_date ASC LIMIT 5`
+    )
+    .all(sid) as any[];
+  const visionRow = db.prepare('SELECT vision_statement, target_goals_json FROM student_vision_profiles WHERE student_id = ?').get(sid) as any;
+  const activeLoopRows = db
+    .prepare("SELECT loop_pattern, vision_action FROM student_loop_breakers WHERE student_id = ? AND status = 'ACTIVE_LOOP' LIMIT 5")
+    .all(sid) as any[];
+
+  let convRow = conversationId
+    ? (db.prepare('SELECT * FROM mira_conversations WHERE id = ? AND student_id = ?').get(conversationId, sid) as any)
+    : null;
+  const history: Array<{ role: 'user' | 'mira'; content: string; timestamp: string; safetyGuidance?: boolean }> = convRow
+    ? JSON.parse(convRow.messages_json || '[]')
+    : [];
+
+  const result = await generateMiraReply({
+    schoolId: req.user!.schoolId,
+    context: {
+      studentName: profile?.display_name ?? 'Student',
+      grade: profile?.grade ?? 'Grade 5',
+      miraName: avatar?.mira_name ?? 'Mira Reflecta',
+      miraTone: avatar?.mira_tone ?? 'encouraging',
+      miraStyle: avatar?.mira_style ?? 'warm-mentor',
+      subject: String(subject),
+      learningPrefs: prefs.map((p) => ({
+        subject: p.subject,
+        preferredFormat: p.preferred_format,
+        readingLevel: p.reading_level,
+        pacing: p.pacing,
+      })),
+      memories: memories.map((m) => ({
+        category: m.category,
+        summary: m.summary,
+        helpfulMethod: m.helpful_method,
+      })),
+      todayClasses: todayClasses.map((c) => ({
+        title: c.title,
+        startTime: c.start_time,
+        endTime: c.end_time,
+        academyLocation: c.academy_location,
+      })),
+      upcomingAssignments: upcomingAssignments.map((a) => ({
+        title: a.title,
+        subject: a.subject,
+        dueDate: a.due_date,
+      })),
+      visionStatement: visionRow?.vision_statement || undefined,
+      targetGoals: visionRow?.target_goals_json ? JSON.parse(visionRow.target_goals_json) : [],
+      activeLoops: activeLoopRows.map((l) => ({
+        loopPattern: l.loop_pattern,
+        visionAction: l.vision_action,
+      })),
+      attendanceSummary: getStudentAttendanceSummary(sid),
+      smartGoals: db
+        .prepare("SELECT title, current_value, target_value, unit_label, target_date FROM smart_goals WHERE student_id = ? AND status = 'active' LIMIT 5")
+        .all(sid)
+        .map((g: any) => ({
+          title: g.title,
+          currentValue: g.current_value,
+          targetValue: g.target_value,
+          unitLabel: g.unit_label,
+          targetDate: g.target_date,
+        })),
+    },
+    history,
+    userMessage: message.trim().slice(0, 1200),
+    mode: mode === 'alternative' || mode === 'scenario' ? mode : 'tutor',
+  });
+
+  if (!result.ok) {
+    res.status(503).json({
+      error: result.error,
+      safetyGuidance: result.safetyGuidance,
+      unavailable: true,
+    });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const nextHistory = [
+    ...history,
+    { role: 'user' as const, content: message.trim().slice(0, 1200), timestamp: now },
+    { role: 'mira' as const, content: result.reply!, timestamp: now, safetyGuidance: result.safetyGuidance },
+  ];
+
+  const cid = convRow?.id ?? `mconv-${crypto.randomUUID().slice(0, 8)}`;
+  if (convRow) {
+    db.prepare('UPDATE mira_conversations SET messages_json = ?, updated_at = ? WHERE id = ? AND student_id = ?').run(
+      JSON.stringify(nextHistory),
+      now,
+      cid,
+      sid
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO mira_conversations (id, student_id, title, subject, messages_json, is_private, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?)`
+    ).run(cid, sid, message.trim().slice(0, 50), String(subject), JSON.stringify(nextHistory), now);
+  }
+
+  res.json({
+    conversationId: cid,
+    reply: result.reply,
+    safetyGuidance: result.safetyGuidance,
+    latencyMs: result.latencyMs,
+    messages: nextHistory,
+  });
+});
+
+app.put('/api/mira/preferences', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { subject, preferredFormat, readingLevel, pacing, ttsEnabled, sttEnabled, language } = req.body ?? {};
+  if (typeof subject !== 'string' || !subject.trim()) {
+    res.status(400).json({ error: 'Subject is required.' });
+    return;
+  }
+  const id = `lp-${crypto.randomUUID().slice(0, 8)}`;
+  db.prepare(
+    `INSERT INTO learning_preferences (id, student_id, subject, preferred_format, reading_level, pacing, tts_enabled, stt_enabled, language)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(student_id, subject) DO UPDATE SET
+       preferred_format = excluded.preferred_format,
+       reading_level = excluded.reading_level,
+       pacing = excluded.pacing,
+       tts_enabled = excluded.tts_enabled,
+       stt_enabled = excluded.stt_enabled,
+       language = excluded.language`
+  ).run(
+    id,
+    sid,
+    subject.trim().slice(0, 40),
+    String(preferredFormat ?? 'visual'),
+    String(readingLevel ?? 'standard'),
+    String(pacing ?? 'steady'),
+    ttsEnabled ? 1 : 0,
+    sttEnabled ? 1 : 0,
+    String(language ?? 'English')
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/mira/memory', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { category, summary, helpfulMethod, consentGranted = true } = req.body ?? {};
+  if (typeof summary !== 'string' || !summary.trim()) {
+    res.status(400).json({ error: 'Memory summary is required.' });
+    return;
+  }
+  const id = `mem-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO authorized_learning_memory (id, student_id, category, summary, helpful_method, consent_granted, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, sid, String(category ?? 'helpful_method'), summary.trim().slice(0, 400), String(helpfulMethod ?? '').slice(0, 200), consentGranted ? 1 : 0, now, now);
+  res.status(201).json({ ok: true, id });
+});
+
+app.delete('/api/mira/memory/:id', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  db.prepare('DELETE FROM authorized_learning_memory WHERE id = ? AND student_id = ?').run(req.params.id, req.user!.sub);
+  res.json({ ok: true });
+});
+
+// --- PERSONAL DEVELOPMENT: SCENARIOS, REFLECTIONS (STRICTLY PRIVATE), GROWTH ---
+app.get('/api/personal-dev/state', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const reflections = db.prepare('SELECT * FROM personal_reflections WHERE student_id = ? ORDER BY created_at DESC').all(sid);
+  const growthRecords = db.prepare('SELECT * FROM growth_records WHERE student_id = ? ORDER BY documented_at DESC').all(sid);
+  const decisions = db.prepare('SELECT * FROM scenario_decisions WHERE student_id = ? ORDER BY created_at DESC LIMIT 40').all(sid);
+
+  res.json({
+    reflections: reflections.map((r: any) => ({
+      id: r.id,
+      studentId: r.student_id,
+      entryType: r.entry_type,
+      before: JSON.parse(r.before_json),
+      during: JSON.parse(r.during_json),
+      after: JSON.parse(r.after_json),
+      flawId: r.flaw_id,
+      fixId: r.fix_id,
+      isPrivate: Boolean(r.is_private),
+      createdAt: r.created_at,
+    })),
+    growthRecords: growthRecords.map((g: any) => ({
+      id: g.id,
+      studentId: g.student_id,
+      category: g.category,
+      title: g.title,
+      evidenceType: g.evidence_type,
+      evidenceId: g.evidence_id,
+      timeframeTag: g.timeframe_tag,
+      documentedAt: g.documented_at,
+    })),
+    decisions,
+  });
+});
+
+app.post('/api/personal-dev/decision', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { scenarioId, stepId, choiceId, flawIdentified, fixExplored, retried, titleForGrowth } = req.body ?? {};
+  if (!scenarioId || !choiceId) {
+    res.status(400).json({ error: 'scenarioId and choiceId are required.' });
+    return;
+  }
+  const id = `dec-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO scenario_decisions (id, student_id, scenario_id, step_id, choice_id, flaw_identified, fix_explored, retried, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, sid, String(scenarioId), String(stepId ?? 'main'), String(choiceId), flawIdentified ?? null, fixExplored ?? null, retried ? 1 : 0, now);
+
+  if (titleForGrowth) {
+    db.prepare(
+      `INSERT INTO growth_records (id, student_id, category, title, evidence_type, evidence_id, timeframe_tag, documented_at)
+       VALUES (?, ?, 'Scenario Practice', ?, 'scenario_decision', ?, '30-day', ?)`
+    ).run(`gr-${crypto.randomUUID().slice(0, 8)}`, sid, String(titleForGrowth).slice(0, 140), id, now);
+    db.prepare('UPDATE student_profiles SET weekly_credits = weekly_credits + 5 WHERE student_id = ?').run(sid);
+  }
+  res.status(201).json({ ok: true, id });
+});
+
+app.post('/api/personal-dev/reflection', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { entryType = 'before_during_after', before, during, after, flawId, fixId } = req.body ?? {};
+  const id = `ref-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO personal_reflections (id, student_id, entry_type, before_json, during_json, after_json, flaw_id, fix_id, is_private, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+  ).run(id, sid, String(entryType), JSON.stringify(before ?? {}), JSON.stringify(during ?? {}), JSON.stringify(after ?? {}), flawId ?? null, fixId ?? null, now);
+
+  const label = after?.learned ? `Reflection: ${String(after.learned).slice(0, 80)}` : `Completed ${entryType} reflection`;
+  db.prepare(
+    `INSERT INTO growth_records (id, student_id, category, title, evidence_type, evidence_id, timeframe_tag, documented_at)
+     VALUES (?, ?, 'Growth Journey', ?, 'reflection', ?, '30-day', ?)`
+  ).run(`gr-${crypto.randomUUID().slice(0, 8)}`, sid, label, id, now);
+  db.prepare('UPDATE student_profiles SET weekly_credits = weekly_credits + 8 WHERE student_id = ?').run(sid);
+
+  res.status(201).json({ ok: true, id });
+});
+
+// --- AVATAR, DIGITAL BEDROOM, CREATIVE WORLDS ---
+app.put('/api/avatar', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const b = req.body ?? {};
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE avatar_customization SET
+       skin_tone = ?, hair_style = ?, hair_color = ?, outfit_style = ?, outfit_color = ?, accessory = ?,
+       mira_name = ?, mira_style = ?, mira_outfit = ?, mira_hair = ?, mira_accessory = ?, mira_voice = ?, mira_tone = ?, mira_interests_json = ?, updated_at = ?
+     WHERE student_id = ?`
+  ).run(
+    String(b.skinTone ?? '#D8A382'),
+    String(b.hairStyle ?? 'curly'),
+    String(b.hairColor ?? '#2D241E'),
+    String(b.outfitStyle ?? 'hoodie'),
+    String(b.outfitColor ?? '#1D4ED8'),
+    String(b.accessory ?? 'none'),
+    String(b.miraName ?? 'Mira Reflecta').slice(0, 40),
+    String(b.miraStyle ?? 'warm-mentor'),
+    String(b.miraOutfit ?? 'sage-blazer'),
+    String(b.miraHair ?? 'wavy-bob'),
+    String(b.miraAccessory ?? 'lapel-pin'),
+    String(b.miraVoice ?? 'clear-warm'),
+    String(b.miraTone ?? 'encouraging'),
+    JSON.stringify(Array.isArray(b.miraInterests) ? b.miraInterests.slice(0, 8) : ['Science', 'Art']),
+    now,
+    sid
+  );
+  res.json({ ok: true, updatedAt: now });
+});
+
+app.get('/api/bedroom/:ownerId?', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const viewerId = req.user!.sub;
+  const targetId = req.params.ownerId && req.params.ownerId !== 'me' ? req.params.ownerId : viewerId;
+
+  if (targetId !== viewerId) {
+    const friend = db
+      .prepare(
+        `SELECT f.status, fp.allow_room_visit
+         FROM friends f JOIN friend_permissions fp ON fp.student_id = f.student_id AND fp.friend_student_id = f.friend_student_id
+         WHERE f.student_id = ? AND f.friend_student_id = ?`
+      )
+      .get(targetId, viewerId) as { status: string; allow_room_visit: number } | undefined;
+    const roomPrivacy = db.prepare('SELECT privacy_mode FROM digital_bedrooms WHERE student_id = ?').get(targetId) as { privacy_mode: string } | undefined;
+    if (!friend || friend.status !== 'approved' || !friend.allow_room_visit || roomPrivacy?.privacy_mode === 'private') {
+      res.status(403).json({ error: 'This Digital Bedroom is private or requires approved friend permission.' });
+      return;
+    }
+  }
+
+  const row = db
+    .prepare(`SELECT b.*, u.display_name FROM digital_bedrooms b JOIN users u ON u.id = b.student_id WHERE b.student_id = ?`)
+    .get(targetId) as any;
+  if (!row) {
+    res.status(404).json({ error: 'Digital bedroom not found.' });
+    return;
+  }
+  // Never expose private journals or Mira conversations to visitors!
+  res.json({
+    studentId: row.student_id,
+    ownerName: row.display_name,
+    isOwner: targetId === viewerId,
+    wallColor: row.wall_color,
+    floorStyle: row.floor_style,
+    lightingMode: row.lighting_mode,
+    privacyMode: row.privacy_mode,
+    furniture: JSON.parse(row.furniture_json || '[]'),
+    collectibles: JSON.parse(row.collectibles_json || '[]'),
+    updatedAt: row.updated_at,
+  });
+});
+
+app.put('/api/bedroom', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { wallColor, floorStyle, lightingMode, privacyMode, furniture, collectibles } = req.body ?? {};
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE digital_bedrooms SET wall_color = ?, floor_style = ?, lighting_mode = ?, privacy_mode = ?, furniture_json = ?, collectibles_json = ?, updated_at = ?
+     WHERE student_id = ?`
+  ).run(
+    String(wallColor ?? '#F4EFE6'),
+    String(floorStyle ?? 'oak'),
+    String(lightingMode ?? 'afternoon'),
+    String(privacyMode ?? 'approved_friends'),
+    JSON.stringify(Array.isArray(furniture) ? furniture.slice(0, 30) : []),
+    JSON.stringify(Array.isArray(collectibles) ? collectibles.slice(0, 20) : []),
+    now,
+    sid
+  );
+  res.json({ ok: true, updatedAt: now });
+});
+
+app.get('/api/worlds', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const myWorlds = db
+    .prepare(`SELECT w.*, u.display_name as owner_name FROM virtual_worlds w JOIN users u ON u.id = w.owner_student_id WHERE w.owner_student_id = ? ORDER BY w.updated_at DESC`)
+    .all(sid);
+  const friendWorlds = db
+    .prepare(
+      `SELECT w.*, u.display_name as owner_name
+       FROM virtual_worlds w
+       JOIN users u ON u.id = w.owner_student_id
+       JOIN friends f ON f.student_id = w.owner_student_id AND f.friend_student_id = ? AND f.status = 'approved'
+       JOIN friend_permissions fp ON fp.student_id = w.owner_student_id AND fp.friend_student_id = ? AND fp.allow_world_visit = 1
+       WHERE w.privacy_mode != 'private'
+       ORDER BY w.updated_at DESC`
+    )
+    .all(sid, sid);
+
+  const mapWorld = (w: any) => ({
+    id: w.id,
+    ownerStudentId: w.owner_student_id,
+    ownerName: w.owner_name,
+    name: w.name,
+    worldType: w.world_type,
+    theme: w.theme,
+    palette: JSON.parse(w.palette_json),
+    privacyMode: w.privacy_mode,
+    objects: JSON.parse(w.objects_json || '[]'),
+    updatedAt: w.updated_at,
+  });
+
+  res.json({ myWorlds: myWorlds.map(mapWorld), friendWorlds: friendWorlds.map(mapWorld), academyLocations: ACADEMY_LOCATIONS });
+});
+
+app.post('/api/worlds', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { id, name, worldType, theme, palette, privacyMode, objects } = req.body ?? {};
+  if (typeof name !== 'string' || !name.trim()) {
+    res.status(400).json({ error: 'World name is required.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  const worldId = typeof id === 'string' && id.startsWith('world-') ? id : `world-${crypto.randomUUID().slice(0, 8)}`;
+
+  if (id) {
+    const owner = db.prepare('SELECT owner_student_id FROM virtual_worlds WHERE id = ?').get(id) as { owner_student_id: string } | undefined;
+    if (owner && owner.owner_student_id !== sid) {
+      res.status(403).json({ error: 'You can only edit your own Creative Worlds.' });
+      return;
+    }
+  }
+
+  db.prepare(
+    `INSERT INTO virtual_worlds (id, owner_student_id, name, world_type, theme, palette_json, privacy_mode, objects_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       world_type = excluded.world_type,
+       theme = excluded.theme,
+       palette_json = excluded.palette_json,
+       privacy_mode = excluded.privacy_mode,
+       objects_json = excluded.objects_json,
+       updated_at = excluded.updated_at`
+  ).run(
+    worldId,
+    sid,
+    name.trim().slice(0, 80),
+    String(worldType ?? 'treehouse'),
+    String(theme ?? 'sunlit'),
+    JSON.stringify(palette ?? { ground: '#D7E3C6', sky: '#DCEEFB', accent: '#1D4ED8' }),
+    String(privacyMode ?? 'approved_friends'),
+    JSON.stringify(Array.isArray(objects) ? objects.slice(0, 40) : []),
+    now
+  );
+
+  res.status(201).json({ ok: true, id: worldId, updatedAt: now });
+});
+
+// --- DIGITAL ARCADE ---
+app.get('/api/arcade', requireAuth, (req: AuthedRequest, res) => {
+  const games = db.prepare('SELECT * FROM games').all();
+  const myScores = db
+    .prepare(
+      `SELECT gs.*, g.title as game_title FROM game_sessions gs JOIN games g ON g.game_key = gs.game_key
+       WHERE gs.student_id = ? ORDER BY gs.completed_at DESC LIMIT 20`
+    )
+    .all(req.user!.sub);
+  res.json({ games, myScores });
+});
+
+app.post('/api/arcade/score', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const { gameKey, score, partnerId } = req.body ?? {};
+  const game = db.prepare('SELECT title FROM games WHERE game_key = ?').get(gameKey) as { title: string } | undefined;
+  if (!game || typeof score !== 'number' || !Number.isFinite(score)) {
+    res.status(400).json({ error: 'Valid gameKey and numeric score are required.' });
+    return;
+  }
+  const id = `gs-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO game_sessions (id, student_id, game_key, score, cooperative_partner_id, completed_at) VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(id, req.user!.sub, gameKey, Math.round(score), partnerId ?? null, now);
+  db.prepare('UPDATE student_profiles SET weekly_credits = weekly_credits + 3 WHERE student_id = ?').run(req.user!.sub);
+  res.status(201).json({ ok: true, id });
+});
+
+// --- FRIENDS, BESTIE ACCOUNTABILITY & WEEKLY CREATIVE UNLOCKS ---
+app.get('/api/friends', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const rows = db
+    .prepare(
+      `SELECT f.*, u.display_name as friend_name, sp.grade as friend_grade,
+              fp.allow_room_visit, fp.allow_world_visit, fp.allow_coop_games, fp.allow_shared_goals
+       FROM friends f
+       JOIN users u ON u.id = f.friend_student_id
+       LEFT JOIN student_profiles sp ON sp.student_id = f.friend_student_id
+       LEFT JOIN friend_permissions fp ON fp.student_id = f.student_id AND fp.friend_student_id = f.friend_student_id
+       WHERE f.student_id = ?`
+    )
+    .all(sid);
+
+  const schoolPeers = db
+    .prepare(
+      `SELECT u.id, u.display_name, sp.grade
+       FROM users u LEFT JOIN student_profiles sp ON sp.student_id = u.id
+       WHERE u.school_id = ? AND u.role = 'student' AND u.id != ?`
+    )
+    .all(req.user!.schoolId, sid);
+
+  const goals = db
+    .prepare(
+      `SELECT g.*, cu.display_name as creator_name, pu.display_name as partner_name
+       FROM bestie_shared_goals g
+       JOIN users cu ON cu.id = g.creator_id
+       LEFT JOIN users pu ON pu.id = g.partner_id
+       WHERE g.creator_id = ? OR g.partner_id = ?
+       ORDER BY g.created_at DESC`
+    )
+    .all(sid, sid);
+
+  res.json({
+    friends: rows.map((r: any) => ({
+      id: r.id,
+      studentId: r.student_id,
+      friendStudentId: r.friend_student_id,
+      friendName: r.friend_name,
+      friendGrade: r.friend_grade,
+      status: r.status,
+      guardianApproved: Boolean(r.guardian_approved),
+      permissions: {
+        allowRoomVisit: Boolean(r.allow_room_visit),
+        allowWorldVisit: Boolean(r.allow_world_visit),
+        allowCoopGames: Boolean(r.allow_coop_games),
+        allowSharedGoals: Boolean(r.allow_shared_goals),
+      },
+    })),
+    schoolPeers,
+    sharedGoals: goals.map((g: any) => ({
+      id: g.id,
+      creatorId: g.creator_id,
+      creatorName: g.creator_name,
+      partnerId: g.partner_id,
+      partnerName: g.partner_name,
+      title: g.title,
+      goalType: g.goal_type,
+      progressNotes: g.progress_notes,
+      status: g.status,
+      encouragements: JSON.parse(g.encouragements_json || '[]'),
+      createdAt: g.created_at,
+    })),
+  });
+});
+
+app.post('/api/friends/status', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { friendStudentId, action } = req.body ?? {};
+  const peer = db.prepare("SELECT id, school_id FROM users WHERE id = ? AND role = 'student'").get(friendStudentId) as { id: string; school_id: string } | undefined;
+  if (!peer || peer.school_id !== req.user!.schoolId || peer.id === sid) {
+    res.status(403).json({ error: 'Only students within your same fictional school can be added.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  const status = action === 'block' ? 'blocked' : action === 'approve' ? 'approved' : 'pending';
+  db.prepare(
+    `INSERT INTO friends (id, student_id, friend_student_id, status, guardian_approved, created_at)
+     VALUES (?, ?, ?, ?, 1, ?)
+     ON CONFLICT(student_id, friend_student_id) DO UPDATE SET status = excluded.status`
+  ).run(`fr-${crypto.randomUUID().slice(0, 8)}`, sid, friendStudentId, status, now);
+
+  if (status === 'approved') {
+    db.prepare(
+      `INSERT OR IGNORE INTO friend_permissions (id, student_id, friend_student_id, allow_room_visit, allow_world_visit, allow_coop_games, allow_shared_goals)
+       VALUES (?, ?, ?, 1, 1, 1, 1)`
+    ).run(`fp-${crypto.randomUUID().slice(0, 8)}`, sid, friendStudentId);
+  }
+  logAudit({ actorId: sid, actorRole: 'student', schoolId: req.user!.schoolId, action: `FRIEND_${status.toUpperCase()}`, resourceType: 'friend', resourceId: friendStudentId });
+  res.json({ ok: true, status });
+});
+
+app.post('/api/bestie-goals', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { title, goalType = 'habit', partnerId, progressNotes = '' } = req.body ?? {};
+  if (typeof title !== 'string' || !title.trim()) {
+    res.status(400).json({ error: 'Goal title is required.' });
+    return;
+  }
+  const id = `goal-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO bestie_shared_goals (id, creator_id, partner_id, title, goal_type, progress_notes, status, encouragements_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'active', '[]', ?)`
+  ).run(id, sid, partnerId || null, title.trim().slice(0, 140), String(goalType), String(progressNotes).slice(0, 300), now);
+  res.status(201).json({ ok: true, id });
+});
+
+app.post('/api/bestie-goals/:id/encourage', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const { message } = req.body ?? {};
+  const goal = db.prepare('SELECT * FROM bestie_shared_goals WHERE id = ?').get(req.params.id) as any;
+  if (!goal || (goal.creator_id !== req.user!.sub && goal.partner_id !== req.user!.sub)) {
+    res.status(403).json({ error: 'Not authorized to encourage on this shared goal.' });
+    return;
+  }
+  const sender = db.prepare('SELECT display_name FROM users WHERE id = ?').get(req.user!.sub) as { display_name: string };
+  const list = JSON.parse(goal.encouragements_json || '[]');
+  list.push({ fromName: sender.display_name, message: String(message ?? '').trim().slice(0, 240), createdAt: new Date().toISOString() });
+  db.prepare('UPDATE bestie_shared_goals SET encouragements_json = ? WHERE id = ?').run(JSON.stringify(list), goal.id);
+  res.json({ ok: true, encouragements: list });
+});
+
+app.post('/api/achievements/unlock', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const { unlockKey, title, description } = req.body ?? {};
+  if (typeof unlockKey !== 'string' || !unlockKey.trim()) {
+    res.status(400).json({ error: 'Unlock key is required.' });
+    return;
+  }
+  const id = `ach-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO achievements (id, student_id, category, title, description, evidence_ref, week_label, creative_unlock_key, earned_at)
+     VALUES (?, ?, 'creative_design', ?, ?, 'weekly-creative-choice', 'Current Week', ?, ?)`
+  ).run(id, req.user!.sub, String(title ?? 'Creative Studio Upgrade').slice(0, 100), String(description ?? 'Selected weekly creative unlock.').slice(0, 200), unlockKey, now);
+  res.status(201).json({ ok: true, id });
+});
+
+// --- NOTIFICATIONS & THREE-WAY SAFE MESSAGING ---
+app.get('/api/notifications', requireAuth, (req: AuthedRequest, res) => {
+  const rows = db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30').all(req.user!.sub);
+  res.json({
+    notifications: rows.map((r: any) => ({
+      id: r.id,
+      userId: r.user_id,
+      category: r.category,
+      title: r.title,
+      body: r.body,
+      linkRoute: r.link_route,
+      isRead: Boolean(r.is_read),
+      createdAt: r.created_at,
+    })),
+  });
+});
+
+app.post('/api/notifications/:id/read', requireAuth, (req: AuthedRequest, res) => {
+  db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(req.params.id, req.user!.sub);
+  res.json({ ok: true });
+});
+
+function getAuthorizedContactsFor(userId: string, role: string, schoolId: string) {
+  if (role === 'student') {
+    const friends = db
+      .prepare(
+        `SELECT u.id, u.display_name, u.role FROM friends f JOIN users u ON u.id = f.friend_student_id
+         WHERE f.student_id = ? AND f.status = 'approved' AND u.school_id = ?`
+      )
+      .all(userId, schoolId);
+    const teachers = db
+      .prepare(
+        `SELECT DISTINCT u.id, u.display_name, u.role FROM enrollments e
+         JOIN classrooms c ON c.id = e.classroom_id JOIN users u ON u.id = c.teacher_id
+         WHERE e.student_id = ? AND c.school_id = ?`
+      )
+      .all(userId, schoolId);
+    const guardians = db
+      .prepare(
+        `SELECT u.id, u.display_name, u.role FROM guardian_relationships gr JOIN users u ON u.id = gr.guardian_id
+         WHERE gr.student_id = ? AND gr.messaging_allowed = 1 AND gr.consent_verified = 1`
+      )
+      .all(userId);
+    return [...friends, ...teachers, ...guardians];
+  }
+  if (role === 'parent') {
+    const children = db
+      .prepare(
+        `SELECT u.id, u.display_name, u.role FROM guardian_relationships gr JOIN users u ON u.id = gr.student_id
+         WHERE gr.guardian_id = ? AND gr.messaging_allowed = 1 AND gr.consent_verified = 1`
+      )
+      .all(userId);
+    const teachers = db
+      .prepare(
+        `SELECT DISTINCT u.id, u.display_name, u.role FROM guardian_relationships gr
+         JOIN enrollments e ON e.student_id = gr.student_id
+         JOIN classrooms c ON c.id = e.classroom_id
+         JOIN users u ON u.id = c.teacher_id
+         WHERE gr.guardian_id = ? AND c.school_id = ?`
+      )
+      .all(userId, schoolId);
+    return [...teachers, ...children];
+  }
+  if (role === 'teacher') {
+    const students = db
+      .prepare(
+        `SELECT DISTINCT u.id, u.display_name, u.role FROM classrooms c
+         JOIN enrollments e ON e.classroom_id = c.id
+         JOIN users u ON u.id = e.student_id
+         WHERE c.teacher_id = ? AND c.school_id = ?`
+      )
+      .all(userId, schoolId);
+    const parents = db
+      .prepare(
+        `SELECT DISTINCT u.id, u.display_name, u.role FROM classrooms c
+         JOIN enrollments e ON e.classroom_id = c.id
+         JOIN guardian_relationships gr ON gr.student_id = e.student_id
+         JOIN users u ON u.id = gr.guardian_id
+         WHERE c.teacher_id = ? AND c.school_id = ?`
+      )
+      .all(userId, schoolId);
+    return [...parents, ...students];
+  }
+  return [];
+}
+
+app.get('/api/messages', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.user!.sub;
+  const contacts = getAuthorizedContactsFor(uid, req.user!.role, req.user!.schoolId);
+  const rows = db
+    .prepare(
+      `SELECT m.*, su.display_name as sender_name, su.role as sender_role, ru.display_name as recipient_name, ru.role as recipient_role
+       FROM messages m
+       JOIN users su ON su.id = m.sender_id
+       JOIN users ru ON ru.id = m.recipient_id
+       WHERE (m.sender_id = ? OR m.recipient_id = ?) AND m.school_id = ?
+       ORDER BY m.created_at DESC LIMIT 60`
+    )
+    .all(uid, uid, req.user!.schoolId);
+
+  res.json({
+    contacts: contacts.map((c: any) => ({ id: c.id, displayName: c.display_name, role: c.role })),
+    messages: rows.map((m: any) => ({
+      id: m.id,
+      schoolId: m.school_id,
+      senderId: m.sender_id,
+      senderName: m.sender_name,
+      senderRole: m.sender_role,
+      recipientId: m.recipient_id,
+      recipientName: m.recipient_name,
+      recipientRole: m.recipient_role,
+      threadKey: m.thread_key,
+      body: m.body,
+      moderationStatus: m.moderation_status,
+      isRead: Boolean(m.is_read),
+      createdAt: m.created_at,
+    })),
+  });
+});
+
+app.post('/api/messages', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.user!.sub;
+  const { recipientId, body } = req.body ?? {};
+  if (typeof recipientId !== 'string' || typeof body !== 'string' || !body.trim()) {
+    res.status(400).json({ error: 'Recipient and message body are required.' });
+    return;
+  }
+  const contacts = getAuthorizedContactsFor(uid, req.user!.role, req.user!.schoolId) as Array<{ id: string }>;
+  if (!contacts.some((c) => c.id === recipientId)) {
+    logAudit({ actorId: uid, actorRole: req.user!.role, schoolId: req.user!.schoolId, action: 'UNAUTHORIZED_MESSAGE_BLOCKED', resourceType: 'message', resourceId: recipientId });
+    res.status(403).json({ error: 'Messaging blocked: recipient is outside your authorized school, family, or approved friend channel.' });
+    return;
+  }
+  const id = `msg-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  const threadKey = [uid, recipientId].sort().join('__');
+  const flagged = /\b(stupid|idiot|hate you|loser|shut up|kill|threat)\b/i.test(body);
+  db.prepare(
+    `INSERT INTO messages (id, school_id, sender_id, recipient_id, thread_key, body, moderation_status, is_read, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
+  ).run(id, req.user!.schoolId, uid, recipientId, threadKey, body.trim().slice(0, 1000), flagged ? 'flagged' : 'approved', now);
+
+  if (flagged) {
+    db.prepare(
+      `INSERT INTO safety_reports (id, reporter_id, school_id, category, description, target_user_id, evidence_json, status, created_at, updated_at)
+       VALUES (?, ?, ?, 'inappropriate_message', ?, ?, ?, 'RECEIVED', ?, ?)`
+    ).run(`sr-${crypto.randomUUID().slice(0, 8)}`, uid, req.user!.schoolId, 'Automated moderation flag on message language.', uid, JSON.stringify({ messageId: id }), now, now);
+  }
+  res.status(201).json({ ok: true, id, moderationStatus: flagged ? 'flagged' : 'approved' });
+});
+
+// --- SAFEGUARDING & PRIVACY (EXPORT / DELETE) ---
+app.post('/api/safety/report', requireAuth, (req: AuthedRequest, res) => {
+  const { category = 'bullying', description, targetUserId } = req.body ?? {};
+  if (typeof description !== 'string' || description.trim().length < 5) {
+    res.status(400).json({ error: 'Please share a brief description so a trusted adult can help.' });
+    return;
+  }
+  const id = `sr-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO safety_reports (id, reporter_id, school_id, category, description, target_user_id, evidence_json, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'RECEIVED', ?, ?)`
+  ).run(id, req.user!.sub, req.user!.schoolId, String(category), description.trim().slice(0, 2000), targetUserId || null, JSON.stringify({ submittedVia: 'in-app-safety-button' }), now, now);
+  logAudit({ actorId: req.user!.sub, actorRole: req.user!.role, schoolId: req.user!.schoolId, action: 'SAFETY_REPORT_CREATED', resourceType: 'safety_report', resourceId: id });
+  res.status(201).json({
+    ok: true,
+    id,
+    guidance: 'Thank you for speaking up. Asking a trusted adult for help is always brave and right—never "snitching." Authorized safeguarding staff have received this report.',
+  });
+});
+
+app.get('/api/privacy/export', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.user!.sub;
+  const data = {
+    exportedAt: new Date().toISOString(),
+    user: getUserPayload(uid),
+    timetable: db.prepare('SELECT * FROM timetables WHERE student_id = ?').all(uid),
+    submissions: db.prepare('SELECT * FROM submissions WHERE student_id = ?').all(uid),
+    learningPreferences: db.prepare('SELECT * FROM learning_preferences WHERE student_id = ?').all(uid),
+    authorizedLearningMemory: db.prepare('SELECT * FROM authorized_learning_memory WHERE student_id = ?').all(uid),
+    privateReflections: db.prepare('SELECT * FROM personal_reflections WHERE student_id = ?').all(uid),
+    growthRecords: db.prepare('SELECT * FROM growth_records WHERE student_id = ?').all(uid),
+    digitalBedroom: db.prepare('SELECT * FROM digital_bedrooms WHERE student_id = ?').get(uid),
+    virtualWorlds: db.prepare('SELECT * FROM virtual_worlds WHERE owner_student_id = ?').all(uid),
+    achievements: db.prepare('SELECT * FROM achievements WHERE student_id = ?').all(uid),
+    attendanceLogs: db.prepare('SELECT * FROM attendance_logs WHERE student_id = ?').all(uid),
+    attendanceStreak: db.prepare('SELECT * FROM attendance_streaks WHERE student_id = ?').get(uid),
+    smartGoals: db.prepare('SELECT * FROM smart_goals WHERE student_id = ?').all(uid),
+  };
+  logAudit({ actorId: uid, actorRole: req.user!.role, schoolId: req.user!.schoolId, action: 'DATA_EXPORT', resourceType: 'user', resourceId: uid });
+  res.json(data);
+});
+
+app.post('/api/privacy/delete-learning-data', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const uid = req.user!.sub;
+  const { clearMiraChats, clearMemories } = req.body ?? {};
+  if (clearMiraChats) {
+    db.prepare('DELETE FROM mira_conversations WHERE student_id = ?').run(uid);
+  }
+  if (clearMemories) {
+    db.prepare('DELETE FROM authorized_learning_memory WHERE student_id = ?').run(uid);
+  }
+  logAudit({ actorId: uid, actorRole: 'student', schoolId: req.user!.schoolId, action: 'PRIVACY_DATA_CLEARED', resourceType: 'user', resourceId: uid, details: { clearMiraChats, clearMemories } });
+  res.json({ ok: true });
+});
+
+// --- TEACHER & SCHOOL PORTAL ---
+app.get('/api/teacher/dashboard', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  const tid = req.user!.sub;
+  const schoolId = req.user!.schoolId;
+  const isAdmin = req.user!.role === 'admin';
+
+  const classrooms = db
+    .prepare(
+      `SELECT c.*, u.display_name as teacher_name,
+              (SELECT COUNT(*) FROM enrollments e WHERE e.classroom_id = c.id) as student_count
+       FROM classrooms c JOIN users u ON u.id = c.teacher_id
+       WHERE c.school_id = ? ${isAdmin ? '' : 'AND c.teacher_id = ?'}`
+    )
+    .all(...(isAdmin ? [schoolId] : [schoolId, tid]));
+
+  const students = db
+    .prepare(
+      `SELECT DISTINCT u.id, u.display_name, u.email, sp.grade
+       FROM users u LEFT JOIN student_profiles sp ON sp.student_id = u.id
+       WHERE u.school_id = ? AND u.role = 'student'`
+    )
+    .all(schoolId);
+
+  const submissions = db
+    .prepare(
+      `SELECT s.*, a.title as assignment_title, a.subject, a.max_points, u.display_name as student_name,
+              f.id as fb_id, f.comment as fb_comment, f.grade_display, f.points_earned
+       FROM submissions s
+       JOIN assignments a ON a.id = s.assignment_id
+       JOIN users u ON u.id = s.student_id
+       LEFT JOIN feedback f ON f.submission_id = s.id
+       WHERE a.school_id = ? ${isAdmin ? '' : 'AND a.teacher_id = ?'}
+       ORDER BY s.updated_at DESC`
+    )
+    .all(...(isAdmin ? [schoolId] : [schoolId, tid]));
+
+  const announcements = db
+    .prepare(`SELECT a.*, u.display_name as author_name FROM announcements a JOIN users u ON u.id = a.author_id WHERE a.school_id = ? ORDER BY a.created_at DESC LIMIT 15`)
+    .all(schoolId);
+
+  const exceptions = db
+    .prepare(`SELECT * FROM schedule_exceptions WHERE school_id = ? ORDER BY exception_date DESC LIMIT 15`)
+    .all(schoolId);
+
+  res.json({
+    classrooms: classrooms.map((c: any) => ({
+      id: c.id,
+      schoolId: c.school_id,
+      teacherId: c.teacher_id,
+      teacherName: c.teacher_name,
+      name: c.name,
+      subject: c.subject,
+      roomCode: c.room_code,
+      academyZone: c.academy_zone,
+      description: c.description,
+      materials: JSON.parse(c.materials_json || '[]'),
+      studentCount: c.student_count,
+    })),
+    students,
+    submissions: submissions.map((s: any) => ({
+      id: s.id,
+      assignmentId: s.assignment_id,
+      assignmentTitle: s.assignment_title,
+      subject: s.subject,
+      maxPoints: s.max_points,
+      studentId: s.student_id,
+      studentName: s.student_name,
+      contentText: s.content_text,
+      worksheetAnswers: JSON.parse(s.worksheet_answers_json || '{}'),
+      status: s.status,
+      submittedAt: s.submitted_at,
+      feedback: s.fb_id ? { comment: s.fb_comment, gradeDisplay: s.grade_display, pointsEarned: s.points_earned } : null,
+    })),
+    announcements,
+    exceptions,
+  });
+});
+
+app.post('/api/teacher/classrooms', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  const { name, subject, roomCode, academyZone, description } = req.body ?? {};
+  if (!name || !subject) {
+    res.status(400).json({ error: 'Classroom name and subject are required.' });
+    return;
+  }
+  const id = `class-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO classrooms (id, school_id, teacher_id, name, subject, room_code, academy_zone, description, materials_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)`
+  ).run(id, req.user!.schoolId, req.user!.sub, String(name).slice(0, 80), String(subject).slice(0, 50), String(roomCode ?? 'ACAD-101'), String(academyZone ?? 'East Wing Classrooms'), String(description ?? '').slice(0, 300), now);
+  res.status(201).json({ ok: true, id });
+});
+
+app.post('/api/teacher/assignments', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  const { classroomId, title, instructions, subject, dueDate, maxPoints = 100, worksheetPrompt } = req.body ?? {};
+  const cls = db.prepare('SELECT id, school_id FROM classrooms WHERE id = ? AND school_id = ?').get(classroomId, req.user!.schoolId);
+  if (!cls || !title) {
+    res.status(400).json({ error: 'Authorized classroom and assignment title are required.' });
+    return;
+  }
+  const id = `asg-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  const worksheet = worksheetPrompt ? [{ id: 'q1', prompt: String(worksheetPrompt).slice(0, 300), hint: 'Ask Mira Reflecta for a step-by-step hint.' }] : [];
+  db.prepare(
+    `INSERT INTO assignments (id, classroom_id, school_id, teacher_id, title, instructions, subject, worksheet_json, resources_json, due_date, paper_optional, max_points, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, 1, ?, ?)`
+  ).run(id, classroomId, req.user!.schoolId, req.user!.sub, String(title).slice(0, 120), String(instructions ?? '').slice(0, 1000), String(subject ?? 'General'), JSON.stringify(worksheet), String(dueDate ?? now.slice(0, 10)), Number(maxPoints) || 100, now);
+
+  // Notify enrolled students
+  const enrolled = db.prepare('SELECT student_id FROM enrollments WHERE classroom_id = ?').all(classroomId) as Array<{ student_id: string }>;
+  for (const e of enrolled) {
+    db.prepare(`INSERT INTO notifications (id, user_id, category, title, body, link_route, is_read, created_at) VALUES (?, ?, 'assignment', ?, ?, 'assignments', 0, ?)`).run(
+      `notif-${crypto.randomUUID().slice(0, 8)}`,
+      e.student_id,
+      'New Assignment Posted',
+      `${title} (Due ${dueDate ?? 'Soon'})`,
+      now
+    );
+  }
+  logAudit({ actorId: req.user!.sub, actorRole: req.user!.role, schoolId: req.user!.schoolId, action: 'ASSIGNMENT_CREATED', resourceType: 'assignment', resourceId: id });
+  res.status(201).json({ ok: true, id });
+});
+
+app.post('/api/teacher/submissions/:id/feedback', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  const sub = db
+    .prepare(`SELECT s.id, s.student_id, a.school_id, a.title FROM submissions s JOIN assignments a ON a.id = s.assignment_id WHERE s.id = ? AND a.school_id = ?`)
+    .get(req.params.id, req.user!.schoolId) as { id: string; student_id: string; school_id: string; title: string } | undefined;
+  if (!sub) {
+    res.status(404).json({ error: 'Submission not found in your school.' });
+    return;
+  }
+  const { comment, gradeDisplay, pointsEarned, rubricNotes } = req.body ?? {};
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO feedback (id, submission_id, teacher_id, comment, grade_display, points_earned, rubric_notes, returned_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(submission_id) DO UPDATE SET
+       comment = excluded.comment, grade_display = excluded.grade_display, points_earned = excluded.points_earned, rubric_notes = excluded.rubric_notes, returned_at = excluded.returned_at`
+  ).run(`fb-${crypto.randomUUID().slice(0, 8)}`, sub.id, req.user!.sub, String(comment ?? '').slice(0, 1000), gradeDisplay ? String(gradeDisplay).slice(0, 60) : null, pointsEarned !== undefined ? Number(pointsEarned) : null, rubricNotes ? String(rubricNotes).slice(0, 400) : null, now);
+  db.prepare("UPDATE submissions SET status = 'returned', updated_at = ? WHERE id = ?").run(now, sub.id);
+  db.prepare(`INSERT INTO notifications (id, user_id, category, title, body, link_route, is_read, created_at) VALUES (?, ?, 'feedback', 'Assignment Returned', ?, 'assignments', 0, ?)`).run(
+    `notif-${crypto.randomUUID().slice(0, 8)}`,
+    sub.student_id,
+    `Teacher feedback posted for "${sub.title}".`,
+    now
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/teacher/announcements', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  const { classroomId, audience = 'class', title, body, priority = 'normal' } = req.body ?? {};
+  if (!title || !body) {
+    res.status(400).json({ error: 'Title and message body are required.' });
+    return;
+  }
+  const id = `ann-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO announcements (id, school_id, classroom_id, author_id, audience, title, body, priority, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, req.user!.schoolId, classroomId || null, req.user!.sub, String(audience), String(title).slice(0, 140), String(body).slice(0, 1200), priority === 'important' ? 'important' : 'normal', now);
+  res.status(201).json({ ok: true, id });
+});
+
+app.post('/api/teacher/schedule-exception', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  const { targetStudentId, targetClassroomId, exceptionDate, exceptionType = 'room_change', title, notes, newLocation, substituteTeacher } = req.body ?? {};
+  if (!title || !exceptionDate) {
+    res.status(400).json({ error: 'Exception title and date are required.' });
+    return;
+  }
+  const id = `exc-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO schedule_exceptions (id, school_id, target_student_id, target_classroom_id, exception_date, exception_type, title, notes, new_location, substitute_teacher, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, req.user!.schoolId, targetStudentId || null, targetClassroomId || null, String(exceptionDate), String(exceptionType), String(title).slice(0, 140), String(notes ?? '').slice(0, 400), newLocation || null, substituteTeacher || null, req.user!.sub, now);
+  res.status(201).json({ ok: true, id });
+});
+
+// --- TEACHER ATTENDANCE VERIFICATION & SCHOOL ROSTER ---
+app.get('/api/teacher/attendance', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  const schoolId = req.user!.schoolId;
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const roster = db
+    .prepare(
+      `SELECT u.id as student_id, u.display_name, sp.grade,
+              COALESCE(st.current_streak, 0) as current_streak,
+              COALESCE(st.total_checkins, 0) as total_checkins,
+              COALESCE(st.level, 1) as level,
+              st.streak_badge
+       FROM users u
+       LEFT JOIN student_profiles sp ON sp.student_id = u.id
+       LEFT JOIN attendance_streaks st ON st.student_id = u.id
+       WHERE u.school_id = ? AND u.role = 'student' AND u.is_active = 1
+       ORDER BY u.display_name ASC`
+    )
+    .all(schoolId);
+  const logs = db
+    .prepare(
+      `SELECT al.*, u.display_name as student_name
+       FROM attendance_logs al
+       JOIN users u ON u.id = al.student_id
+       WHERE al.school_id = ?
+       ORDER BY al.attendance_date DESC, al.checked_in_at DESC
+       LIMIT 40`
+    )
+    .all(schoolId)
+    .map((r: any) => ({ ...mapAttendanceLog(r), studentName: r.student_name }));
+  res.json({ today: todayStr, roster, logs });
+});
+
+app.patch('/api/teacher/attendance/:id', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  const { status } = req.body ?? {};
+  const row = db
+    .prepare('SELECT * FROM attendance_logs WHERE id = ? AND school_id = ?')
+    .get(req.params.id, req.user!.schoolId) as any;
+  if (!row) {
+    res.status(404).json({ error: 'Attendance log not found in your school.' });
+    return;
+  }
+  const safeStatus = ['on_time', 'present', 'late', 'excused'].includes(status) ? status : row.status;
+  db.prepare('UPDATE attendance_logs SET status = ?, verified_by = ? WHERE id = ?').run(safeStatus, req.user!.sub, row.id);
+  logAudit({ actorId: req.user!.sub, actorRole: req.user!.role, schoolId: req.user!.schoolId, action: 'TEACHER_ATTENDANCE_VERIFIED', resourceType: 'attendance_log', resourceId: row.id, details: { status: safeStatus } });
+  res.json({ ok: true, verifiedBy: req.user!.sub, status: safeStatus });
+});
+
+// --- PARENT & GUARDIAN PORTAL (STRICT PRIVACY BOUNDARIES) ---
+app.get('/api/parent/dashboard', requireAuth, requireRole('parent'), (req: AuthedRequest, res) => {
+  const gid = req.user!.sub;
+  const links = db
+    .prepare(
+      `SELECT gr.*, u.display_name as student_name, u.email as student_email, sp.grade
+       FROM guardian_relationships gr
+       JOIN users u ON u.id = gr.student_id
+       LEFT JOIN student_profiles sp ON sp.student_id = gr.student_id
+       WHERE gr.guardian_id = ? AND gr.consent_verified = 1`
+    )
+    .all(gid) as any[];
+
+  const children = links.map((l) => {
+    const schedule = l.schedule_visible
+      ? db.prepare('SELECT day_key, schedule_type, start_time, end_time, title, academy_location FROM timetables WHERE student_id = ? ORDER BY period_num').all(l.student_id)
+      : [];
+    const assignments = db
+      .prepare(
+        `SELECT a.title, a.subject, a.due_date, s.status as submission_status, f.grade_display
+         FROM assignments a
+         JOIN enrollments e ON e.classroom_id = a.classroom_id AND e.student_id = ?
+         LEFT JOIN submissions s ON s.assignment_id = a.id AND s.student_id = ?
+         LEFT JOIN feedback f ON f.submission_id = s.id`
+      )
+      .all(l.student_id, l.student_id);
+    const growthCount = (db.prepare('SELECT COUNT(*) as c FROM growth_records WHERE student_id = ?').get(l.student_id) as { c: number }).c;
+    return {
+      relationshipId: l.id,
+      studentId: l.student_id,
+      studentName: l.student_name,
+      grade: l.grade,
+      relationshipType: l.relationship_type,
+      settings: {
+        messagingAllowed: Boolean(l.messaging_allowed),
+        scheduleVisible: Boolean(l.schedule_visible),
+        gradesVisible: Boolean(l.grades_visible),
+        notifyAnnouncements: Boolean(l.notify_announcements),
+        notifyAssignments: Boolean(l.notify_assignments),
+        notifyScheduleChanges: Boolean(l.notify_schedule_changes),
+      },
+      schedule,
+      assignments: l.grades_visible ? assignments : assignments.map((a: any) => ({ ...a, grade_display: null })),
+      documentedGrowthCount: growthCount,
+      attendanceSummary: getStudentAttendanceSummary(l.student_id),
+      activeSmartGoalsCount: (db.prepare("SELECT COUNT(*) as c FROM smart_goals WHERE student_id = ? AND status = 'active'").get(l.student_id) as { c: number }).c,
+      privacyBoundaryNotice: 'Private student reflections and private Mira Reflecta chats are intentionally protected and not automatically exposed here unless a safeguarding escalation occurs.',
+    };
+  });
+
+  const announcements = db
+    .prepare(`SELECT a.*, u.display_name as author_name FROM announcements a JOIN users u ON u.id = a.author_id WHERE a.school_id = ? AND a.audience IN ('school','parents') ORDER BY a.created_at DESC LIMIT 12`)
+    .all(req.user!.schoolId);
+
+  res.json({ children, announcements });
+});
+
+app.put('/api/parent/preferences/:relationshipId', requireAuth, requireRole('parent'), (req: AuthedRequest, res) => {
+  const { messagingAllowed, scheduleVisible, gradesVisible, notifyAnnouncements, notifyAssignments, notifyScheduleChanges } = req.body ?? {};
+  const rel = db.prepare('SELECT id FROM guardian_relationships WHERE id = ? AND guardian_id = ?').get(req.params.relationshipId, req.user!.sub);
+  if (!rel) {
+    res.status(404).json({ error: 'Guardian link not found.' });
+    return;
+  }
+  db.prepare(
+    `UPDATE guardian_relationships SET messaging_allowed = ?, schedule_visible = ?, grades_visible = ?, notify_announcements = ?, notify_assignments = ?, notify_schedule_changes = ?
+     WHERE id = ?`
+  ).run(messagingAllowed ? 1 : 0, scheduleVisible ? 1 : 0, gradesVisible ? 1 : 0, notifyAnnouncements ? 1 : 0, notifyAssignments ? 1 : 0, notifyScheduleChanges ? 1 : 0, req.params.relationshipId);
+  logAudit({ actorId: req.user!.sub, actorRole: 'parent', schoolId: req.user!.schoolId, action: 'GUARDIAN_PREFS_UPDATED', resourceType: 'guardian_relationship', resourceId: req.params.relationshipId });
+  res.json({ ok: true });
+});
+
+// --- SECTION 29: ADMINISTRATOR PROJECT CONTROL CENTER ---
+app.get('/api/admin/control-center', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const features = db.prepare('SELECT * FROM feature_inventory ORDER BY phase, feature_name').all() as any[];
+  const tests = db.prepare('SELECT * FROM test_results ORDER BY suite, test_id').all() as any[];
+  const activity = db.prepare('SELECT * FROM dev_activity_log ORDER BY created_at DESC LIMIT 50').all();
+  const issues = db.prepare('SELECT * FROM issue_register ORDER BY discovered_at DESC').all();
+  const approvals = db.prepare('SELECT * FROM approval_requests ORDER BY id').all();
+  const safetyReports = db
+    .prepare(
+      `SELECT sr.*, u.display_name as reporter_name FROM safety_reports sr JOIN users u ON u.id = sr.reporter_id ORDER BY sr.created_at DESC`
+    )
+    .all();
+  const reports = db.prepare('SELECT id, report_level, title, generated_by, created_at FROM generated_reports ORDER BY created_at DESC LIMIT 20').all();
+  const org = db.prepare('SELECT * FROM organizations WHERE id = ?').get(req.user!.orgId) as any;
+
+  // Mira operational monitoring (minimized telemetry — ZERO private child chats!)
+  const miraRows = db.prepare('SELECT status, latency_ms, safety_filter_triggered, error_code, created_at FROM mira_telemetry ORDER BY created_at DESC LIMIT 100').all() as any[];
+  const miraSuccess = miraRows.filter((m) => m.status === 'success').length;
+  const miraFailed = miraRows.filter((m) => m.status !== 'success').length;
+  const avgLatency = miraRows.length > 0 ? Math.round(miraRows.reduce((acc, r) => acc + Number(r.latency_ms || 0), 0) / miraRows.length) : null;
+  const safetyFlags = miraRows.filter((m) => m.safety_filter_triggered === 1).length;
+  const memoryOpsCount = (db.prepare('SELECT COUNT(*) as c FROM authorized_learning_memory').get() as { c: number }).c;
+
+  // Transparent, separate completion calculations (Section 29.11)
+  const totalFeatures = features.length || 1;
+  const implementedOrBetter = features.filter((f) => ['IMPLEMENTED', 'VERIFIED', 'REQUIRES APPROVAL'].includes(f.status)).length;
+  const verifiedFeatures = features.filter((f) => f.status === 'VERIFIED').length;
+  const failedFeatures = features.filter((f) => f.status === 'FAILED').length;
+  const blockedFeatures = features.filter((f) => f.status === 'BLOCKED').length;
+  const approvalPendingFeatures = features.filter((f) => f.status === 'REQUIRES APPROVAL').length;
+
+  const passedTests = tests.filter((t) => t.status === 'PASS').length;
+  const failedTests = tests.filter((t) => t.status === 'FAIL').length;
+  const blockedTests = tests.filter((t) => t.status === 'BLOCKED').length;
+  const openCriticalOrHigh = (issues as any[]).filter((i) => ['CRITICAL', 'HIGH'].includes(i.severity) && i.status !== 'VERIFIED_CLOSED').length;
+  const unresolvedSafety = (safetyReports as any[]).filter((s) => !['RESOLVED', 'CLOSED'].includes(s.status)).length;
+
+  // Development Completion % = real implemented features weighted by backend + DB + frontend
+  const developmentCompletionPct = Math.round((implementedOrBetter / totalFeatures) * 100);
+  // Verified Operational Readiness % = verified features AND passing tests, capped if critical/high open issues or pending production approval exist!
+  const rawVerifiedPct = tests.length > 0 ? Math.round(((verifiedFeatures / totalFeatures) * 0.6 + (passedTests / tests.length) * 0.4) * 100) : 0;
+  const prodApproved = (approvals as any[]).some((a) => a.id === 'appr-prod-deploy' && a.status === 'APPROVED');
+  const verifiedReadinessPct = Math.min(rawVerifiedPct, openCriticalOrHigh > 0 || !prodApproved ? 85 : 100);
+
+  // Phase completion breakdown
+  const phaseMap = new Map<string, { total: number; implemented: number; verified: number }>();
+  for (const f of features) {
+    const p = phaseMap.get(f.phase) ?? { total: 0, implemented: 0, verified: 0 };
+    p.total += 1;
+    if (['IMPLEMENTED', 'VERIFIED', 'REQUIRES APPROVAL'].includes(f.status)) p.implemented += 1;
+    if (f.status === 'VERIFIED') p.verified += 1;
+    phaseMap.set(f.phase, p);
+  }
+  const phases = Array.from(phaseMap.entries()).map(([phase, s]) => ({
+    phase,
+    total: s.total,
+    devPct: Math.round((s.implemented / s.total) * 100),
+    verifiedPct: Math.round((s.verified / s.total) * 100),
+  }));
+
+  // Real SQLite & Infrastructure Health
+  let dbSizeBytes = 0;
+  try {
+    dbSizeBytes = fs.statSync(DB_META.dbPath).size;
+  } catch {
+    dbSizeBytes = 0;
+  }
+  const tableCount = (db.prepare("SELECT COUNT(*) as c FROM sqlite_master WHERE type='table'").get() as { c: number }).c;
+  const backupFiles = fs.existsSync(DB_META.backupDir) ? fs.readdirSync(DB_META.backupDir).filter((f) => f.endsWith('.sqlite')).sort().reverse() : [];
+
+  res.json({
+    scores: {
+      developmentCompletionPct,
+      verifiedReadinessPct,
+      readinessCapReason: !prodApproved
+        ? 'Capped below 100% until Production Release Approval is signed and open HIGH legal/compliance issues are closed.'
+        : openCriticalOrHigh > 0
+        ? 'Capped due to open HIGH/CRITICAL issues in Issue Register.'
+        : null,
+    },
+    summary: {
+      totalFeatures,
+      implementedFeatures: implementedOrBetter,
+      verifiedFeatures,
+      incompleteFeatures: totalFeatures - implementedOrBetter,
+      failedFeatures,
+      blockedFeatures,
+      requiresApproval: approvalPendingFeatures + (approvals as any[]).filter((a) => a.status === 'REQUIRES APPROVAL').length,
+      totalTests: tests.length,
+      passedTests,
+      failedTests,
+      blockedTests,
+      openIssues: (issues as any[]).filter((i) => i.status !== 'VERIFIED_CLOSED').length,
+      openCriticalOrHighIssues: openCriticalOrHigh,
+      unresolvedSafetyReports: unresolvedSafety,
+      lastVerification: tests[0]?.executed_at ?? null,
+    },
+    phases,
+    features: features.map((f) => ({
+      id: f.id,
+      featureName: f.feature_name,
+      phase: f.phase,
+      status: f.status,
+      completedFunctionality: f.completed_functionality,
+      missingFunctionality: f.missing_functionality,
+      backendStatus: f.backend_status,
+      dbStatus: f.db_status,
+      frontendStatus: f.frontend_status,
+      testSummary: f.test_summary,
+      knownDefects: f.known_defects,
+      dependencies: f.dependencies,
+      evidence: f.evidence,
+      updatedAt: f.updated_at,
+    })),
+    tests: tests.map((t) => ({
+      testId: t.test_id,
+      suite: t.suite,
+      category: t.category,
+      description: t.description,
+      expectedResult: t.expected_result,
+      actualResult: t.actual_result,
+      status: t.status,
+      evidence: t.evidence,
+      errorDetails: t.error_details,
+      outstandingDependency: t.outstanding_dependency,
+      executedAt: t.executed_at,
+    })),
+    activity,
+    miraMonitoring: {
+      availability: getMiraAvailabilityStatus(),
+      totalRequestsLogged: miraRows.length,
+      successCount: miraSuccess,
+      failedCount: miraFailed,
+      successRatePct: miraRows.length > 0 ? Math.round((miraSuccess / miraRows.length) * 100) : null,
+      avgLatencyMs: avgLatency,
+      safetyFilterTriggers: safetyFlags,
+      authorizedMemoryRecords: memoryOpsCount,
+      privacyNote: 'Private student Mira conversations are excluded by default from administrator telemetry.',
+      recentEvents: miraRows.slice(0, 15),
+    },
+    safetyReports: safetyReports.map((s: any) => ({
+      id: s.id,
+      reporterId: s.reporter_id,
+      reporterName: s.reporter_name,
+      schoolId: s.school_id,
+      category: s.category,
+      description: s.description,
+      targetUserId: s.target_user_id,
+      status: s.status,
+      assignedTo: s.assigned_to,
+      resolutionNotes: s.resolution_notes,
+      createdAt: s.created_at,
+      updatedAt: s.updated_at,
+    })),
+    infrastructure: {
+      databaseStatus: 'CONNECTED (SQLite WAL)',
+      tableCount,
+      storageBytes: dbSizeBytes,
+      queryErrors: DB_META.queryErrors,
+      authFailures: DB_META.authFailures,
+      serverStartedAt: DB_META.startedAt,
+      latestBackup: backupFiles[0] ?? 'No snapshot yet (run Backup now)',
+      backupCount: backupFiles.length,
+      externalApmTelemetry: 'NOT CONFIGURED',
+      pushNotificationProvider: 'NOT CONFIGURED',
+      externalSisIntegration: org?.school_integration_enabled ? 'APPROVED (Awaiting district API credentials)' : 'NOT CONFIGURED (Requires Approval)',
+      retentionDays: org?.retention_days ?? 365,
+    },
+    issues: issues.map((i: any) => ({
+      id: i.id,
+      description: i.description,
+      severity: i.severity,
+      affectedFeature: i.affected_feature,
+      discoveredAt: i.discovered_at,
+      status: i.status,
+      reproductionSteps: i.reproduction_steps,
+      evidence: i.evidence,
+      assignedOwner: i.assigned_owner,
+      resolutionNotes: i.resolution_notes,
+      verificationResult: i.verification_result,
+    })),
+    approvals: approvals.map((a: any) => ({
+      id: a.id,
+      changeType: a.change_type,
+      title: a.title,
+      reason: a.reason,
+      whatWillChange: a.what_will_change,
+      consequences: a.consequences,
+      status: a.status,
+      requestedBy: a.requested_by,
+      decidedBy: a.decided_by,
+      decidedAt: a.decided_at,
+      executionResult: a.execution_result,
+    })),
+    reports,
+  });
+});
+
+app.post('/api/admin/tests/run', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const result = runFullAcceptanceTestSuite(req.user!.email);
+  logAudit({ actorId: req.user!.sub, actorRole: 'admin', schoolId: req.user!.schoolId, action: 'ACCEPTANCE_SUITE_EXECUTED', resourceType: 'test_results', details: result.summary });
+  res.json(result);
+});
+
+app.post('/api/admin/db/backup', requireAuth, requireRole('admin'), (_req, res) => {
+  const created = createDatabaseBackup();
+  if (!created.ok) {
+    res.status(500).json(created);
+    return;
+  }
+  const verified = verifyDatabaseBackup();
+  res.json({ created, verified });
+});
+
+app.patch('/api/admin/safety-reports/:id', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const { status, assignedTo, resolutionNotes } = req.body ?? {};
+  const validStatuses = ['RECEIVED', 'UNDER REVIEW', 'ESCALATED', 'ACTION REQUIRED', 'RESOLVED', 'CLOSED'];
+  if (!validStatuses.includes(status)) {
+    res.status(400).json({ error: 'Invalid safeguarding report status.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  db.prepare('UPDATE safety_reports SET status = ?, assigned_to = ?, resolution_notes = ?, updated_at = ? WHERE id = ?').run(
+    status,
+    assignedTo ?? req.user!.email,
+    resolutionNotes ?? null,
+    now,
+    req.params.id
+  );
+  logAudit({ actorId: req.user!.sub, actorRole: 'admin', schoolId: req.user!.schoolId, action: 'SAFETY_REPORT_UPDATED', resourceType: 'safety_report', resourceId: req.params.id, details: { status } });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/issues', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const { description, severity = 'MEDIUM', affectedFeature, reproductionSteps, evidence, assignedOwner } = req.body ?? {};
+  if (!description || !affectedFeature) {
+    res.status(400).json({ error: 'Description and affectedFeature are required.' });
+    return;
+  }
+  const id = `ISS-${crypto.randomUUID().slice(0, 5).toUpperCase()}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO issue_register (id, description, severity, affected_feature, discovered_at, status, reproduction_steps, evidence, assigned_owner)
+     VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)`
+  ).run(id, String(description), String(severity), String(affectedFeature), now, String(reproductionSteps ?? 'See evidence'), String(evidence ?? 'Logged by admin'), assignedOwner || req.user!.email);
+  logDevActivity('ISSUE_LOGGED', `Logged ${severity} issue ${id} on ${affectedFeature}.`, req.user!.email, id);
+  res.status(201).json({ ok: true, id });
+});
+
+app.patch('/api/admin/issues/:id', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const { status, assignedOwner, resolutionNotes, verificationResult } = req.body ?? {};
+  db.prepare('UPDATE issue_register SET status = ?, assigned_owner = ?, resolution_notes = ?, verification_result = ? WHERE id = ?').run(
+    String(status ?? 'ACKNOWLEDGED'),
+    assignedOwner ?? null,
+    resolutionNotes ?? null,
+    verificationResult ?? null,
+    req.params.id
+  );
+  logDevActivity('ISSUE_UPDATED', `Updated issue ${req.params.id} to ${status}.`, req.user!.email, req.params.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/approvals/:id/decide', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const { decision } = req.body ?? {};
+  if (decision !== 'APPROVED' && decision !== 'REJECTED') {
+    res.status(400).json({ error: 'Decision must be APPROVED or REJECTED.' });
+    return;
+  }
+  const appr = db.prepare('SELECT * FROM approval_requests WHERE id = ?').get(req.params.id) as any;
+  if (!appr) {
+    res.status(404).json({ error: 'Approval request not found.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  let executionResult = 'Rejected by administrator — no system policy or database setting was changed.';
+
+  if (decision === 'APPROVED') {
+    const payload = appr.payload_json ? JSON.parse(appr.payload_json) : {};
+    if (payload.action === 'set_retention_days') {
+      db.prepare('UPDATE organizations SET retention_days = ? WHERE id = ?').run(Number(payload.days) || 180, payload.orgId || 'org-horizon');
+      executionResult = `Executed: Updated organizations.retention_days to ${payload.days} days in SQLite.`;
+    } else if (payload.action === 'enable_school_integration') {
+      db.prepare('UPDATE organizations SET school_integration_enabled = 1 WHERE id = ?').run(payload.orgId || 'org-horizon');
+      executionResult = 'Executed: Enabled school_integration_enabled = 1 in SQLite. External credentials must still be configured before live sync.';
+    } else if (payload.action === 'mark_release_approved') {
+      db.prepare("UPDATE feature_inventory SET status = 'VERIFIED', evidence = ?, updated_at = ? WHERE id = 'feat-deployment'").run(
+        `Human owner approval signed by ${req.user!.email} at ${now}.`,
+        now
+      );
+      executionResult = `Executed: Production release sign-off recorded by ${req.user!.email}. Manual hosting deployment remains controlled externally.`;
+    }
+  }
+
+  db.prepare('UPDATE approval_requests SET status = ?, decided_by = ?, decided_at = ?, execution_result = ? WHERE id = ?').run(
+    decision,
+    req.user!.email,
+    now,
+    executionResult,
+    appr.id
+  );
+  logDevActivity('APPROVAL_DECISION', `${decision}: ${appr.title} — ${executionResult}`, req.user!.email, appr.id);
+  logAudit({ actorId: req.user!.sub, actorRole: 'admin', schoolId: req.user!.schoolId, action: `APPROVAL_${decision}`, resourceType: 'approval_request', resourceId: appr.id });
+  res.json({ ok: true, status: decision, executionResult });
+});
+
+app.post('/api/admin/reports/generate', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+  const level = req.body?.level === 'WEEKLY' || req.body?.level === 'RELEASE' ? req.body.level : 'DAILY';
+  const now = new Date().toISOString();
+  const id = `rpt-${level.toLowerCase()}-${crypto.randomUUID().slice(0, 6)}`;
+  const snapshot = {
+    generatedAt: now,
+    level,
+    features: db.prepare('SELECT feature_name, phase, status, test_summary, dependencies FROM feature_inventory').all(),
+    tests: db.prepare('SELECT test_id, suite, description, status, actual_result, executed_at FROM test_results').all(),
+    issues: db.prepare('SELECT id, severity, affected_feature, status, description FROM issue_register').all(),
+    approvals: db.prepare('SELECT id, title, status, decided_by, execution_result FROM approval_requests').all(),
+    recentActivity: db.prepare('SELECT event_type, description, actor, created_at FROM dev_activity_log ORDER BY created_at DESC LIMIT 20').all(),
+  };
+  db.prepare('INSERT INTO generated_reports (id, report_level, title, snapshot_json, generated_by, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+    id,
+    level,
+    `${level} Control Center Report — ${now.slice(0, 10)}`,
+    JSON.stringify(snapshot),
+    req.user!.email,
+    now
+  );
+  logDevActivity('REPORT_GENERATED', `Generated ${level} report snapshot ${id}.`, req.user!.email, id);
+  res.status(201).json({ ok: true, id, snapshot });
+});
+
+app.get('/api/admin/reports/:id/csv', requireAuth, requireRole('admin'), (req, res) => {
+  const row = db.prepare('SELECT * FROM generated_reports WHERE id = ?').get(req.params.id) as any;
+  if (!row) {
+    res.status(404).json({ error: 'Report not found.' });
+    return;
+  }
+  const snap = JSON.parse(row.snapshot_json);
+  const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [
+    'SECTION,ID_OR_NAME,CATEGORY_OR_PHASE,STATUS,DETAILS',
+    ...snap.features.map((f: any) => ['FEATURE', f.feature_name, f.phase, f.status, f.test_summary].map(esc).join(',')),
+    ...snap.tests.map((t: any) => ['TEST', t.test_id, t.suite, t.status, t.actual_result].map(esc).join(',')),
+    ...snap.issues.map((i: any) => ['ISSUE', i.id, i.severity, i.status, i.description].map(esc).join(',')),
+    ...snap.approvals.map((a: any) => ['APPROVAL', a.id, a.title, a.status, a.execution_result ?? 'Pending'].map(esc).join(',')),
+  ];
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${row.id}.csv"`);
+  res.send(lines.join('\n'));
+});
+
+// Global production error handler (never leaks raw stack traces to clients)
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  DB_META.queryErrors += 1;
+  console.error('Unhandled server error:', err);
+  if (!res.headersSent) {
+    res.status(500).json({ error: 'An unexpected server error occurred. Please try again.' });
+  }
+});
+
+// --- SERVER STARTUP (VITE MIDDLEWARE IN DEV, STATIC DIST IN PROD) ---
+const PORT = 3000;
+
+async function startServer() {
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(process.cwd(), 'dist/index.html'));
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`BULLY YOUR BESTIE server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

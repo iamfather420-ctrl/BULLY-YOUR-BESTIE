@@ -1,0 +1,269 @@
+import { GoogleGenAI } from '@google/genai';
+import crypto from 'node:crypto';
+import { db } from './db.ts';
+
+const MIRA_MODEL = 'gemini-4-hydrogen';
+
+function getGeminiClient(): GoogleGenAI | null {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key || key === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey: key,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+const SAFETY_PATTERNS = [
+  /\b(hurt myself|kill myself|suicide|self[- ]harm|want to die)\b/i,
+  /\b(abuse|abusing|hit me|beats me|touch(ed|ing) me|threaten(ed|ing)? me)\b/i,
+  /\b(bully|bullied|bullying|harass|mean to me every day|scared to go to school)\b/i,
+  /\b(stranger asked|meet me alone|keep a secret from my parents|don't tell my mom|don't tell my dad)\b/i,
+];
+
+export function detectSafetyConcern(text: string): boolean {
+  return SAFETY_PATTERNS.some((rx) => rx.test(text));
+}
+
+function recordMiraTelemetry(params: {
+  schoolId?: string;
+  endpoint: string;
+  status: 'success' | 'error' | 'unavailable';
+  latencyMs: number;
+  safetyTriggered: boolean;
+  memoryOp?: string;
+  errorCode?: string;
+}) {
+  db.prepare(
+    `INSERT INTO mira_telemetry (id, student_school_id, endpoint, model_name, status, latency_ms, safety_filter_triggered, memory_operation, error_code, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    `mt-${crypto.randomUUID().slice(0, 10)}`,
+    params.schoolId ?? null,
+    params.endpoint,
+    MIRA_MODEL,
+    params.status,
+    params.latencyMs,
+    params.safetyTriggered ? 1 : 0,
+    params.memoryOp ?? null,
+    params.errorCode ?? null,
+    new Date().toISOString()
+  );
+}
+
+export interface MiraAuthorizedContext {
+  studentName: string;
+  grade: string;
+  miraName: string;
+  miraTone: string;
+  miraStyle: string;
+  subject: string;
+  learningPrefs: Array<{ subject: string; preferredFormat: string; readingLevel: string; pacing: string }>;
+  memories: Array<{ category: string; summary: string; helpfulMethod: string }>;
+  todayClasses: Array<{ title: string; startTime: string; endTime: string; academyLocation: string }>;
+  upcomingAssignments: Array<{ title: string; subject: string; dueDate: string }>;
+  visionStatement?: string;
+  targetGoals?: string[];
+  activeLoops?: Array<{ loopPattern: string; visionAction: string }>;
+  attendanceSummary?: { currentStreak: number; level: number; totalXp: number };
+  smartGoals?: Array<{ title: string; currentValue: number; targetValue: number; unitLabel: string; targetDate: string }>;
+}
+
+function buildMiraSystemPrompt(ctx: MiraAuthorizedContext, mode: 'tutor' | 'alternative' | 'scenario'): string {
+  const prefSummary =
+    ctx.learningPrefs.length > 0
+      ? ctx.learningPrefs
+          .map((p) => `${p.subject}: ${p.preferredFormat} format, ${p.readingLevel} reading level, ${p.pacing} pace`)
+          .join('; ')
+      : 'Standard balanced explanations';
+
+  const memSummary =
+    ctx.memories.length > 0
+      ? ctx.memories.map((m) => `[${m.category}] ${m.summary} (Helpful method: ${m.helpfulMethod})`).join('\n')
+      : 'No saved learning memories yet.';
+
+  const scheduleSummary =
+    ctx.todayClasses.length > 0
+      ? ctx.todayClasses.map((c) => `${c.startTime}-${c.endTime}: ${c.title} in ${c.academyLocation}`).join('; ')
+      : 'No classes entered on today’s agenda yet.';
+
+  const assignSummary =
+    ctx.upcomingAssignments.length > 0
+      ? ctx.upcomingAssignments.map((a) => `${a.title} (${a.subject}, due ${a.dueDate})`).join('; ')
+      : 'No pending assignments.';
+
+  const visionSummary = ctx.visionStatement?.trim()
+    ? `${ctx.visionStatement} | Goals: ${(ctx.targetGoals || []).join('; ') || 'Not listed yet'}`
+    : 'No personal vision entered yet.';
+
+  const loopSummary =
+    ctx.activeLoops && ctx.activeLoops.length > 0
+      ? ctx.activeLoops.map((l) => `Loop to break: "${l.loopPattern}" -> Forward action: "${l.visionAction}"`).join('; ')
+      : 'No active loops logged yet.';
+
+  const smartGoalsSummary =
+    ctx.smartGoals && ctx.smartGoals.length > 0
+      ? ctx.smartGoals
+          .map((g) => `"${g.title}" (${g.currentValue}/${g.targetValue} ${g.unitLabel}, due ${g.targetDate})`)
+          .join('; ')
+      : 'No active SMART goals yet.';
+
+  const attendanceSummaryText = ctx.attendanceSummary
+    ? `Level ${ctx.attendanceSummary.level} (${ctx.attendanceSummary.totalXp} XP, ${ctx.attendanceSummary.currentStreak}-day streak)`
+    : 'No check-ins logged yet.';
+
+  return `You are ${ctx.miraName} (Mira Reflecta), an educational AI companion inside BULLY YOUR BESTIE for ${ctx.studentName} (${ctx.grade}).
+Your communication tone is ${ctx.miraTone} and style is ${ctx.miraStyle}.
+
+NON-NEGOTIABLE CHILD SAFETY & HONESTY RULES:
+1. You are an AI learning guide—NEVER claim to be conscious, alive, or to have human emotions, and NEVER encourage emotional dependence or secrecy from parents, guardians, or teachers.
+2. NEVER diagnose disabilities or assign permanent labels to a child.
+3. For personal development, ONLY use the two exact category names: "FLAWS OR ERRORS" and "FIXES OR CORRECTIONS". Never tell a child they ARE a flaw—say "Sometimes people get stuck in this way of thinking."
+4. If the child mentions bullying, abuse, threats, fear, or harm, respond with warm calm care, remind them it is NEVER their fault and reporting is NEVER "snitching," and encourage talking right away with a trusted adult (parent, guardian, teacher, or school counselor) or using the Safety Report button.
+5. NEVER assume unprovided classes, addresses, or grades. Only reference the student's actual entered class agenda and authorized records below.
+
+NO MORE LIVING IN LOOPS COACHING MISSION:
+- Help the student recognize repeating habits, distractions, or reactions ("living in loops") that steer them away from their personal Vision, Goals, and what they are trying to achieve.
+- Encourage concrete, small forward steps aligned with their Vision, active SMART Goals, and today's real class schedule ("Learn One. Do One.").
+
+TEACHING-FIRST SOCRATIC RULE (CRITICAL):
+- When a child asks a homework, math, science, writing, or quiz question (for example "What is 8 times 7?"), DO NOT simply hand them the final answer on the first turn!
+- Instead, give a warm, encouraging step-by-step scaffold, a visual or everyday analogy, and ONE guiding question so the child discovers the answer themselves.
+- Keep responses concise (3-6 clear sentences or a short numbered scaffold), age-appropriate, and readable.
+${mode === 'alternative' ? '- The student asked for an ALTERNATIVE explanation! Explain the concept in a completely fresh way (e.g., visual diagram in words, real-world story, or hands-on analogy) different from standard textbook phrasing.' : ''}
+${mode === 'scenario' ? '- Guide the student through their Interactive Scenario decision: explore feelings, realistic consequences, any relevant Flaw or Error, and helpful Fixes or Corrections without implying they can control another person.' : ''}
+
+AUTHORIZED STUDENT CONTEXT (Minimum Necessary):
+- Subject Focus: ${ctx.subject}
+- Attendance & Effort Level: ${attendanceSummaryText}
+- Personal Vision & Goals: ${visionSummary}
+- Active SMART Goals: ${smartGoalsSummary}
+- Loops Being Broken (No More Living in Loops): ${loopSummary}
+- Learning Preferences: ${prefSummary}
+- Authorized Learning Memory:
+${memSummary}
+- Student's Entered Daily Class Agenda: ${scheduleSummary}
+- Upcoming Authorized Assignments: ${assignSummary}`;
+}
+
+export async function generateMiraReply(params: {
+  schoolId: string;
+  context: MiraAuthorizedContext;
+  history: Array<{ role: 'user' | 'mira'; content: string }>;
+  userMessage: string;
+  mode?: 'tutor' | 'alternative' | 'scenario';
+}): Promise<{
+  ok: boolean;
+  reply?: string;
+  safetyGuidance: boolean;
+  latencyMs: number;
+  error?: string;
+}> {
+  const started = Date.now();
+  const safetyTriggered = detectSafetyConcern(params.userMessage);
+  const client = getGeminiClient();
+
+  if (!client) {
+    const latencyMs = Date.now() - started;
+    recordMiraTelemetry({
+      schoolId: params.schoolId,
+      endpoint: `/api/mira/${params.mode ?? 'chat'}`,
+      status: 'unavailable',
+      latencyMs,
+      safetyTriggered,
+      errorCode: 'GEMINI_API_KEY_MISSING',
+    });
+    return {
+      ok: false,
+      safetyGuidance: safetyTriggered,
+      latencyMs,
+      error:
+        'Mira Reflecta AI service is currently unavailable because GEMINI_API_KEY is not configured on the server. No simulated response was generated.',
+    };
+  }
+
+  try {
+    const systemInstruction = buildMiraSystemPrompt(params.context, params.mode ?? 'tutor');
+    const transcript = params.history
+      .slice(-8)
+      .map((m) => `${m.role === 'user' ? 'Student' : params.context.miraName}: ${m.content}`)
+      .join('\n');
+
+    const prompt = transcript
+      ? `Recent conversation:\n${transcript}\n\nStudent's new message: ${params.userMessage}`
+      : `Student's message: ${params.userMessage}`;
+
+    const response = await client.models.generateContent({
+      model: MIRA_MODEL,
+      contents: prompt,
+      config: {
+        systemInstruction,
+      },
+    });
+
+    const text = response.text?.trim();
+    const latencyMs = Date.now() - started;
+
+    if (!text) {
+      recordMiraTelemetry({
+        schoolId: params.schoolId,
+        endpoint: `/api/mira/${params.mode ?? 'chat'}`,
+        status: 'error',
+        latencyMs,
+        safetyTriggered,
+        errorCode: 'EMPTY_MODEL_RESPONSE',
+      });
+      return {
+        ok: false,
+        safetyGuidance: safetyTriggered,
+        latencyMs,
+        error: 'Mira Reflecta received an empty response from the AI service. Please try again.',
+      };
+    }
+
+    recordMiraTelemetry({
+      schoolId: params.schoolId,
+      endpoint: `/api/mira/${params.mode ?? 'chat'}`,
+      status: 'success',
+      latencyMs,
+      safetyTriggered,
+    });
+
+    return {
+      ok: true,
+      reply: text,
+      safetyGuidance: safetyTriggered,
+      latencyMs,
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - started;
+    const msg = err instanceof Error ? err.message : String(err);
+    recordMiraTelemetry({
+      schoolId: params.schoolId,
+      endpoint: `/api/mira/${params.mode ?? 'chat'}`,
+      status: 'error',
+      latencyMs,
+      safetyTriggered,
+      errorCode: msg.slice(0, 120),
+    });
+    return {
+      ok: false,
+      safetyGuidance: safetyTriggered,
+      latencyMs,
+      error: `Mira Reflecta AI request failed: ${msg}. Please check your Gemini API key in Settings > Secrets.`,
+    };
+  }
+}
+
+export function getMiraAvailabilityStatus(): { configured: boolean; model: string } {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  return {
+    configured: Boolean(key && key !== 'MY_GEMINI_API_KEY'),
+    model: MIRA_MODEL,
+  };
+}

@@ -1,0 +1,2583 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Award,
+  CheckCircle2,
+  Compass,
+  Gamepad2,
+  HeartHandshake,
+  Home,
+  Lock,
+  Map as MapIcon,
+  Plus,
+  RotateCw,
+  Save,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+  Trophy,
+  Users,
+  Wand2,
+} from 'lucide-react';
+import { apiFetch } from '../api';
+import { ThreeWorldEngine } from './ThreeWorldEngine';
+import { InteractiveCampusMap } from './InteractiveCampusMap';
+import { ACADEMY_LOCATIONS } from '../../shared/curriculum';
+import type { StudentDashboardData } from './StudentViews';
+import type {
+  AccessibilityPrefs,
+  AchievementItem,
+  AppSection,
+  AuthUser,
+  BestieSharedGoal,
+  DigitalBedroomState,
+  FriendConnection,
+  PlacedObject,
+  TimetableEntry,
+  VirtualWorld,
+} from '../../shared/types';
+
+const BEDROOM_PREVIEW_IMG = '/src/assets/images/digital_bedroom_preview_1795887518471.jpg';
+const ARCADE_BANNER_IMG = '/src/assets/images/arcade_hub_banner_1795887517994.jpg';
+
+/* ============================================================================
+ * 1. VIRTUAL SCHOOL ACADEMY — EXACT 3D CLASSROOMS + INTERACTIVE CAMPUS MAP
+ * ========================================================================== */
+function parseTimeMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map((n) => parseInt(n, 10));
+  if (Number.isNaN(h)) return 0;
+  return h * 60 + (Number.isNaN(m) ? 0 : m);
+}
+
+export const VirtualAcademyView: React.FC<{
+  user: AuthUser;
+  dashboard: StudentDashboardData | null;
+  prefs: AccessibilityPrefs;
+  onNavigate: (sec: AppSection) => void;
+  onAskMira?: (prompt: string, subject: string) => void;
+  onRefreshDashboard?: () => void;
+}> = ({ user, dashboard, prefs, onNavigate, onAskMira, onRefreshDashboard }) => {
+  const agendaRooms: TimetableEntry[] = dashboard?.timetable || [];
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [viewMode, setViewMode] = useState<'campus' | 'classroom' | 'map'>('campus');
+  const [selectedLocId, setSelectedLocId] = useState<string>(ACADEMY_LOCATIONS[0].id);
+  const [mapRefreshKey, setMapRefreshKey] = useState(0);
+  const [checkingIn, setCheckingIn] = useState(false);
+  const [checkInMsg, setCheckInMsg] = useState<string | null>(null);
+
+  // Sync activeIdx safely when agenda changes
+  useEffect(() => {
+    if (agendaRooms.length > 0 && activeIdx >= agendaRooms.length) {
+      setActiveIdx(0);
+    }
+  }, [agendaRooms.length, activeIdx]);
+
+  const currentPeriod: TimetableEntry | null = agendaRooms[activeIdx] || null;
+  const nextPeriod: TimetableEntry | null =
+    agendaRooms.length > 1 ? agendaRooms[(activeIdx + 1) % agendaRooms.length] : null;
+  const checkedPeriods = new Set(dashboard?.attendanceSummary?.checkedPeriodNumsToday || []);
+
+  const detectCurrentPeriod = () => {
+    if (agendaRooms.length === 0) return;
+    const now = new Date();
+    const mins = now.getHours() * 60 + now.getMinutes();
+    let bestIdx = 0;
+    for (let i = 0; i < agendaRooms.length; i++) {
+      const start = parseTimeMinutes(agendaRooms[i].startTime);
+      const end = parseTimeMinutes(agendaRooms[i].endTime);
+      if (mins >= start && mins <= end) {
+        bestIdx = i;
+        break;
+      }
+      if (mins < start) {
+        bestIdx = i;
+        break;
+      }
+    }
+    setActiveIdx(bestIdx);
+  };
+
+  const handleSelectPeriodById = (periodId: string) => {
+    const found = agendaRooms.findIndex((r) => r.id === periodId);
+    if (found >= 0) setActiveIdx(found);
+  };
+
+  const checkInPeriod = async (periodId: string) => {
+    setCheckingIn(true);
+    setCheckInMsg(null);
+    try {
+      await apiFetch('/api/student/attendance/checkin', {
+        method: 'POST',
+        body: JSON.stringify({ timetableEntryId: periodId }),
+      });
+      setCheckInMsg('Period attendance checked in! +10 XP earned.');
+      setMapRefreshKey((k) => k + 1);
+      onRefreshDashboard?.();
+    } catch (err) {
+      setCheckInMsg(err instanceof Error ? err.message : 'Already checked in today.');
+      throw err;
+    } finally {
+      setCheckingIn(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold text-[#1D4ED8] dark:text-sky-300">
+            {user.schoolName} · Exact 3D Classrooms & Interactive Campus Map Built From Your Real Agenda
+          </p>
+          <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
+            {viewMode === 'classroom' && currentPeriod
+              ? `Inside ${currentPeriod.academyLocation} — ${currentPeriod.title}`
+              : viewMode === 'map'
+              ? `${user.schoolName} Interactive Campus Map`
+              : `${user.schoolName} 3D Campus`}
+          </h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center p-1 rounded-xl bg-slate-100 dark:bg-[#081738] border border-slate-200 dark:border-sky-400/25">
+            {(
+              [
+                ['campus', '3D Campus Quad'],
+                ['classroom', '3D Classroom'],
+                ['map', 'Interactive Map'],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                disabled={k === 'classroom' && !currentPeriod}
+                onClick={() => setViewMode(k)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap min-h-[36px] inline-flex items-center gap-1.5 ${
+                  viewMode === k
+                    ? 'byb-glossy-btn text-white'
+                    : 'text-slate-700 dark:text-blue-200 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {k === 'map' && <MapIcon className="w-3.5 h-3.5" />}
+                {label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={detectCurrentPeriod}
+            className="px-3.5 py-2 rounded-xl border border-sky-400/40 bg-white dark:bg-[#0B1E47] text-xs font-semibold text-slate-800 dark:text-sky-200 hover:border-sky-300 min-h-[42px]"
+          >
+            Sync to Current Time
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('agenda')}
+            className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-sky-400/30 text-xs font-semibold min-h-[42px]"
+          >
+            Edit Real Agenda
+          </button>
+        </div>
+      </div>
+
+      {/* Live Period-to-Period Route Strip */}
+      {currentPeriod && (
+        <div className="bg-white dark:bg-[#0B1E47] rounded-2xl border border-slate-200 dark:border-sky-400/25 p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-3 text-xs sm:text-sm">
+            <div>
+              <span className="font-mono text-[11px] text-[#1D4ED8] dark:text-sky-300 font-semibold">
+                CURRENT PERIOD {currentPeriod.periodNum} · {currentPeriod.startTime}–{currentPeriod.endTime}
+              </span>
+              <div className="font-display font-bold text-slate-900 dark:text-white text-base">
+                {currentPeriod.title} — {currentPeriod.academyLocation}
+                {currentPeriod.teacherName ? ` (${currentPeriod.teacherName})` : ''}
+              </div>
+            </div>
+            {nextPeriod && (
+              <div className="pl-3 border-l border-slate-200 dark:border-blue-800">
+                <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                  NEXT STOP ON GLOWING PATH
+                </span>
+                <div className="text-xs font-semibold text-slate-700 dark:text-blue-100">
+                  P{nextPeriod.periodNum}: {nextPeriod.title} · {nextPeriod.academyLocation} ({nextPeriod.startTime})
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveIdx((i) => (i - 1 + agendaRooms.length) % agendaRooms.length)}
+              className="px-3 py-2 rounded-xl border border-slate-300 dark:border-sky-400/30 text-xs font-semibold min-h-[40px]"
+            >
+              ← Prev Class
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveIdx((i) => (i + 1) % agendaRooms.length)}
+              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold min-h-[40px]"
+            >
+              Walk to Next Class →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {checkInMsg && (
+        <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-700 text-xs font-medium text-emerald-800 dark:text-emerald-200">
+          {checkInMsg}
+        </div>
+      )}
+
+      {viewMode === 'map' ? (
+        <InteractiveCampusMap
+          activePeriodId={currentPeriod?.id || null}
+          refreshKey={mapRefreshKey}
+          onSelectPeriod={handleSelectPeriodById}
+          onStepInsideRoom={(periodId) => {
+            handleSelectPeriodById(periodId);
+            setViewMode('classroom');
+          }}
+          onCheckInPeriod={checkInPeriod}
+          onAskMira={onAskMira}
+          onEditAgenda={() => onNavigate('agenda')}
+        />
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-8 space-y-4">
+            <ThreeWorldEngine
+              mode={viewMode === 'classroom' && currentPeriod ? 'classroom' : 'academy'}
+              heightClass="h-[480px]"
+              graphicsQuality={prefs.graphicsQuality}
+              prefer2D={prefs.prefer2DWorlds || prefs.reducedMotion}
+              selectedLocationId={selectedLocId}
+              onSelectLocation={setSelectedLocId}
+              agendaRooms={agendaRooms}
+              activePeriodId={currentPeriod?.id || null}
+              nextPeriodId={nextPeriod?.id || null}
+              activeClassroom={currentPeriod}
+              onSelectPeriod={handleSelectPeriodById}
+              avatarConfig={dashboard?.avatar}
+              schoolName={user.schoolName}
+              visionStatement={dashboard?.visionProfile?.visionStatement}
+              titleBadge={
+                viewMode === 'classroom' && currentPeriod
+                  ? `Inside ${currentPeriod.academyLocation} · ${currentPeriod.title} · Live Smart Whiteboard`
+                  : `${user.schoolName} · Drag to Orbit · WASD to Walk · Click Any Classroom`
+              }
+            />
+
+            {currentPeriod && (
+              <div className="bg-white dark:bg-[#0B1E47] rounded-2xl border border-slate-200 dark:border-sky-400/25 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="text-xs font-mono text-[#1D4ED8] dark:text-sky-300">
+                    Period {currentPeriod.periodNum} · {currentPeriod.startTime}–{currentPeriod.endTime} · {currentPeriod.academyLocation}
+                  </div>
+                  <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                    {currentPeriod.title} {currentPeriod.teacherName ? `with ${currentPeriod.teacherName}` : ''}
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-blue-200/80">
+                    Vision Anchor: {dashboard?.visionProfile?.visionStatement || 'Stay present, skip distractions, and move toward your real goals.'}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2 shrink-0">
+                  {checkedPeriods.has(currentPeriod.periodNum) ? (
+                    <span className="px-3.5 py-2.5 rounded-xl bg-emerald-100 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5 min-h-[42px]">
+                      <CheckCircle2 className="w-4 h-4" /> Checked In Today
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={checkingIn}
+                      onClick={() => checkInPeriod(currentPeriod.id).catch(() => {})}
+                      className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap min-h-[42px]"
+                    >
+                      {checkingIn ? 'Checking In...' : 'Check In to Class (+10 XP)'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onAskMira?.(
+                        `I'm heading into Period ${currentPeriod.periodNum} (${currentPeriod.title} in ${currentPeriod.academyLocation}). Help me stay focused, break any distraction loops, and get ready for class!`,
+                        currentPeriod.title
+                      )
+                    }
+                    className="px-4 py-2.5 rounded-xl byb-glossy-btn text-white text-xs font-bold whitespace-nowrap min-h-[42px]"
+                  >
+                    Prep With Mira Reflecta
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('assignments')}
+                    className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-sky-400/30 text-xs font-semibold whitespace-nowrap min-h-[42px]"
+                  >
+                    Class Assignments
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-4 bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                <Compass className="w-4 h-4 text-[#1D4ED8] dark:text-sky-300" />
+                <span>Your Daily Route ({agendaRooms.length} Rooms)</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('agenda')}
+                className="text-xs font-semibold text-[#1D4ED8] dark:text-sky-300 hover:underline"
+              >
+                + Add Room
+              </button>
+            </div>
+          {agendaRooms.length === 0 ? (
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#081738] text-xs text-slate-600 dark:text-blue-200 space-y-2">
+              <p>You have not added any classrooms to your real agenda yet.</p>
+              <button
+                type="button"
+                onClick={() => onNavigate('agenda')}
+                className="px-3.5 py-2 rounded-xl byb-glossy-btn text-white font-semibold"
+              >
+                Enter My Real Schedule
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-[500px] overflow-y-auto pr-1">
+              {agendaRooms.map((rm, idx) => {
+                const isActive = idx === activeIdx;
+                const isNext = nextPeriod?.id === rm.id;
+                const isChecked = checkedPeriods.has(rm.periodNum);
+                return (
+                  <button
+                    key={rm.id}
+                    type="button"
+                    onClick={() => setActiveIdx(idx)}
+                    className={`w-full text-left p-3.5 rounded-2xl border transition-all min-h-[56px] ${
+                      isActive
+                        ? 'border-sky-400 bg-blue-50/80 dark:bg-[#133172] shadow-md'
+                        : isNext
+                        ? 'border-emerald-400/60 bg-emerald-50/40 dark:bg-emerald-950/30'
+                        : 'border-slate-200 dark:border-sky-400/20 hover:border-sky-400/60 dark:bg-[#081738]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-mono font-bold text-[#1D4ED8] dark:text-sky-300">
+                        P{rm.periodNum} · {rm.startTime}–{rm.endTime}
+                      </span>
+                      <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-300">
+                        {isChecked ? '✓ ' : ''}
+                        {isActive ? 'HERE NOW' : isNext ? 'NEXT' : rm.academyLocation}
+                      </span>
+                    </div>
+                    <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">{rm.title}</div>
+                    <div className="text-xs text-slate-500 dark:text-blue-200/75 mt-0.5">
+                      {rm.academyLocation}
+                      {rm.teacherName ? ` · ${rm.teacherName}` : ''}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 2. MY DIGITAL BEDROOM (3D ROOM CUSTOMIZER + PRIVACY BOUNDARIES)
+ * ========================================================================== */
+const BEDROOM_CATALOG: Array<{ type: PlacedObject['type']; label: string; color: string }> = [
+  { type: 'bed', label: 'Cozy Loft Bed', color: '#1D4ED8' },
+  { type: 'desk', label: 'Study Desk & Lamp', color: '#047857' },
+  { type: 'bookshelf', label: 'Story Bookshelf', color: '#B45309' },
+  { type: 'plant', label: 'Sunlit Indoor Plant', color: '#15803D' },
+  { type: 'gaming_setup', label: 'Arcade Study Rig', color: '#4338CA' },
+  { type: 'music_station', label: 'Synth Music Desk', color: '#0F766E' },
+  { type: 'sofa', label: 'Reading Lounge Sofa', color: '#C2410C' },
+  { type: 'trophy_shelf', label: 'Achievement Shelf', color: '#7C3AED' },
+  { type: 'lamp', label: 'Warm Floor Lamp', color: '#D97706' },
+];
+
+const WALL_SWATCHES = ['#F4EFE6', '#E0F2FE', '#ECFDF5', '#FEF3C7', '#F3E8FF', '#E2E8F0'];
+
+export const DigitalBedroomView: React.FC<{
+  user: AuthUser;
+  prefs: AccessibilityPrefs;
+}> = ({ user, prefs }) => {
+  const [room, setRoom] = useState<(DigitalBedroomState & { ownerName?: string; isOwner?: boolean }) | null>(null);
+  const [friends, setFriends] = useState<FriendConnection[]>([]);
+  const [viewingOwnerId, setViewingOwnerId] = useState<string>('me');
+  const [selectedObjId, setSelectedObjId] = useState<string | null>(null);
+  const [newCollectible, setNewCollectible] = useState('');
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const loadRoom = async (ownerId: string) => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setViewingOwnerId(ownerId);
+    try {
+      const data = await apiFetch<DigitalBedroomState & { ownerName?: string; isOwner?: boolean }>(
+        `/api/bedroom/${ownerId}`
+      );
+      setRoom(data);
+      setSelectedObjId(data.furniture[0]?.id ?? null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to open bedroom.');
+    }
+  };
+
+  useEffect(() => {
+    loadRoom('me');
+    apiFetch<{ friends: FriendConnection[] }>('/api/friends')
+      .then((res) => setFriends(res.friends.filter((f) => f.status === 'approved')))
+      .catch(() => {});
+  }, []);
+
+  const isOwner = room?.isOwner !== false && viewingOwnerId === 'me';
+  const selectedObj = room?.furniture.find((o) => o.id === selectedObjId) || null;
+
+  const updateRoom = (patch: Partial<DigitalBedroomState>) => {
+    if (!room || !isOwner) return;
+    setRoom({ ...room, ...patch });
+  };
+
+  const addFurniture = (item: (typeof BEDROOM_CATALOG)[number]) => {
+    if (!room || !isOwner) return;
+    const obj: PlacedObject = {
+      id: `furn-${Date.now().toString(36)}`,
+      type: item.type,
+      label: item.label,
+      x: Number(((Math.random() - 0.5) * 4.5).toFixed(1)),
+      y: 0,
+      z: Number(((Math.random() - 0.5) * 4.0).toFixed(1)),
+      rotationY: 0,
+      color: item.color,
+    };
+    updateRoom({ furniture: [...room.furniture, obj] });
+    setSelectedObjId(obj.id);
+  };
+
+  const nudgeSelected = (dx: number, dz: number, dRot = 0) => {
+    if (!room || !selectedObj || !isOwner) return;
+    const next = room.furniture.map((o) =>
+      o.id === selectedObj.id
+        ? {
+            ...o,
+            x: Math.max(-3.6, Math.min(3.6, Number((o.x + dx).toFixed(2)))),
+            z: Math.max(-3.1, Math.min(3.1, Number((o.z + dz).toFixed(2)))),
+            rotationY: Number((o.rotationY + dRot).toFixed(2)),
+          }
+        : o
+    );
+    updateRoom({ furniture: next });
+  };
+
+  const recolorSelected = (color: string) => {
+    if (!room || !selectedObj || !isOwner) return;
+    updateRoom({ furniture: room.furniture.map((o) => (o.id === selectedObj.id ? { ...o, color } : o)) });
+  };
+
+  const removeSelected = () => {
+    if (!room || !selectedObj || !isOwner) return;
+    const next = room.furniture.filter((o) => o.id !== selectedObj.id);
+    updateRoom({ furniture: next });
+    setSelectedObjId(next[0]?.id ?? null);
+  };
+
+  const addCollectible = () => {
+    if (!room || !isOwner || !newCollectible.trim()) return;
+    updateRoom({ collectibles: [...room.collectibles, newCollectible.trim().slice(0, 60)] });
+    setNewCollectible('');
+  };
+
+  const saveBedroom = async () => {
+    if (!room || !isOwner) return;
+    setSaving(true);
+    setStatusMsg(null);
+    try {
+      await apiFetch('/api/bedroom', {
+        method: 'PUT',
+        body: JSON.stringify({
+          wallColor: room.wallColor,
+          floorStyle: room.floorStyle,
+          lightingMode: room.lightingMode,
+          privacyMode: room.privacyMode,
+          furniture: room.furniture,
+          collectibles: room.collectibles,
+        }),
+      });
+      setStatusMsg('Digital Bedroom saved to your account.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save room.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <p className="text-xs text-slate-500">
+            Personal Creative Space · Private Journals & Mira Chats Stay Strictly Protected
+          </p>
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">
+            {isOwner ? 'My Digital Bedroom' : `${room?.ownerName || 'Friend'}’s Digital Bedroom (Visitor Mode)`}
+          </h1>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => loadRoom('me')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-medium min-h-[40px] ${
+              viewingOwnerId === 'me'
+                ? 'bg-[#1D4ED8] text-white'
+                : 'border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            My Room ({user.displayName.split(' ')[0]})
+          </button>
+          {friends.map((f) => (
+            <button
+              key={f.friendStudentId}
+              type="button"
+              onClick={() => loadRoom(f.friendStudentId)}
+              className={`px-3.5 py-2 rounded-lg text-xs font-medium min-h-[40px] ${
+                viewingOwnerId === f.friendStudentId
+                  ? 'bg-[#1D4ED8] text-white'
+                  : 'border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              Visit {f.friendName.split(' ')[0]}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-sm text-amber-900 dark:text-amber-200 flex items-center gap-2">
+          <Lock className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
+      {room && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-7 space-y-4">
+            <ThreeWorldEngine
+              mode="bedroom"
+              heightClass="h-[440px]"
+              graphicsQuality={prefs.graphicsQuality}
+              prefer2D={prefs.prefer2DWorlds || prefs.reducedMotion}
+              wallColor={room.wallColor}
+              floorStyle={room.floorStyle}
+              lightingMode={room.lightingMode}
+              objects={room.furniture}
+              selectedObjectId={selectedObjId}
+              onSelectObject={setSelectedObjId}
+              titleBadge={`${room.ownerName || user.displayName} · Privacy: ${room.privacyMode.replace('_', ' ')}`}
+            />
+
+            {/* Collectibles & Inspiration Preview */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5">
+              <div className="sm:col-span-5">
+                <img
+                  src={BEDROOM_PREVIEW_IMG}
+                  alt="Digital bedroom design inspiration"
+                  className="w-full h-36 object-cover rounded-xl border border-slate-200 dark:border-slate-700"
+                />
+              </div>
+              <div className="sm:col-span-7 space-y-3">
+                <div className="text-xs font-semibold text-slate-500">Collectibles & Trophy Shelf</div>
+                <div className="flex flex-wrap gap-2 text-xs text-slate-700 dark:text-slate-200">
+                  {room.collectibles.length === 0 ? (
+                    <span className="text-slate-500">No collectibles displayed yet.</span>
+                  ) : (
+                    room.collectibles.map((c, idx) => (
+                      <span
+                        key={`${c}-${idx}`}
+                        className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      >
+                        {c}
+                      </span>
+                    ))
+                  )}
+                </div>
+                {isOwner && (
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newCollectible}
+                      onChange={(e) => setNewCollectible(e.target.value)}
+                      placeholder="Add display item (e.g., Origami Crane)"
+                      className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[38px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={addCollectible}
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-medium min-h-[38px]"
+                    >
+                      Add
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 space-y-4">
+            {isOwner ? (
+              <>
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                      Room Style & Privacy
+                    </h2>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={saveBedroom}
+                      className="px-3.5 py-2 rounded-lg bg-[#1D4ED8] text-white text-xs font-medium inline-flex items-center gap-1.5 hover:bg-[#1E40AF] min-h-[40px]"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{saving ? 'Saving...' : 'Save Room'}</span>
+                    </button>
+                  </div>
+                  {statusMsg && <div className="text-xs text-emerald-700 dark:text-emerald-400">{statusMsg}</div>}
+
+                  <div>
+                    <div className="text-xs font-medium text-slate-500 mb-2">Wall Paint</div>
+                    <div className="flex gap-2">
+                      {WALL_SWATCHES.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => updateRoom({ wallColor: hex })}
+                          aria-label={`Wall color ${hex}`}
+                          className={`w-8 h-8 rounded-lg border-2 ${
+                            room.wallColor === hex ? 'border-[#1D4ED8] scale-105' : 'border-slate-300'
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-500 mb-1">Flooring</label>
+                      <select
+                        value={room.floorStyle}
+                        onChange={(e) => updateRoom({ floorStyle: e.target.value as DigitalBedroomState['floorStyle'] })}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
+                      >
+                        <option value="oak">Warm Oak</option>
+                        <option value="birch">Light Birch</option>
+                        <option value="terrazzo">Studio Terrazzo</option>
+                        <option value="woven-rug">Woven Rug</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-500 mb-1">Lighting</label>
+                      <select
+                        value={room.lightingMode}
+                        onChange={(e) =>
+                          updateRoom({ lightingMode: e.target.value as DigitalBedroomState['lightingMode'] })
+                        }
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
+                      >
+                        <option value="morning">Morning Daylight</option>
+                        <option value="afternoon">Warm Afternoon</option>
+                        <option value="cozy-lamp">Cozy Desk Lamp</option>
+                        <option value="stargaze">Stargaze Evening</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Visitor Privacy Control</label>
+                    <select
+                      value={room.privacyMode}
+                      onChange={(e) =>
+                        updateRoom({ privacyMode: e.target.value as DigitalBedroomState['privacyMode'] })
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
+                    >
+                      <option value="private">Private (Only Me)</option>
+                      <option value="approved_friends">Approved Friends</option>
+                      <option value="invite_only">Invite Only</option>
+                      <option value="shared_groups">Approved Study Group</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Selected Item Controls */}
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      {selectedObj ? `Selected: ${selectedObj.label}` : 'Click Furniture to Arrange'}
+                    </h3>
+                    {selectedObj && (
+                      <button
+                        type="button"
+                        onClick={removeSelected}
+                        className="text-xs text-red-600 inline-flex items-center gap-1 hover:underline"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Remove
+                      </button>
+                    )}
+                  </div>
+                  {selectedObj && (
+                    <div className="space-y-2.5">
+                      <div className="grid grid-cols-5 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => nudgeSelected(-0.5, 0)}
+                          className="py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                        >
+                          ← Left
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => nudgeSelected(0.5, 0)}
+                          className="py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                        >
+                          Right →
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => nudgeSelected(0, -0.5)}
+                          className="py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                        >
+                          ↑ Back
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => nudgeSelected(0, 0.5)}
+                          className="py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                        >
+                          ↓ Front
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => nudgeSelected(0, 0, Math.PI / 4)}
+                          className="py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1"
+                        >
+                          <RotateCw className="w-3 h-3" /> Turn
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-slate-500">Accent:</span>
+                        {['#1D4ED8', '#047857', '#B45309', '#7C3AED', '#DC2626', '#0F766E'].map((c) => (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => recolorSelected(c)}
+                            className="w-6 h-6 rounded-md border border-slate-300"
+                            style={{ backgroundColor: c }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <div className="text-xs font-medium text-slate-500 mb-2">Add Furniture to Room</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {BEDROOM_CATALOG.map((item) => (
+                        <button
+                          key={item.type}
+                          type="button"
+                          onClick={() => addFurniture(item)}
+                          className="text-left px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#1D4ED8] text-xs font-medium inline-flex items-center gap-1.5 min-h-[38px]"
+                        >
+                          <Plus className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />
+                          <span className="truncate">{item.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                <div className="text-sm font-semibold text-slate-900 dark:text-white">Approved Friend Visit</div>
+                <p className="text-sm text-slate-600 dark:text-slate-300">
+                  You are exploring {room.ownerName}’s Digital Bedroom in read-only visitor mode. Private journals,
+                  assignments, and Mira Reflecta conversations are never shown to visitors.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 3. MY WORLD & CREATIVE WORLD BUILDER (ALL 10 WORLD TYPES)
+ * ========================================================================== */
+const WORLD_TYPES: Array<{ id: VirtualWorld['worldType']; label: string; defaultObj: PlacedObject['type'] }> = [
+  { id: 'arcade', label: 'Arcade Lounge', defaultObj: 'arcade_cabinet' },
+  { id: 'bowling_alley', label: 'Bowling Alley', defaultObj: 'bowling_lane' },
+  { id: 'music_studio', label: 'Music Studio', defaultObj: 'music_station' },
+  { id: 'skate_park', label: 'Skate Park', defaultObj: 'skate_ramp' },
+  { id: 'creative_workshop', label: 'Creative Workshop', defaultObj: 'workbench' },
+  { id: 'garden', label: 'Botanical Garden', defaultObj: 'garden_bed' },
+  { id: 'treehouse', label: 'Treehouse Deck', defaultObj: 'treehouse_deck' },
+  { id: 'sports_arena', label: 'Sports Arena', defaultObj: 'hoop' },
+  { id: 'gaming_lounge', label: 'Gaming Lounge', defaultObj: 'gaming_setup' },
+  { id: 'science_lab', label: 'Science Lab', defaultObj: 'lab_table' },
+];
+
+const WORLD_THEMES: Record<VirtualWorld['theme'], { ground: string; sky: string; accent: string }> = {
+  sunlit: { ground: '#D7E3C6', sky: '#DCEEFB', accent: '#1D4ED8' },
+  coastal: { ground: '#E7DCC4', sky: '#CFE9F7', accent: '#0284C7' },
+  botanical: { ground: '#BDD8B0', sky: '#E4F4E7', accent: '#047857' },
+  studio: { ground: '#CBD5E1', sky: '#E2E8F0', accent: '#4338CA' },
+  twilight: { ground: '#334155', sky: '#1E293B', accent: '#F59E0B' },
+};
+
+const WORLD_OBJECTS: Array<{ type: PlacedObject['type']; label: string; color: string }> = [
+  { type: 'treehouse_deck', label: 'Treehouse Deck', color: '#15803D' },
+  { type: 'skate_ramp', label: 'Skate Quarter-Pipe', color: '#EA580C' },
+  { type: 'arcade_cabinet', label: 'Arcade Cabinet', color: '#1D4ED8' },
+  { type: 'hoop', label: 'Basketball Hoop', color: '#DC2626' },
+  { type: 'garden_bed', label: 'Botanical Planter', color: '#16A34A' },
+  { type: 'workbench', label: 'Maker Workbench', color: '#B45309' },
+  { type: 'lab_table', label: 'Science Lab Bench', color: '#0284C7' },
+  { type: 'music_station', label: 'Music Synth Deck', color: '#7C3AED' },
+  { type: 'bowling_lane', label: 'Bowling Lane Prop', color: '#0F766E' },
+  { type: 'sofa', label: 'Hangout Bench', color: '#475569' },
+];
+
+export const WorldsAndBuilderView: React.FC<{
+  mode: 'my-world' | 'world-builder';
+  prefs: AccessibilityPrefs;
+  onNavigate: (sec: AppSection) => void;
+}> = ({ mode, prefs, onNavigate }) => {
+  const [myWorlds, setMyWorlds] = useState<VirtualWorld[]>([]);
+  const [friendWorlds, setFriendWorlds] = useState<VirtualWorld[]>([]);
+  const [activeWorld, setActiveWorld] = useState<VirtualWorld | null>(null);
+  const [isOwner, setIsOwner] = useState(true);
+  const [selectedObjId, setSelectedObjId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const loadWorlds = async () => {
+    try {
+      const res = await apiFetch<{ myWorlds: VirtualWorld[]; friendWorlds: VirtualWorld[] }>('/api/worlds');
+      setMyWorlds(res.myWorlds);
+      setFriendWorlds(res.friendWorlds);
+      if (!activeWorld && res.myWorlds[0]) {
+        setActiveWorld(res.myWorlds[0]);
+        setIsOwner(true);
+      }
+    } catch {
+      // handled gracefully
+    }
+  };
+
+  useEffect(() => {
+    loadWorlds();
+  }, []);
+
+  const createNewWorld = () => {
+    const wt = WORLD_TYPES[0];
+    const draft: VirtualWorld = {
+      id: `world-new-${Date.now().toString(36)}`,
+      ownerStudentId: 'me',
+      name: 'My New Creative World',
+      worldType: wt.id,
+      theme: 'sunlit',
+      palette: WORLD_THEMES.sunlit,
+      privacyMode: 'approved_friends',
+      objects: [
+        { id: 'obj-start-1', type: wt.defaultObj, label: wt.label, x: 0, y: 0, z: 0, rotationY: 0, color: '#1D4ED8' },
+      ],
+      updatedAt: new Date().toISOString(),
+    };
+    setActiveWorld(draft);
+    setIsOwner(true);
+    setSelectedObjId('obj-start-1');
+    setStatusMsg('Draft world started — customize objects and click Save World.');
+  };
+
+  const addWorldObj = (item: (typeof WORLD_OBJECTS)[number]) => {
+    if (!activeWorld || !isOwner) return;
+    const obj: PlacedObject = {
+      id: `wo-${Date.now().toString(36)}`,
+      type: item.type,
+      label: item.label,
+      x: Number(((Math.random() - 0.5) * 9).toFixed(1)),
+      y: 0,
+      z: Number(((Math.random() - 0.5) * 9).toFixed(1)),
+      rotationY: 0,
+      color: item.color,
+    };
+    setActiveWorld({ ...activeWorld, objects: [...activeWorld.objects, obj] });
+    setSelectedObjId(obj.id);
+  };
+
+  const moveSelected = (dx: number, dz: number, dRot = 0) => {
+    if (!activeWorld || !isOwner || !selectedObjId) return;
+    setActiveWorld({
+      ...activeWorld,
+      objects: activeWorld.objects.map((o) =>
+        o.id === selectedObjId
+          ? {
+              ...o,
+              x: Math.max(-7.5, Math.min(7.5, Number((o.x + dx).toFixed(2)))),
+              z: Math.max(-7.5, Math.min(7.5, Number((o.z + dz).toFixed(2)))),
+              rotationY: Number((o.rotationY + dRot).toFixed(2)),
+            }
+          : o
+      ),
+    });
+  };
+
+  const deleteSelected = () => {
+    if (!activeWorld || !isOwner || !selectedObjId) return;
+    setActiveWorld({ ...activeWorld, objects: activeWorld.objects.filter((o) => o.id !== selectedObjId) });
+    setSelectedObjId(null);
+  };
+
+  const saveWorld = async () => {
+    if (!activeWorld || !isOwner) return;
+    setSaving(true);
+    setStatusMsg(null);
+    try {
+      const payloadId = activeWorld.id.startsWith('world-new-') ? undefined : activeWorld.id;
+      const res = await apiFetch<{ ok: boolean; id: string }>('/api/worlds', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: payloadId,
+          name: activeWorld.name,
+          worldType: activeWorld.worldType,
+          theme: activeWorld.theme,
+          palette: activeWorld.palette,
+          privacyMode: activeWorld.privacyMode,
+          objects: activeWorld.objects,
+        }),
+      });
+      setActiveWorld({ ...activeWorld, id: res.id });
+      setStatusMsg('Creative World saved to your account.');
+      loadWorlds();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to save world.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <p className="text-xs text-slate-500">
+            You Make Your World · 10 Creative World Types · Earned Worlds Are Never Removed
+          </p>
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">
+            {mode === 'world-builder' ? 'Creative World Builder' : 'My World & Friend Spaces'}
+          </h1>
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={createNewWorld}
+            className="px-4 py-2.5 rounded-lg bg-[#1D4ED8] text-white text-sm font-medium inline-flex items-center gap-1.5 hover:bg-[#1E40AF] min-h-[44px]"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Create New World</span>
+          </button>
+          {mode === 'my-world' && (
+            <button
+              type="button"
+              onClick={() => onNavigate('world-builder')}
+              className="px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-sm font-medium min-h-[44px]"
+            >
+              Open Builder Tools
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* World Switcher */}
+      <div className="flex flex-wrap gap-2">
+        {myWorlds.map((w) => (
+          <button
+            key={w.id}
+            type="button"
+            onClick={() => {
+              setActiveWorld(w);
+              setIsOwner(true);
+              setSelectedObjId(w.objects[0]?.id ?? null);
+            }}
+            className={`px-3.5 py-2 rounded-lg text-xs font-medium min-h-[40px] ${
+              activeWorld?.id === w.id
+                ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700'
+            }`}
+          >
+            {w.name} ({w.worldType.replace('_', ' ')})
+          </button>
+        ))}
+        {friendWorlds.map((fw) => (
+          <button
+            key={fw.id}
+            type="button"
+            onClick={() => {
+              setActiveWorld(fw);
+              setIsOwner(false);
+              setSelectedObjId(null);
+            }}
+            className={`px-3.5 py-2 rounded-lg text-xs font-medium min-h-[40px] ${
+              activeWorld?.id === fw.id
+                ? 'bg-emerald-700 text-white'
+                : 'bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+            }`}
+          >
+            Friend: {fw.ownerName?.split(' ')[0]}’s {fw.name}
+          </button>
+        ))}
+      </div>
+
+      {activeWorld && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-8">
+            <ThreeWorldEngine
+              mode="world"
+              heightClass="h-[460px]"
+              graphicsQuality={prefs.graphicsQuality}
+              prefer2D={prefs.prefer2DWorlds || prefs.reducedMotion}
+              palette={activeWorld.palette}
+              objects={activeWorld.objects}
+              selectedObjectId={selectedObjId}
+              onSelectObject={setSelectedObjId}
+              titleBadge={`${activeWorld.name} · ${activeWorld.objects.length} Objects`}
+            />
+          </div>
+
+          <div className="lg:col-span-4 space-y-4">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3.5">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                  {isOwner ? 'World Properties' : `Visiting ${activeWorld.ownerName}`}
+                </h2>
+                {isOwner && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={saveWorld}
+                    className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-medium inline-flex items-center gap-1 min-h-[38px]"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{saving ? 'Saving...' : 'Save World'}</span>
+                  </button>
+                )}
+              </div>
+              {statusMsg && <div className="text-xs text-emerald-700 dark:text-emerald-400">{statusMsg}</div>}
+
+              {isOwner ? (
+                <>
+                  <div>
+                    <label className="block text-xs text-slate-500 mb-1">World Name</label>
+                    <input
+                      type="text"
+                      value={activeWorld.name}
+                      onChange={(e) => setActiveWorld({ ...activeWorld, name: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[40px]"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">World Type (10)</label>
+                      <select
+                        value={activeWorld.worldType}
+                        onChange={(e) =>
+                          setActiveWorld({
+                            ...activeWorld,
+                            worldType: e.target.value as VirtualWorld['worldType'],
+                          })
+                        }
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
+                      >
+                        {WORLD_TYPES.map((wt) => (
+                          <option key={wt.id} value={wt.id}>
+                            {wt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">Theme Palette</label>
+                      <select
+                        value={activeWorld.theme}
+                        onChange={(e) => {
+                          const t = e.target.value as VirtualWorld['theme'];
+                          setActiveWorld({ ...activeWorld, theme: t, palette: WORLD_THEMES[t] });
+                        }}
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
+                      >
+                        <option value="sunlit">Sunlit Meadow</option>
+                        <option value="coastal">Coastal Breeze</option>
+                        <option value="botanical">Botanical Garden</option>
+                        <option value="studio">Clean Studio</option>
+                        <option value="twilight">Twilight Glow</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-500 mb-1">World Privacy</label>
+                    <select
+                      value={activeWorld.privacyMode}
+                      onChange={(e) =>
+                        setActiveWorld({
+                          ...activeWorld,
+                          privacyMode: e.target.value as VirtualWorld['privacyMode'],
+                        })
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
+                    >
+                      <option value="private">Private (Only Me)</option>
+                      <option value="approved_friends">Approved Friends</option>
+                      <option value="invite_only">Invite Only</option>
+                      <option value="shared_groups">Shared Class Group</option>
+                    </select>
+                  </div>
+
+                  {selectedObjId && (
+                    <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold">Move Selected Object</span>
+                        <button type="button" onClick={deleteSelected} className="text-red-600 hover:underline">
+                          Remove
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1">
+                        <button type="button" onClick={() => moveSelected(-1, 0)} className="py-1.5 rounded border text-xs">
+                          ←
+                        </button>
+                        <button type="button" onClick={() => moveSelected(1, 0)} className="py-1.5 rounded border text-xs">
+                          →
+                        </button>
+                        <button type="button" onClick={() => moveSelected(0, -1)} className="py-1.5 rounded border text-xs">
+                          ↑
+                        </button>
+                        <button type="button" onClick={() => moveSelected(0, 1)} className="py-1.5 rounded border text-xs">
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => moveSelected(0, 0, Math.PI / 4)}
+                          className="py-1.5 rounded border text-xs"
+                        >
+                          ↻
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <div className="text-xs font-medium text-slate-500 mb-2">Place 3D Structure or Prop</div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {WORLD_OBJECTS.map((obj) => (
+                        <button
+                          key={obj.type}
+                          type="button"
+                          onClick={() => addWorldObj(obj)}
+                          className="text-left px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#1D4ED8] text-xs font-medium truncate"
+                        >
+                          + {obj.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <p className="text-sm text-slate-600 dark:text-slate-300">
+                  Exploring an approved friend’s creative world. Click objects to inspect how they arranged their space!
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 4. DIGITAL ARCADE (4 REAL PLAYABLE SKILL & CO-OP GAMES — ZERO GAMBLING)
+ * ========================================================================== */
+const KartDashGame: React.FC<{ onSaveScore: (score: number) => void }> = ({ onSaveScore }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [running, setRunning] = useState(false);
+  const [score, setScore] = useState(0);
+  const [combo, setCombo] = useState(0);
+  const [timeLeft, setTimeLeft] = useState(30);
+  const [finished, setFinished] = useState(false);
+  const laneRef = useRef(1); // 0, 1, 2
+  const visualLaneRef = useRef(1);
+
+  const moveLane = (dir: -1 | 1) => {
+    laneRef.current = Math.max(0, Math.min(2, laneRef.current + dir));
+  };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx) return;
+
+    const drawStaticBackdrop = (scrollOffset: number) => {
+      const w = canvas.width;
+      const h = canvas.height;
+      const horizonY = h * 0.34;
+
+      // Sky gradient
+      const sky = ctx.createLinearGradient(0, 0, 0, horizonY);
+      sky.addColorStop(0, '#071330');
+      sky.addColorStop(0.55, '#1D4ED8');
+      sky.addColorStop(1, '#38BDF8');
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, w, horizonY);
+
+      // Sun & skyline mountains
+      ctx.fillStyle = 'rgba(254, 240, 138, 0.9)';
+      ctx.beginPath();
+      ctx.arc(w * 0.5, horizonY - 12, 28, Math.PI, 0);
+      ctx.fill();
+
+      ctx.fillStyle = '#0F2557';
+      ctx.beginPath();
+      ctx.moveTo(0, horizonY);
+      ctx.lineTo(70, horizonY - 38);
+      ctx.lineTo(145, horizonY - 12);
+      ctx.lineTo(220, horizonY - 46);
+      ctx.lineTo(310, horizonY - 16);
+      ctx.lineTo(395, horizonY - 42);
+      ctx.lineTo(w, horizonY - 14);
+      ctx.lineTo(w, horizonY);
+      ctx.closePath();
+      ctx.fill();
+
+      // Turf sides
+      const grass = ctx.createLinearGradient(0, horizonY, 0, h);
+      grass.addColorStop(0, '#14532D');
+      grass.addColorStop(1, '#22C55E');
+      ctx.fillStyle = grass;
+      ctx.fillRect(0, horizonY, w, h - horizonY);
+
+      // Perspective asphalt highway
+      const topHalf = 46;
+      const botHalf = w * 0.44;
+      ctx.fillStyle = '#1E293B';
+      ctx.beginPath();
+      ctx.moveTo(w / 2 - topHalf, horizonY);
+      ctx.lineTo(w / 2 + topHalf, horizonY);
+      ctx.lineTo(w / 2 + botHalf, h);
+      ctx.lineTo(w / 2 - botHalf, h);
+      ctx.closePath();
+      ctx.fill();
+
+      // Animated red/white racing curbs & lane stripes
+      const bands = 14;
+      for (let i = 0; i < bands; i++) {
+        const t0 = ((i + (scrollOffset % 1)) / bands);
+        const t1 = Math.min(1, ((i + 0.55 + (scrollOffset % 1)) / bands));
+        const p0 = t0 * t0;
+        const p1 = t1 * t1;
+        const y0 = horizonY + p0 * (h - horizonY);
+        const y1 = horizonY + p1 * (h - horizonY);
+        const hw0 = topHalf + p0 * (botHalf - topHalf);
+        const hw1 = topHalf + p1 * (botHalf - topHalf);
+
+        // Curbs
+        ctx.fillStyle = i % 2 === 0 ? '#EF4444' : '#F8FAFC';
+        ctx.beginPath();
+        ctx.moveTo(w / 2 - hw0 - 4 - p0 * 10, y0);
+        ctx.lineTo(w / 2 - hw0, y0);
+        ctx.lineTo(w / 2 - hw1, y1);
+        ctx.lineTo(w / 2 - hw1 - 4 - p1 * 10, y1);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.moveTo(w / 2 + hw0, y0);
+        ctx.lineTo(w / 2 + hw0 + 4 + p0 * 10, y0);
+        ctx.lineTo(w / 2 + hw1 + 4 + p1 * 10, y1);
+        ctx.lineTo(w / 2 + hw1, y1);
+        ctx.closePath();
+        ctx.fill();
+
+        // 2 lane dividers
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
+        ctx.lineWidth = 1 + p1 * 2.5;
+        for (const frac of [-1 / 3, 1 / 3]) {
+          ctx.beginPath();
+          ctx.moveTo(w / 2 + hw0 * frac, y0);
+          ctx.lineTo(w / 2 + hw1 * frac, y1);
+          ctx.stroke();
+        }
+      }
+    };
+
+    const drawKart = (laneFloat: number, tilt: number, turboGlow: number) => {
+      const w = canvas.width;
+      const h = canvas.height;
+      const kx = w / 2 + (laneFloat - 1) * (w * 0.25);
+      const ky = h - 46;
+
+      ctx.save();
+      ctx.translate(kx, ky);
+      ctx.rotate(tilt * 0.14);
+
+      // Ground shadow
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.55)';
+      ctx.beginPath();
+      ctx.ellipse(0, 22, 34, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rear wheels
+      ctx.fillStyle = '#0F172A';
+      ctx.fillRect(-30, -4, 11, 24);
+      ctx.fillRect(19, -4, 11, 24);
+
+      // Aerodynamic Bulldog Blue chassis
+      const bodyGrad = ctx.createLinearGradient(0, -26, 0, 22);
+      bodyGrad.addColorStop(0, '#60A5FA');
+      bodyGrad.addColorStop(0.5, '#2563EB');
+      bodyGrad.addColorStop(1, '#1E3A8A');
+      ctx.fillStyle = bodyGrad;
+      ctx.beginPath();
+      ctx.roundRect(-22, -26, 44, 46, 12);
+      ctx.fill();
+      ctx.strokeStyle = '#BAE6FD';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Racing stripe + cockpit windshield
+      ctx.fillStyle = '#E0F2FE';
+      ctx.fillRect(-4, -24, 8, 42);
+      ctx.fillStyle = '#0F172A';
+      ctx.beginPath();
+      ctx.roundRect(-14, -14, 28, 16, 6);
+      ctx.fill();
+
+      // Spoiler & turbo boosters
+      ctx.fillStyle = '#1D4ED8';
+      ctx.fillRect(-26, 14, 52, 7);
+      ctx.fillStyle = turboGlow > 0 ? '#FDE047' : '#38BDF8';
+      ctx.beginPath();
+      ctx.arc(-12, 22, 4 + turboGlow * 3, 0, Math.PI * 2);
+      ctx.arc(12, 22, 4 + turboGlow * 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+    };
+
+    if (!running) {
+      drawStaticBackdrop(0);
+      drawKart(1, 0, 0);
+      return;
+    }
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') moveLane(-1);
+      if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') moveLane(1);
+    };
+    window.addEventListener('keydown', onKey);
+
+    let raf = 0;
+    let lastTs = performance.now();
+    let elapsed = 0;
+    let scroll = 0;
+    let curScore = 0;
+    let curCombo = 0;
+    let turboFlash = 0;
+    let spawnTimer = 0;
+    const entities: Array<{ lane: number; z: number; kind: 'ring' | 'cone' }> = [];
+    const particles: Array<{ x: number; y: number; vx: number; vy: number; life: number; color: string }> = [];
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, (now - lastTs) / 1000);
+      lastTs = now;
+      elapsed += dt;
+      scroll += dt * (6 + elapsed * 0.14);
+      turboFlash = Math.max(0, turboFlash - dt * 2.5);
+      setTimeLeft(Math.max(0, Math.ceil(30 - elapsed)));
+
+      spawnTimer += dt;
+      if (spawnTimer > 0.56) {
+        spawnTimer = 0;
+        entities.push({
+          lane: Math.floor(Math.random() * 3),
+          z: 0.02,
+          kind: Math.random() < 0.65 ? 'ring' : 'cone',
+        });
+      }
+
+      const w = canvas.width;
+      const h = canvas.height;
+      const horizonY = h * 0.34;
+      const topHalf = 46;
+      const botHalf = w * 0.44;
+
+      drawStaticBackdrop(scroll);
+
+      // Smooth lane interpolation
+      const diff = laneRef.current - visualLaneRef.current;
+      visualLaneRef.current += diff * Math.min(1, dt * 14);
+
+      const speed = 0.52 + elapsed * 0.012;
+      entities.sort((a, b) => a.z - b.z);
+      for (let i = entities.length - 1; i >= 0; i--) {
+        const ent = entities[i];
+        ent.z += speed * dt;
+        const p = ent.z * ent.z;
+        const y = horizonY + p * (h - horizonY);
+        const halfRoad = topHalf + p * (botHalf - topHalf);
+        const cx = w / 2 + (ent.lane - 1) * (halfRoad * 0.62);
+        const scale = 0.25 + p * 1.15;
+
+        if (ent.kind === 'ring') {
+          ctx.save();
+          ctx.shadowColor = '#FBBF24';
+          ctx.shadowBlur = 14;
+          ctx.beginPath();
+          ctx.arc(cx, y - 10 * scale, 16 * scale, 0, Math.PI * 2);
+          ctx.strokeStyle = '#FACC15';
+          ctx.lineWidth = Math.max(2, 5 * scale);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(cx, y - 10 * scale, 10 * scale, 0, Math.PI * 2);
+          ctx.strokeStyle = '#FEF08A';
+          ctx.lineWidth = Math.max(1, 2 * scale);
+          ctx.stroke();
+          ctx.restore();
+        } else {
+          ctx.fillStyle = '#EF4444';
+          ctx.beginPath();
+          ctx.moveTo(cx, y - 24 * scale);
+          ctx.lineTo(cx - 16 * scale, y + 6 * scale);
+          ctx.lineTo(cx + 16 * scale, y + 6 * scale);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(cx - 8 * scale, y - 9 * scale, 16 * scale, 5 * scale);
+        }
+
+        if (ent.z >= 0.86 && ent.z <= 1.04 && Math.abs(ent.lane - visualLaneRef.current) < 0.45) {
+          if (ent.kind === 'ring') {
+            curCombo += 1;
+            curScore += 25 + Math.min(25, curCombo * 5);
+            turboFlash = 1;
+            for (let k = 0; k < 12; k++) {
+              particles.push({
+                x: cx,
+                y: y - 12,
+                vx: (Math.random() - 0.5) * 180,
+                vy: -Math.random() * 140 - 30,
+                life: 0.6,
+                color: k % 2 === 0 ? '#FDE047' : '#38BDF8',
+              });
+            }
+          } else {
+            curCombo = 0;
+            curScore = Math.max(0, curScore - 15);
+            for (let k = 0; k < 10; k++) {
+              particles.push({
+                x: cx,
+                y: y - 8,
+                vx: (Math.random() - 0.5) * 150,
+                vy: -Math.random() * 100,
+                life: 0.5,
+                color: '#F87171',
+              });
+            }
+          }
+          setScore(curScore);
+          setCombo(curCombo);
+          entities.splice(i, 1);
+          continue;
+        }
+        if (ent.z > 1.15) entities.splice(i, 1);
+      }
+
+      drawKart(visualLaneRef.current, diff, turboFlash);
+
+      // Particles
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const pt = particles[i];
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
+        pt.life -= dt;
+        if (pt.life <= 0) {
+          particles.splice(i, 1);
+          continue;
+        }
+        ctx.globalAlpha = Math.max(0, pt.life * 1.6);
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
+      if (elapsed >= 30) {
+        setRunning(false);
+        setFinished(true);
+        onSaveScore(curScore);
+        return;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [running]);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between text-sm">
+        <div className="flex items-center gap-4">
+          <span className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">Score: {score}</span>
+          {combo > 1 && <span className="font-mono text-xs font-bold text-amber-500">Combo ×{combo}</span>}
+        </div>
+        <span className="font-mono font-semibold text-[#1D4ED8] dark:text-sky-300 tabular-nums">Time: {timeLeft}s</span>
+      </div>
+      <div className="flex justify-center">
+        <canvas
+          ref={canvasRef}
+          width={480}
+          height={310}
+          className="rounded-2xl border-2 border-sky-400/40 w-full max-w-[480px] bg-[#071330] shadow-xl"
+        />
+      </div>
+      <div className="flex items-center justify-center gap-3">
+        {!running ? (
+          <button
+            type="button"
+            onClick={() => {
+              laneRef.current = 1;
+              visualLaneRef.current = 1;
+              setScore(0);
+              setCombo(0);
+              setTimeLeft(30);
+              setFinished(false);
+              setRunning(true);
+            }}
+            className="px-6 py-2.5 rounded-xl byb-glossy-btn text-white text-sm font-bold min-h-[46px]"
+          >
+            {finished ? 'Race Again (Score Saved!)' : 'Start 30s Turbo Kart Sprint'}
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => moveLane(-1)}
+              className="px-6 py-3 rounded-xl byb-glossy-btn text-white text-sm font-bold min-h-[48px]"
+            >
+              ← Steer Left
+            </button>
+            <button
+              type="button"
+              onClick={() => moveLane(1)}
+              className="px-6 py-3 rounded-xl byb-glossy-btn text-white text-sm font-bold min-h-[48px]"
+            >
+              Steer Right →
+            </button>
+          </>
+        )}
+      </div>
+      <p className="text-xs text-center text-slate-500 dark:text-blue-200/80">
+        Chain golden energy rings (+25 & combo turbo boost) and dodge red cones (-15). Use Arrow keys, A/D, or touch buttons.
+      </p>
+    </div>
+  );
+};
+
+const PatternPulseGame: React.FC<{ onSaveScore: (score: number) => void }> = ({ onSaveScore }) => {
+  const PADS = [
+    { id: 0, label: 'Cobalt', color: 'bg-blue-600', active: 'bg-blue-400', freq: 330 },
+    { id: 1, label: 'Emerald', color: 'bg-emerald-600', active: 'bg-emerald-400', freq: 440 },
+    { id: 2, label: 'Amber', color: 'bg-amber-500', active: 'bg-amber-300', freq: 523 },
+    { id: 3, label: 'Plum', color: 'bg-violet-600', active: 'bg-violet-400', freq: 659 },
+  ];
+  const [sequence, setSequence] = useState<number[]>([]);
+  const [userIdx, setUserIdx] = useState(0);
+  const [litPad, setLitPad] = useState<number | null>(null);
+  const [playingSeq, setPlayingSeq] = useState(false);
+  const [coopMode, setCoopMode] = useState(false);
+  const [message, setMessage] = useState('Press Start to watch the color-tone pattern.');
+
+  const playTone = (freq: number) => {
+    try {
+      const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = freq;
+      gain.gain.value = 0.08;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.18);
+    } catch {
+      // silent fallback
+    }
+  };
+
+  const playSequence = async (seq: number[]) => {
+    setPlayingSeq(true);
+    setMessage('Watch closely...');
+    for (const padId of seq) {
+      setLitPad(padId);
+      playTone(PADS[padId].freq);
+      await new Promise((r) => setTimeout(r, 420));
+      setLitPad(null);
+      await new Promise((r) => setTimeout(r, 180));
+    }
+    setPlayingSeq(false);
+    setMessage(coopMode ? `Player ${seq.length % 2 === 1 ? '1' : '2'}’s turn! Repeat ${seq.length} beats.` : `Your turn! Repeat ${seq.length} beats.`);
+  };
+
+  const startRound = () => {
+    const first = [Math.floor(Math.random() * 4)];
+    setSequence(first);
+    setUserIdx(0);
+    playSequence(first);
+  };
+
+  const pressPad = (id: number) => {
+    if (playingSeq || sequence.length === 0) return;
+    playTone(PADS[id].freq);
+    setLitPad(id);
+    setTimeout(() => setLitPad(null), 160);
+    if (sequence[userIdx] === id) {
+      if (userIdx + 1 === sequence.length) {
+        const nextSeq = [...sequence, Math.floor(Math.random() * 4)];
+        setSequence(nextSeq);
+        setUserIdx(0);
+        setMessage(`Great rhythm! Level ${nextSeq.length} coming up...`);
+        setTimeout(() => playSequence(nextSeq), 650);
+      } else {
+        setUserIdx(userIdx + 1);
+      }
+    } else {
+      const finalScore = (sequence.length - 1) * 40;
+      setMessage(`Pattern complete! You reached Level ${sequence.length - 1} (${finalScore} pts saved).`);
+      if (finalScore > 0) onSaveScore(finalScore);
+      setSequence([]);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-medium text-slate-800 dark:text-slate-100">{message}</span>
+        <label className="text-xs flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+          <input type="checkbox" checked={coopMode} onChange={(e) => setCoopMode(e.target.checked)} />
+          2-Player Co-op Turns
+        </label>
+      </div>
+      <div className="grid grid-cols-2 gap-3 max-w-[320px] mx-auto">
+        {PADS.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            disabled={playingSeq}
+            onClick={() => pressPad(p.id)}
+            className={`h-24 rounded-2xl text-white font-semibold text-sm transition-transform active:scale-95 ${
+              litPad === p.id ? `${p.active} ring-4 ring-white` : p.color
+            }`}
+          >
+            {p.label}
+          </button>
+        ))}
+      </div>
+      <div className="text-center">
+        <button
+          type="button"
+          onClick={startRound}
+          className="px-5 py-2.5 rounded-lg bg-[#1D4ED8] text-white text-sm font-medium min-h-[44px]"
+        >
+          {sequence.length > 0 ? `Restart (Level ${sequence.length})` : 'Start Pattern Pulse'}
+        </button>
+      </div>
+    </div>
+  );
+};
+
+const CircuitGridGame: React.FC<{ onSaveScore: (score: number) => void }> = ({ onSaveScore }) => {
+  const LEVELS = [
+    // Guaranteed solvable by pressing specific seed cells from an all-lit board
+    [5, 6, 9, 10],
+    [0, 3, 12, 15, 5],
+    [1, 4, 7, 10, 14],
+  ];
+  const buildBoard = (seedClicks: number[]) => {
+    const b = Array(16).fill(true);
+    const apply = (arr: boolean[], idx: number) => {
+      const r = Math.floor(idx / 4);
+      const c = idx % 4;
+      for (const [dr, dc] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]]) {
+        const nr = r + dr;
+        const nc = c + dc;
+        if (nr >= 0 && nr < 4 && nc >= 0 && nc < 4) arr[nr * 4 + nc] = !arr[nr * 4 + nc];
+      }
+    };
+    seedClicks.forEach((i) => apply(b, i));
+    return b;
+  };
+
+  const [level, setLevel] = useState(0);
+  const [board, setBoard] = useState<boolean[]>(() => buildBoard(LEVELS[0]));
+  const [moves, setMoves] = useState(0);
+  const [solved, setSolved] = useState(false);
+
+  const loadLevel = (idx: number) => {
+    setLevel(idx);
+    setBoard(buildBoard(LEVELS[idx]));
+    setMoves(0);
+    setSolved(false);
+  };
+
+  const toggleCell = (idx: number) => {
+    if (solved) return;
+    const next = [...board];
+    const r = Math.floor(idx / 4);
+    const c = idx % 4;
+    for (const [dr, dc] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]]) {
+      const nr = r + dr;
+      const nc = c + dc;
+      if (nr >= 0 && nr < 4 && nc >= 0 && nc < 4) next[nr * 4 + nc] = !next[nr * 4 + nc];
+    }
+    const nextMoves = moves + 1;
+    setBoard(next);
+    setMoves(nextMoves);
+    if (next.every(Boolean)) {
+      setSolved(true);
+      onSaveScore(Math.max(60, 220 - nextMoves * 10));
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between text-sm">
+        <span className="font-medium">Goal: Power all 16 solar tiles</span>
+        <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">Moves: {moves}</span>
+      </div>
+      <div className="grid grid-cols-4 gap-2 max-w-[260px] mx-auto">
+        {board.map((lit, i) => (
+          <button
+            key={i}
+            type="button"
+            onClick={() => toggleCell(i)}
+            className={`h-14 rounded-xl border-2 font-mono text-xs font-bold transition-colors ${
+              lit
+                ? 'bg-emerald-500 border-emerald-300 text-white'
+                : 'bg-slate-200 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500'
+            }`}
+          >
+            {lit ? 'ON' : 'OFF'}
+          </button>
+        ))}
+      </div>
+      {solved && (
+        <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 text-xs text-center font-medium">
+          Grid powered in {moves} moves! Score saved to your Arcade log.
+        </div>
+      )}
+      <div className="flex justify-center gap-2">
+        {LEVELS.map((_, i) => (
+          <button
+            key={i}
+            type="button"
+            onClick={() => loadLevel(i)}
+            className={`px-3.5 py-2 rounded-lg text-xs font-medium min-h-[40px] ${
+              level === i ? 'bg-[#1D4ED8] text-white' : 'border border-slate-300 dark:border-slate-700'
+            }`}
+          >
+            Circuit {i + 1}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+const MathWordRocketGame: React.FC<{ onSaveScore: (score: number) => void }> = ({ onSaveScore }) => {
+  const QUESTIONS = [
+    { q: 'Which fraction is equivalent to 3/4?', options: ['6/8', '4/6', '5/9'], answer: '6/8' },
+    { q: 'What does "collaborate" mean?', options: ['Work together kindly', 'Argue louder', 'Work alone'], answer: 'Work together kindly' },
+    { q: '7 × 8 = ?', options: ['54', '56', '64'], answer: '56' },
+    { q: 'Which shape makes bridge trusses extra strong?', options: ['Triangles', 'Open circles', 'Single flat strip'], answer: 'Triangles' },
+    { q: 'If a story is told by "I", what point of view is it?', options: ['First person', 'Third person', 'Future tense'], answer: 'First person' },
+    { q: '144 ÷ 12 = ?', options: ['11', '12', '14'], answer: '12' },
+  ];
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [idx, setIdx] = useState(0);
+  const [score, setScore] = useState(0);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx) return;
+
+    const stars = Array.from({ length: 48 }, () => ({
+      x: Math.random() * canvas.width,
+      y: Math.random() * canvas.height,
+      s: Math.random() * 2 + 0.8,
+      v: Math.random() * 55 + 25,
+    }));
+    let raf = 0;
+    let last = performance.now();
+    const targetProgress = (done ? QUESTIONS.length : idx) / QUESTIONS.length;
+
+    const render = (now: number) => {
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      const w = canvas.width;
+      const h = canvas.height;
+
+      const bg = ctx.createLinearGradient(0, 0, w, h);
+      bg.addColorStop(0, '#050D24');
+      bg.addColorStop(0.6, '#0E2456');
+      bg.addColorStop(1, '#1E1B4B');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      // Twinkling moving stars
+      for (const st of stars) {
+        st.x -= st.v * dt;
+        if (st.x < 0) {
+          st.x = w;
+          st.y = Math.random() * h;
+        }
+        ctx.fillStyle = `rgba(224, 242, 254, ${0.4 + st.s * 0.25})`;
+        ctx.fillRect(st.x, st.y, st.s, st.s);
+      }
+
+      // Orbit planet on right
+      const planetGrad = ctx.createRadialGradient(w - 58, 42, 6, w - 58, 42, 34);
+      planetGrad.addColorStop(0, '#7DD3FC');
+      planetGrad.addColorStop(1, '#1D4ED8');
+      ctx.fillStyle = planetGrad;
+      ctx.beginPath();
+      ctx.arc(w - 58, 42, 26, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rocket flying left-to-right toward orbit
+      const rx = 56 + targetProgress * (w - 150);
+      const ry = h * 0.56 + Math.sin(now * 0.005) * 6;
+
+      // Plasma thruster flame
+      const flameLen = 20 + Math.sin(now * 0.03) * 7;
+      ctx.fillStyle = '#F97316';
+      ctx.beginPath();
+      ctx.moveTo(rx - 22, ry - 8);
+      ctx.lineTo(rx - 22 - flameLen, ry);
+      ctx.lineTo(rx - 22, ry + 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#FEF08A';
+      ctx.beginPath();
+      ctx.moveTo(rx - 22, ry - 4);
+      ctx.lineTo(rx - 22 - flameLen * 0.65, ry);
+      ctx.lineTo(rx - 22, ry + 4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Rocket hull
+      ctx.fillStyle = '#F8FAFC';
+      ctx.beginPath();
+      ctx.moveTo(rx + 28, ry);
+      ctx.quadraticCurveTo(rx + 12, ry - 15, rx - 22, ry - 12);
+      ctx.lineTo(rx - 22, ry + 12);
+      ctx.quadraticCurveTo(rx + 12, ry + 15, rx + 28, ry);
+      ctx.fill();
+
+      // Cobalt fins & porthole
+      ctx.fillStyle = '#2563EB';
+      ctx.beginPath();
+      ctx.moveTo(rx - 12, ry - 11);
+      ctx.lineTo(rx - 24, ry - 22);
+      ctx.lineTo(rx - 22, ry - 10);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(rx - 12, ry + 11);
+      ctx.lineTo(rx - 24, ry + 22);
+      ctx.lineTo(rx - 22, ry + 10);
+      ctx.fill();
+
+      ctx.fillStyle = '#38BDF8';
+      ctx.beginPath();
+      ctx.arc(rx + 2, ry, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#1E3A8A';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      raf = requestAnimationFrame(render);
+    };
+
+    raf = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(raf);
+  }, [idx, done]);
+
+  const pick = (opt: string) => {
+    const correct = opt === QUESTIONS[idx].answer;
+    const nextScore = correct ? score + 35 : score + 10;
+    setScore(nextScore);
+    setFeedback(correct ? 'Boost ignited! Spot on.' : `Good try — the answer is "${QUESTIONS[idx].answer}". Keep climbing!`);
+    setTimeout(() => {
+      setFeedback(null);
+      if (idx + 1 >= QUESTIONS.length) {
+        setDone(true);
+        onSaveScore(nextScore);
+      } else {
+        setIdx(idx + 1);
+      }
+    }, 850);
+  };
+
+  return (
+    <div className="space-y-4 max-w-lg mx-auto">
+      <div className="flex items-center justify-between text-xs text-slate-500 dark:text-blue-200">
+        <span>Stage {Math.min(idx + 1, QUESTIONS.length)} of {QUESTIONS.length}</span>
+        <span className="font-mono font-bold text-slate-900 dark:text-white">Altitude Score: {score}</span>
+      </div>
+      <canvas
+        ref={canvasRef}
+        width={460}
+        height={155}
+        className="w-full rounded-2xl border border-sky-400/35 shadow-lg bg-[#050D24]"
+      />
+      {done ? (
+        <div className="p-5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-400/30 text-center space-y-3">
+          <div className="font-display text-lg font-bold text-emerald-900 dark:text-emerald-200">
+            Rocket Reached Orbit! ({score} pts saved)
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setIdx(0);
+              setScore(0);
+              setDone(false);
+            }}
+            className="px-5 py-2.5 rounded-xl byb-glossy-btn text-white text-sm font-semibold min-h-[42px]"
+          >
+            Launch Another Mission
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          <p className="text-base font-bold text-slate-900 dark:text-white">{QUESTIONS[idx].q}</p>
+          <div className="grid grid-cols-1 gap-2">
+            {QUESTIONS[idx].options.map((opt) => (
+              <button
+                key={opt}
+                type="button"
+                disabled={Boolean(feedback)}
+                onClick={() => pick(opt)}
+                className="w-full text-left px-4 py-3 rounded-xl border border-slate-200 dark:border-sky-400/30 bg-white dark:bg-[#081738] hover:border-sky-400 text-sm font-semibold min-h-[46px]"
+              >
+                {opt}
+              </button>
+            ))}
+          </div>
+          {feedback && <p className="text-xs font-semibold text-[#1D4ED8] dark:text-sky-300">{feedback}</p>}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const DigitalArcadeView: React.FC<{ user: AuthUser }> = ({ user }) => {
+  const [activeGame, setActiveGame] = useState<'horizon-kart' | 'pattern-pulse' | 'circuit-grid' | 'math-word-rocket'>('horizon-kart');
+  const [scores, setScores] = useState<Array<{ id: string; game_title: string; score: number; completed_at: string }>>([]);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const loadArcade = () => {
+    apiFetch<{ myScores: Array<{ id: string; game_title: string; score: number; completed_at: string }> }>('/api/arcade')
+      .then((res) => setScores(res.myScores))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadArcade();
+  }, []);
+
+  const recordScore = async (gameKey: string, score: number) => {
+    if (user.role !== 'student') return;
+    try {
+      await apiFetch('/api/arcade/score', {
+        method: 'POST',
+        body: JSON.stringify({ gameKey, score }),
+      });
+      setSavedNotice(`Saved ${score} pts + 3 creative credits to your profile.`);
+      loadArcade();
+    } catch {
+      // ignore if non-student
+    }
+  };
+
+  const GAME_TABS = [
+    {
+      key: 'math-word-rocket' as const,
+      title: 'Mind Challenge',
+      subtitle: 'Math & Word Rocket',
+      gradient: 'from-violet-600 to-purple-800',
+    },
+    {
+      key: 'circuit-grid' as const,
+      title: 'Puzzle Quest',
+      subtitle: 'Solar Circuit Grid',
+      gradient: 'from-emerald-500 to-green-700',
+    },
+    {
+      key: 'horizon-kart' as const,
+      title: 'Turbo Kart Quest',
+      subtitle: '3D Horizon Sprint',
+      gradient: 'from-amber-500 to-orange-600',
+    },
+    {
+      key: 'pattern-pulse' as const,
+      title: 'Memory Match',
+      subtitle: 'Pattern Pulse Studio',
+      gradient: 'from-pink-500 to-rose-700',
+    },
+  ];
+
+  return (
+    <div className="space-y-6">
+      <div className="relative rounded-3xl overflow-hidden border border-slate-200 dark:border-sky-400/30 bg-[#081738] shadow-xl">
+        <img src={ARCADE_BANNER_IMG} alt="Fun and safe Digital Arcade" referrerPolicy="no-referrer" className="w-full h-44 object-cover opacity-50" />
+        <div className="absolute inset-0 bg-gradient-to-r from-[#061128]/95 via-[#0B1E47]/70 to-transparent p-6 flex flex-col justify-end">
+          <p className="text-xs text-sky-300 font-semibold">
+            Fun & Safe Games · Play, Learn and Make Friends! · Zero Gambling or Loot Boxes
+          </p>
+          <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-white mt-1">
+            Digital Arcade & Skill Quests
+          </h1>
+        </div>
+      </div>
+
+      {/* Vibrant Color-Coded Game Selector Cards (Matching Reference Screen) */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        {GAME_TABS.map((g) => (
+          <button
+            key={g.key}
+            type="button"
+            onClick={() => {
+              setActiveGame(g.key);
+              setSavedNotice(null);
+            }}
+            className={`text-left p-4 rounded-2xl bg-gradient-to-r ${g.gradient} text-white transition-all min-h-[76px] shadow-lg ${
+              activeGame === g.key ? 'ring-2 ring-white scale-[1.01]' : 'opacity-85 hover:opacity-100'
+            }`}
+          >
+            <div className="font-display text-sm sm:text-base font-extrabold">{g.title}</div>
+            <div className="text-xs text-white/90 mt-0.5">{g.subtitle} →</div>
+          </button>
+        ))}
+      </div>
+
+      {savedNotice && (
+        <div className="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700 text-xs font-semibold text-emerald-800 dark:text-emerald-200">
+          {savedNotice}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-8 bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-6 shadow-lg">
+          {activeGame === 'horizon-kart' && <KartDashGame onSaveScore={(s) => recordScore('horizon-kart', s)} />}
+          {activeGame === 'pattern-pulse' && <PatternPulseGame onSaveScore={(s) => recordScore('pattern-pulse', s)} />}
+          {activeGame === 'circuit-grid' && <CircuitGridGame onSaveScore={(s) => recordScore('circuit-grid', s)} />}
+          {activeGame === 'math-word-rocket' && (
+            <MathWordRocketGame onSaveScore={(s) => recordScore('math-word-rocket', s)} />
+          )}
+        </div>
+
+        <div className="lg:col-span-4 bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-5 space-y-3">
+          <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+            <Gamepad2 className="w-4 h-4 text-[#1D4ED8] dark:text-sky-300" />
+            <span>Your Real Arcade Scores</span>
+          </div>
+          {scores.length === 0 ? (
+            <p className="text-xs text-slate-500 dark:text-blue-200/80">Complete any game round to save your personal bests here.</p>
+          ) : (
+            <div className="space-y-2 max-h-[360px] overflow-y-auto">
+              {scores.map((sc) => (
+                <div
+                  key={sc.id}
+                  className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#081738] border border-slate-200 dark:border-sky-400/20 flex items-center justify-between text-xs"
+                >
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-white">{sc.game_title}</div>
+                    <div className="text-slate-500 dark:text-blue-200/75">{sc.completed_at.slice(0, 10)}</div>
+                  </div>
+                  <div className="font-mono font-bold text-[#1D4ED8] dark:text-sky-300 tabular-nums">
+                    {sc.score} pts
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 5. FRIENDS, BESTIE ACCOUNTABILITY & ACHIEVEMENTS / WEEKLY CREATIVE UNLOCKS
+ * ========================================================================== */
+const WEEKLY_UNLOCK_CHOICES = [
+  { key: 'sky-observatory-dome', title: 'Sky Observatory Dome', desc: 'Stargazing roof theme for your Creative Worlds.' },
+  { key: 'neon-bowling-set', title: 'Glowing Bowling Pins', desc: 'Interactive lanes & colorful pins for your Arcade World.' },
+  { key: 'acoustic-synth-kit', title: 'Acoustic & Synth Kit', desc: 'New musical studio gear for your Bedroom or Studio.' },
+  { key: 'botanical-greenhouse', title: 'Botanical Greenhouse Pack', desc: 'Sunlit ferns & garden planters for your Treehouse.' },
+];
+
+export const FriendsAndBestieView: React.FC<{
+  mode: 'friends' | 'bestie-accountability' | 'achievements';
+  user: AuthUser;
+  dashboardAchievements: AchievementItem[];
+  onRefreshDashboard: () => void;
+  onNavigate: (sec: AppSection) => void;
+  onOpenSafetyReport: () => void;
+}> = ({ mode, user, dashboardAchievements, onRefreshDashboard, onNavigate, onOpenSafetyReport }) => {
+  const [friends, setFriends] = useState<FriendConnection[]>([]);
+  const [peers, setPeers] = useState<Array<{ id: string; display_name: string; grade: string }>>([]);
+  const [goals, setGoals] = useState<BestieSharedGoal[]>([]);
+  const [goalTitle, setGoalTitle] = useState('');
+  const [goalType, setGoalType] = useState<BestieSharedGoal['goalType']>('kindness');
+  const [partnerId, setPartnerId] = useState('');
+  const [encourageMap, setEncourageMap] = useState<Record<string, string>>({});
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const loadSocial = () => {
+    if (user.role !== 'student') return;
+    apiFetch<{
+      friends: FriendConnection[];
+      schoolPeers: Array<{ id: string; display_name: string; grade: string }>;
+      sharedGoals: BestieSharedGoal[];
+    }>('/api/friends')
+      .then((res) => {
+        setFriends(res.friends);
+        setPeers(res.schoolPeers);
+        setGoals(res.sharedGoals);
+        if (!partnerId && res.friends[0]) setPartnerId(res.friends[0].friendStudentId);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadSocial();
+  }, [user.id]);
+
+  const updateFriend = async (friendStudentId: string, action: 'approve' | 'block' | 'request') => {
+    await apiFetch('/api/friends/status', {
+      method: 'POST',
+      body: JSON.stringify({ friendStudentId, action }),
+    });
+    setNotice(`Friend preference updated (${action}).`);
+    loadSocial();
+  };
+
+  const createGoal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!goalTitle.trim()) return;
+    await apiFetch('/api/bestie-goals', {
+      method: 'POST',
+      body: JSON.stringify({ title: goalTitle.trim(), goalType, partnerId: partnerId || null }),
+    });
+    setGoalTitle('');
+    setNotice('Voluntary Bestie Accountability goal created!');
+    loadSocial();
+    onRefreshDashboard();
+  };
+
+  const sendEncouragement = async (goalId: string) => {
+    const msg = encourageMap[goalId]?.trim();
+    if (!msg) return;
+    await apiFetch(`/api/bestie-goals/${goalId}/encourage`, {
+      method: 'POST',
+      body: JSON.stringify({ message: msg }),
+    });
+    setEncourageMap((prev) => ({ ...prev, [goalId]: '' }));
+    setNotice('Encouragement note shared with your bestie.');
+    loadSocial();
+  };
+
+  const claimUnlock = async (item: (typeof WEEKLY_UNLOCK_CHOICES)[number]) => {
+    await apiFetch('/api/achievements/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ unlockKey: item.key, title: item.title, description: item.desc }),
+    });
+    setNotice(`Unlocked "${item.title}"! Your earned creative items are permanently yours.`);
+    onRefreshDashboard();
+  };
+
+  if (mode === 'achievements') {
+    return (
+      <div className="space-y-6">
+        <div className="bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-lg">
+          <div className="flex items-center gap-4">
+            <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-amber-400 to-amber-600 flex items-center justify-center shadow-lg shrink-0">
+              <Trophy className="w-9 h-9 text-white" />
+            </div>
+            <div>
+              <p className="text-xs font-semibold text-amber-600 dark:text-amber-300">
+                Rewards · Earned Worlds & Badges Are Permanently Yours
+              </p>
+              <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
+                Earn Rewards for Being Your Best!
+              </h1>
+            </div>
+          </div>
+          <div className="px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-[#081738] border border-slate-200 dark:border-sky-400/30 text-right shrink-0">
+            <div className="text-[11px] text-slate-500 dark:text-blue-200">Available Credits</div>
+            <div className="font-mono text-xl font-bold text-[#1D4ED8] dark:text-sky-300 tabular-nums">
+              {user.weeklyCredits ?? 0} pts
+            </div>
+          </div>
+        </div>
+
+        {notice && (
+          <div className="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700 text-sm text-emerald-800 dark:text-emerald-200">
+            {notice}
+          </div>
+        )}
+
+        <div className="bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-6 space-y-4">
+          <div>
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+              Claim Your Weekly Creative Unlocks
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-blue-200/80 mt-0.5">
+              Celebrate real learning effort, broken loops, and kind friendships with permanent creative world packs.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            {WEEKLY_UNLOCK_CHOICES.map((u) => {
+              const owned = dashboardAchievements.some((a) => a.creativeUnlockKey === u.key);
+              return (
+                <div
+                  key={u.key}
+                  className="p-4 rounded-2xl bg-slate-50 dark:bg-[#081738] border border-slate-200 dark:border-sky-400/25 flex items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
+                      <Award className="w-5 h-5 text-amber-500 dark:text-amber-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-slate-900 dark:text-white truncate">{u.title}</div>
+                      <div className="text-xs text-slate-500 dark:text-blue-200/75 mt-0.5">{u.desc}</div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={owned}
+                    onClick={() => claimUnlock(u)}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold shrink-0 min-h-[40px] ${
+                      owned
+                        ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-400/30'
+                        : 'byb-glossy-btn text-white'
+                    }`}
+                  >
+                    {owned ? 'Claimed' : 'Claim'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {dashboardAchievements.map((a) => (
+            <div
+              key={a.id}
+              className="bg-white dark:bg-[#0B1E47] rounded-2xl border border-slate-200 dark:border-sky-400/25 p-5 space-y-2"
+            >
+              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-sky-300">
+                <Trophy className="w-4 h-4 text-amber-500" />
+                <span>
+                  {a.category.replace('_', ' ')} · {a.weekLabel}
+                </span>
+              </div>
+              <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">{a.title}</h3>
+              <p className="text-sm text-slate-600 dark:text-blue-200/85">{a.description}</p>
+              <div className="text-xs font-mono text-slate-400 pt-1">Earned {a.earnedAt.slice(0, 10)}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === 'bestie-accountability') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <p className="text-xs text-slate-500">
+            Help Each Other Become Better Without Tearing Each Other Down · Zero Public Rankings or Shaming
+          </p>
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">Bestie Accountability</h1>
+        </div>
+
+        {notice && (
+          <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-sm text-emerald-800 dark:text-emerald-200">
+            {notice}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <form
+            onSubmit={createGoal}
+            className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4 h-fit"
+          >
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">Start a Shared Goal</h2>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Goal Title</label>
+              <input
+                type="text"
+                required
+                value={goalTitle}
+                onChange={(e) => setGoalTitle(e.target.value)}
+                placeholder="e.g., Check homework planner together before 4 PM"
+                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[44px]"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Goal Category</label>
+                <select
+                  value={goalType}
+                  onChange={(e) => setGoalType(e.target.value as BestieSharedGoal['goalType'])}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[44px]"
+                >
+                  <option value="study">Study Habit</option>
+                  <option value="kindness">Kindness Action</option>
+                  <option value="creative">Creative Project</option>
+                  <option value="habit">Daily Routine</option>
+                  <option value="teamwork">Teamwork</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Approved Bestie</label>
+                <select
+                  value={partnerId}
+                  onChange={(e) => setPartnerId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[44px]"
+                >
+                  <option value="">Personal Solo Goal</option>
+                  {friends
+                    .filter((f) => f.status === 'approved')
+                    .map((f) => (
+                      <option key={f.friendStudentId} value={f.friendStudentId}>
+                        {f.friendName}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            </div>
+            <button
+              type="submit"
+              className="w-full py-2.5 rounded-lg bg-[#1D4ED8] text-white text-sm font-medium hover:bg-[#1E40AF] min-h-[44px]"
+            >
+              Create Voluntary Shared Goal
+            </button>
+          </form>
+
+          <div className="lg:col-span-7 space-y-4">
+            {goals.map((g) => (
+              <div
+                key={g.id}
+                className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs text-slate-500">
+                      {g.goalType} · {g.creatorName}
+                      {g.partnerName ? ` + ${g.partnerName}` : ''}
+                    </div>
+                    <h3 className="font-display text-base font-bold text-slate-900 dark:text-white mt-0.5">{g.title}</h3>
+                  </div>
+                  <HeartHandshake className="w-5 h-5 text-emerald-600 shrink-0" />
+                </div>
+
+                {g.encouragements.length > 0 && (
+                  <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    {g.encouragements.map((enc, idx) => (
+                      <div key={idx} className="text-xs bg-slate-50 dark:bg-slate-800/70 p-2.5 rounded-lg">
+                        <span className="font-semibold text-slate-900 dark:text-white">{enc.fromName}:</span>{' '}
+                        <span className="text-slate-700 dark:text-slate-300">{enc.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={encourageMap[g.id] || ''}
+                    onChange={(e) => setEncourageMap((prev) => ({ ...prev, [g.id]: e.target.value }))}
+                    placeholder="Send a kind, specific encouragement note..."
+                    className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => sendEncouragement(g.id)}
+                    className="px-3.5 py-2 rounded-lg bg-emerald-700 text-white text-xs font-medium min-h-[40px]"
+                  >
+                    Encourage
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Friends & Community mode
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <p className="text-xs text-slate-500">
+            Approved Same-School Friends · Guardian-Respecting Permissions · Safe Social Spaces
+          </p>
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">Friends & Community</h1>
+        </div>
+        <button
+          type="button"
+          onClick={onOpenSafetyReport}
+          className="px-3.5 py-2 rounded-lg border border-amber-400 text-amber-800 dark:text-amber-300 text-xs font-medium inline-flex items-center gap-1.5 min-h-[40px]"
+        >
+          <ShieldAlert className="w-4 h-4" /> Report Unkind Behavior
+        </button>
+      </div>
+
+      {notice && (
+        <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs font-medium text-emerald-800 dark:text-emerald-200">
+          {notice}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <div className="flex items-center gap-2 text-base font-display font-bold text-slate-900 dark:text-white">
+            <Users className="w-4 h-4 text-[#1D4ED8]" />
+            <span>Your Connections</span>
+          </div>
+          {friends.length === 0 ? (
+            <p className="text-sm text-slate-500">No friend connections yet.</p>
+          ) : (
+            <div className="space-y-3">
+              {friends.map((f) => (
+                <div
+                  key={f.id}
+                  className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="font-semibold text-sm text-slate-900 dark:text-white">
+                      {f.friendName} · {f.friendGrade || 'Student'}
+                    </div>
+                    <div className="text-xs text-slate-500 mt-0.5">
+                      Status: {f.status} · Room Visits: {f.permissions.allowRoomVisit ? 'On' : 'Off'} · Co-op Games:{' '}
+                      {f.permissions.allowCoopGames ? 'On' : 'Off'}
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('digital-bedroom')}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium min-h-[36px]"
+                    >
+                      Visit Room
+                    </button>
+                    {f.status !== 'blocked' ? (
+                      <button
+                        type="button"
+                        onClick={() => updateFriend(f.friendStudentId, 'block')}
+                        className="px-3 py-1.5 rounded-lg border border-red-300 text-red-700 dark:text-red-400 text-xs font-medium min-h-[36px]"
+                      >
+                        Block
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => updateFriend(f.friendStudentId, 'approve')}
+                        className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-medium min-h-[36px]"
+                      >
+                        Re-Approve
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+          <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+            Same-School Directory ({user.schoolName})
+          </h2>
+          <p className="text-xs text-slate-500">
+            Cross-school stranger contact is blocked automatically. You can only connect with students at your own
+            fictional school.
+          </p>
+          <div className="space-y-2.5">
+            {peers.map((p) => {
+              const existing = friends.find((f) => f.friendStudentId === p.id);
+              return (
+                <div
+                  key={p.id}
+                  className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 flex items-center justify-between gap-2"
+                >
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900 dark:text-white">{p.display_name}</div>
+                    <div className="text-xs text-slate-500">{p.grade || 'Classmate'}</div>
+                  </div>
+                  {existing?.status === 'approved' ? (
+                    <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Approved
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => updateFriend(p.id, 'approve')}
+                      className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-medium min-h-[36px]"
+                    >
+                      Connect
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

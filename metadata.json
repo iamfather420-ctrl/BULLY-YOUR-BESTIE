@@ -1,0 +1,6 @@
+{
+  "name": "BULLY YOUR BESTIE",
+  "description": "Children's interactive digital world for personalized AI learning with Mira Reflecta, school organization, personal development (Flaws or Errors and Fixes or Corrections), 3D fictional academy, digital bedroom, creative worlds, arcade, and school-family portals.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

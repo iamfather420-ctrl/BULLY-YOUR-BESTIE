@@ -1,0 +1,98 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Bricolage Grotesque', system-ui, sans-serif;
+    --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  .font-mono, .tabular-nums {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2px solid #3B82F6;
+    outline-offset: 2px;
+  }
+}
+
+/* Signature Bully Your Bestie midnight royal-blue canvas & glossy surfaces */
+.dark .byb-royal-canvas {
+  background:
+    radial-gradient(circle at 18% 12%, rgba(37, 99, 235, 0.28), transparent 44%),
+    radial-gradient(circle at 86% 8%, rgba(56, 189, 248, 0.16), transparent 36%),
+    linear-gradient(180deg, #061128 0%, #091A3E 52%, #06122B 100%);
+}
+
+.byb-royal-canvas {
+  background: linear-gradient(180deg, #F3F7FE 0%, #EAF1FC 100%);
+}
+
+.byb-glossy-btn {
+  background: linear-gradient(180deg, #3B82F6 0%, #1D4ED8 60%, #1E40AF 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    0 6px 18px rgba(29, 78, 216, 0.35);
+}
+
+.byb-glossy-btn:hover {
+  background: linear-gradient(180deg, #60A5FA 0%, #2563EB 60%, #1D4ED8 100%);
+}
+
+.byb-metallic-text {
+  background: linear-gradient(180deg, #FFFFFF 0%, #DBEAFE 55%, #93C5FD 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+/* Accessibility text scale classes */
+html.text-scale-sm {
+  font-size: 14px;
+}
+html.text-scale-md {
+  font-size: 16px;
+}
+html.text-scale-lg {
+  font-size: 18px;
+}
+html.text-scale-xl {
+  font-size: 20px;
+}
+
+/* High contrast mode */
+html.high-contrast body {
+  background-color: #FFFFFF;
+  color: #000000;
+}
+html.high-contrast.dark body {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+/* Reduced motion enforcement */
+html.reduce-motion *,
+html.reduce-motion *::before,
+html.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+}
