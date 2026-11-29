@@ -21,6 +21,7 @@ import {
 import { apiFetch } from '../api';
 import { ThreeWorldEngine } from './ThreeWorldEngine';
 import { InteractiveCampusMap } from './InteractiveCampusMap';
+import { GamificationBadgeVault } from './GamificationBadgeVault';
 import { ACADEMY_LOCATIONS } from '../../shared/curriculum';
 import type { StudentDashboardData } from './StudentViews';
 import type {
@@ -2265,6 +2266,8 @@ export const FriendsAndBestieView: React.FC<{
             {notice}
           </div>
         )}
+
+        <GamificationBadgeVault onEquipChanged={onRefreshDashboard} />
 
         <div className="bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-6 space-y-4">
           <div>

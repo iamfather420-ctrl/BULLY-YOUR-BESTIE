@@ -655,3 +655,254 @@ export interface CampusMapData {
   exceptionsCount: number;
 }
 
+export type BadgeCategory =
+  | 'attendance'
+  | 'goals'
+  | 'growth'
+  | 'affirmations'
+  | 'arcade'
+  | 'creative'
+  | 'friendship';
+
+export type BadgeTier = 'bronze' | 'silver' | 'gold' | 'platinum';
+
+export interface GamificationBadge {
+  key: string;
+  title: string;
+  description: string;
+  category: BadgeCategory;
+  tier: BadgeTier;
+  iconKey: string;
+  xpReward: number;
+  progressCurrent: number;
+  progressTarget: number;
+  progressLabel: string;
+  unlocked: boolean;
+  unlockedAt?: string | null;
+  equipped: boolean;
+}
+
+export interface BadgesSummary {
+  unlockedCount: number;
+  totalCount: number;
+  equippedBadge: GamificationBadge | null;
+  recentBadges: GamificationBadge[];
+}
+
+export type AffirmationCategory = 'confidence' | 'focus' | 'kindness' | 'resilience' | 'creativity';
+
+export interface DailyAffirmation {
+  id: string;
+  text: string;
+  category: AffirmationCategory;
+  isCustom: boolean;
+  isFavorite: boolean;
+  claimedToday?: boolean;
+  createdAt?: string;
+}
+
+export interface AffirmationsPayload {
+  today: string;
+  todayAffirmation: DailyAffirmation;
+  claimedToday: boolean;
+  todayReflectionNote?: string | null;
+  affirmationStreak: number;
+  totalClaimed: number;
+  catalog: DailyAffirmation[];
+  customAffirmations: DailyAffirmation[];
+}
+
+export interface TodayAffirmationSummary {
+  todayAffirmation: DailyAffirmation;
+  claimedToday: boolean;
+  affirmationStreak: number;
+  totalClaimed: number;
+}
+
+export type SmartSearchResultType =
+  | 'section'
+  | 'timetable'
+  | 'class'
+  | 'assignment'
+  | 'smart_goal'
+  | 'loop_breaker'
+  | 'badge'
+  | 'affirmation'
+  | 'curriculum_flaw'
+  | 'curriculum_fix'
+  | 'scenario'
+  | 'world'
+  | 'announcement'
+  | 'friend';
+
+export interface SmartSearchResult {
+  id: string;
+  type: SmartSearchResultType;
+  title: string;
+  subtitle: string;
+  categoryLabel: string;
+  targetSection: AppSection;
+  meta?: Record<string, string>;
+}
+
+// --- TEACHER PROXIMITY ATTENDANCE ---
+export interface TeacherDevice {
+  id: string;
+  teacherId: string;
+  schoolId: string;
+  deviceLabel: string;
+  bleIdentifier: string;
+  deviceFingerprint: string;
+  isActive: boolean;
+  registeredAt: string;
+  lastSeenAt?: string | null;
+}
+
+export interface ProximitySession {
+  id: string;
+  schoolId: string;
+  classroomId: string;
+  classroomName?: string;
+  teacherId: string;
+  teacherName?: string;
+  teacherDeviceId: string;
+  teacherDeviceLabel?: string;
+  scheduleTitle: string;
+  roomCode: string;
+  bleServiceUuid: string;
+  beaconToken: string;
+  fallbackCode?: string; // Only exposed to owning teacher/admin
+  rssiThreshold: number;
+  verificationWindowMins: number;
+  status: 'open' | 'closed';
+  startedAt: string;
+  expiresAt: string;
+  closedAt?: string | null;
+  verifiedCount?: number;
+  studentVerified?: boolean;
+  studentRecord?: ProximityAttendanceRecord | null;
+}
+
+export interface ProximityAttendanceRecord {
+  id: string;
+  sessionId: string;
+  studentId: string;
+  studentName?: string;
+  classroomId: string;
+  classroomName?: string;
+  teacherId: string;
+  verificationMethod: 'ble_proximity' | 'teacher_approved_code' | 'teacher_manual';
+  verificationStatus: 'verified' | 'needs_teacher_review' | 'corrected' | 'excused';
+  rssiDbm?: number | null;
+  signalQuality?: string | null;
+  deviceNote?: string | null;
+  verifiedAt: string;
+  correctedBy?: string | null;
+  correctionReason?: string | null;
+  correctedAt?: string | null;
+}
+
+// --- PARENT & GUARDIAN GPS VISIBILITY ---
+export type LocationFreshnessStatus = 'CURRENT' | 'LAST_KNOWN' | 'STALE' | 'UNAVAILABLE';
+
+export interface GuardianLocationSettings {
+  id: string;
+  guardianId: string;
+  studentId: string;
+  locationSharingEnabled: boolean;
+  childNotifiedAt?: string | null;
+  consentGrantedAt?: string | null;
+  retentionHours: number;
+  notifyOnEmergency: boolean;
+  notifyOnAttendance: boolean;
+  updatedAt: string;
+}
+
+export interface ChildLocationSnapshot {
+  studentId: string;
+  studentName: string;
+  sharingEnabled: boolean;
+  status: LocationFreshnessStatus;
+  ageMinutes: number | null;
+  latitude: number | null;
+  longitude: number | null;
+  accuracyMeters: number | null;
+  batteryLevel: number | null;
+  sourceType: string | null;
+  capturedAt: string | null;
+  expiresAt: string | null;
+  reasonIfUnavailable: string | null;
+  encryptionAtRest: string;
+}
+
+// --- EMERGENCY CHILD LOCATION & RECOVERY ---
+export interface SafeguardingDesignation {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  userRole: string;
+  schoolId: string;
+  roleTitle: string;
+  canActivateEmergency: boolean;
+  canViewEmergencyGps: boolean;
+  designatedBy: string;
+  active: boolean;
+  createdAt: string;
+  revokedAt?: string | null;
+}
+
+export interface EmergencyTimelineEvent {
+  id: string;
+  incidentId: string;
+  actorId: string;
+  actorName: string;
+  actorRole: string;
+  eventType: string;
+  summary: string;
+  details?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface EmergencyIncident {
+  id: string;
+  schoolId: string;
+  studentId: string;
+  studentName: string;
+  reportedById: string;
+  reportedByName: string;
+  reportedByRole: string;
+  status: 'ACTIVE' | 'ESCALATED' | 'RESOLVED' | 'CLOSED';
+  severity: 'HIGH' | 'CRITICAL';
+  reason: string;
+  lastConfirmedClassroom: string | null;
+  lastVerifiedAttendanceAt: string | null;
+  lastVerifiedMethod: string | null;
+  emergencyServicesAdvised: boolean;
+  accessExpiresAt: string;
+  createdAt: string;
+  escalatedAt?: string | null;
+  closedAt?: string | null;
+  closedById?: string | null;
+  closureNotes?: string | null;
+  timeline: EmergencyTimelineEvent[];
+}
+
+export interface TamperEvidentAuditRecord {
+  seq: number;
+  id: string;
+  actorId: string | null;
+  actorRole: string | null;
+  schoolId: string | null;
+  action: string;
+  resourceType: string;
+  resourceId: string | null;
+  reason: string | null;
+  resultSummary: string | null;
+  prevHash: string;
+  eventHash: string;
+  createdAt: string;
+}
+
+
+

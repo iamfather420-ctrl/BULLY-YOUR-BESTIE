@@ -16,6 +16,7 @@ import {
   Menu,
   MessageSquare,
   Moon,
+  Search,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -58,7 +59,8 @@ import {
   SettingsAndSafetyView,
   TeacherPortalView,
 } from './client/components/PortalsAndControlCenter';
-import type { AccessibilityPrefs, AppSection, AuthUser } from './shared/types';
+import { SmartSearchModal, type SearchableNavItem } from './client/components/SmartSearchModal';
+import type { AccessibilityPrefs, AppSection, AuthUser, SmartSearchResult } from './shared/types';
 
 const APP_ICON_IMG = '/src/assets/images/bully_bestie_icon_1795892817722.jpg';
 
@@ -151,11 +153,24 @@ export default function App() {
   const [miraPrompt, setMiraPrompt] = useState<{ text: string; subject: string } | null>(null);
   const [selectedFixId, setSelectedFixId] = useState<string | null>(null);
 
-  // Quick Safety Report Modal
+  // Quick Safety Report & Global Smart Search Modals
   const [safetyModalOpen, setSafetyModalOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [quickSafetyCat, setQuickSafetyCat] = useState('bullying');
   const [quickSafetyDesc, setQuickSafetyDesc] = useState('');
   const [quickSafetyFeedback, setQuickSafetyFeedback] = useState<string | null>(null);
+
+  // Global Cmd/Ctrl + K Smart Search shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && user) {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [user]);
 
   // Apply accessibility classes to <html>
   useEffect(() => {
@@ -228,6 +243,17 @@ export default function App() {
     ...g,
     items: g.items.filter((i) => i.roles.includes(user.role)),
   })).filter((g) => g.items.length > 0);
+
+  const searchableNavItems: SearchableNavItem[] = visibleGroups.flatMap((g) =>
+    g.items.map((item) => ({ id: item.id, label: item.label, group: g.group }))
+  );
+
+  const handleSearchResultSelect = (res: SmartSearchResult) => {
+    if (res.type === 'curriculum_fix' && res.meta?.fixId) {
+      setSelectedFixId(res.meta.fixId);
+    }
+    navigateTo(res.targetSection);
+  };
 
   const renderSection = () => {
     switch (section) {
@@ -441,6 +467,16 @@ export default function App() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => setSearchOpen(true)}
+            aria-label="Open Smart Search"
+            className="px-3 py-2 rounded-xl border border-slate-200 dark:border-sky-400/35 text-slate-700 dark:text-sky-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px] hover:bg-slate-50 dark:hover:bg-[#10285C]"
+          >
+            <Search className="w-4 h-4 shrink-0" />
+            <span className="hidden sm:inline">Search</span>
+            <span className="hidden md:inline font-mono text-[10px] text-slate-400 dark:text-sky-300/70">⌘K</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setSafetyModalOpen(true)}
             className="px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-500/50 text-amber-800 dark:text-amber-300 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px]"
           >
@@ -614,6 +650,18 @@ export default function App() {
           </div>
         </div>
       )}
+      <SmartSearchModal
+        open={searchOpen}
+        user={user}
+        navItems={searchableNavItems}
+        onClose={() => setSearchOpen(false)}
+        onSelectResult={handleSearchResultSelect}
+        onAskMira={
+          user.role === 'student'
+            ? (q) => handleAskMira(`Help me understand and practice: ${q}`, 'General Learning')
+            : undefined
+        }
+      />
     </div>
   );
 }

@@ -23,18 +23,26 @@ import {
 import { generateMiraReply, getMiraAvailabilityStatus } from './src/server/mira.ts';
 import { runFullAcceptanceTestSuite } from './src/server/testRunner.ts';
 import { ACADEMY_LOCATIONS } from './src/shared/curriculum.ts';
+import {
+  createSafetyAndEngagementRouter,
+  evaluateAndSyncStudentBadges,
+  getStudentLocationTransparency,
+  getStudentTodayAffirmationSummary,
+} from './src/server/safetyRoutes.ts';
 
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 
-// Production security headers (iframe-safe for preview & embedded school portals)
+// Production security headers (iframe-safe; allow self geolocation ONLY when user explicitly grants consent)
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'geolocation=(), camera=()');
+  res.setHeader('Permissions-Policy', 'geolocation=(self), camera=()');
   next();
 });
+
+app.use(createSafetyAndEngagementRouter());
 
 // Lightweight in-memory rate limiter for auth & AI endpoints
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -632,6 +640,9 @@ app.get('/api/student/dashboard', requireAuth, requireRole('student'), (req: Aut
       .prepare("SELECT * FROM smart_goals WHERE student_id = ? AND status != 'archived' ORDER BY status ASC, target_date ASC")
       .all(sid)
       .map(mapSmartGoal),
+    badgesSummary: evaluateAndSyncStudentBadges(sid).summary,
+    todayAffirmationSummary: getStudentTodayAffirmationSummary(sid),
+    locationTransparency: getStudentLocationTransparency(sid),
   });
 });
 
@@ -2154,6 +2165,11 @@ app.get('/api/privacy/export', requireAuth, (req: AuthedRequest, res) => {
     attendanceLogs: db.prepare('SELECT * FROM attendance_logs WHERE student_id = ?').all(uid),
     attendanceStreak: db.prepare('SELECT * FROM attendance_streaks WHERE student_id = ?').get(uid),
     smartGoals: db.prepare('SELECT * FROM smart_goals WHERE student_id = ?').all(uid),
+    gamificationBadges: db.prepare('SELECT * FROM student_badges WHERE student_id = ?').all(uid),
+    affirmationLogs: db.prepare('SELECT * FROM affirmation_logs WHERE student_id = ?').all(uid),
+    personalAffirmations: db.prepare('SELECT * FROM student_affirmations WHERE student_id = ?').all(uid),
+    proximityAttendance: db.prepare('SELECT * FROM proximity_attendance WHERE student_id = ?').all(uid),
+    locationTransparency: getStudentLocationTransparency(uid),
   };
   logAudit({ actorId: uid, actorRole: req.user!.role, schoolId: req.user!.schoolId, action: 'DATA_EXPORT', resourceType: 'user', resourceId: uid });
   res.json(data);

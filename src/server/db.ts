@@ -884,6 +884,362 @@ export function runMigrations(): void {
       now
     );
   }
+
+  // Migration v4: Gamification Badges, Daily Affirmations & Smart Search
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS student_badges (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      badge_key TEXT NOT NULL,
+      unlocked_at TEXT NOT NULL,
+      is_equipped INTEGER NOT NULL DEFAULT 0,
+      UNIQUE(student_id, badge_key)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_student_badges_student ON student_badges(student_id);
+
+    CREATE TABLE IF NOT EXISTS affirmation_logs (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      affirmation_id TEXT NOT NULL,
+      affirmation_text TEXT NOT NULL,
+      category TEXT NOT NULL,
+      reflection_note TEXT,
+      log_date TEXT NOT NULL,
+      xp_earned INTEGER NOT NULL DEFAULT 10,
+      created_at TEXT NOT NULL,
+      UNIQUE(student_id, log_date)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_affirmation_logs_student_date ON affirmation_logs(student_id, log_date);
+
+    CREATE TABLE IF NOT EXISTS student_affirmations (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      text TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'confidence',
+      is_favorite INTEGER NOT NULL DEFAULT 0,
+      is_custom INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_student_affirmations_student ON student_affirmations(student_id);
+  `);
+
+  const hasMig4 = db.prepare('SELECT 1 FROM schema_migrations WHERE version = 4').get();
+  if (!hasMig4) {
+    db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (4, ?, ?)').run(
+      'gamification_badges_daily_affirmations_and_smart_search',
+      new Date().toISOString()
+    );
+  }
+
+  if (mayaExists) {
+    const now = new Date().toISOString();
+    const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+
+    db.prepare(
+      `INSERT OR IGNORE INTO student_affirmations (id, student_id, text, category, is_favorite, is_custom, created_at)
+       VALUES (?, 'student-maya', ?, 'creativity', 1, 1, ?)`
+    ).run(
+      'aff-custom-maya-1',
+      'I build my world one brave, curious step at a time—mistakes are just clues for Version 2.',
+      now
+    );
+
+    db.prepare(
+      `INSERT OR IGNORE INTO affirmation_logs (id, student_id, affirmation_id, affirmation_text, category, reflection_note, log_date, xp_earned, created_at)
+       VALUES (?, 'student-maya', 'aff-conf-1', ?, 'confidence', 'Asked a clarifying question during Period 1 math!', ?, 10, ?)`
+    ).run(
+      'afflog-maya-prev1',
+      'You make your world—the world does not make you. Today I choose actions that move toward my vision.',
+      yesterday,
+      now
+    );
+
+    const insV4Feat = db.prepare(
+      `INSERT OR IGNORE INTO feature_inventory (id, feature_name, phase, status, completed_functionality, missing_functionality, backend_status, db_status, frontend_status, test_summary, known_defects, dependencies, evidence, updated_at)
+       VALUES (?, ?, 'Phase 11 — Badges, Affirmations & Search', 'IMPLEMENTED', ?, 'None', 'CONNECTED', ?, 'IMPLEMENTED', 'Awaiting test run', 'None recorded', 'None', 'Implemented in v4 schema + Express + React.', ?)`
+    );
+    insV4Feat.run(
+      'feat-badges',
+      'Gamification Badges & Profile Medallions',
+      'Live evidence-backed badge catalog across attendance, SMART goals, loop breaking, affirmations, arcade, creative worlds, and friendship with permanent unlock persistence and profile equipping.',
+      'SQLite student_badges',
+      now
+    );
+    insV4Feat.run(
+      'feat-affirmations',
+      'Daily Affirmations Studio',
+      'Daily rotating positive affirmation, category browser, one-tap +10 XP daily claim with optional reflection, favorites, custom private affirmations, and read-aloud support.',
+      'SQLite affirmation_logs & student_affirmations',
+      now
+    );
+    insV4Feat.run(
+      'feat-smart-search',
+      'Global Role-Scoped Smart Search',
+      'Real-time Cmd/Ctrl+K command palette and backend search endpoint across pages, real classrooms, assignments, goals, badges, affirmations, and curriculum with strict role/school privacy boundaries.',
+      'Express /api/search + React SmartSearchModal',
+      now
+    );
+  }
+
+  // Migration v5: Teacher Proximity Attendance, Parent GPS Visibility & Emergency Child Recovery
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS school_proximity_config (
+      school_id TEXT PRIMARY KEY REFERENCES schools(id) ON DELETE CASCADE,
+      default_rssi_threshold INTEGER NOT NULL DEFAULT -72,
+      default_window_mins INTEGER NOT NULL DEFAULT 15,
+      require_teacher_confirmation_for_weak_ble INTEGER NOT NULL DEFAULT 1,
+      location_retention_hours INTEGER NOT NULL DEFAULT 24,
+      emergency_access_expiry_mins INTEGER NOT NULL DEFAULT 60,
+      updated_by TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS teacher_devices (
+      id TEXT PRIMARY KEY,
+      teacher_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      device_label TEXT NOT NULL,
+      ble_identifier TEXT NOT NULL,
+      device_fingerprint TEXT NOT NULL,
+      secret_hmac TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      registered_at TEXT NOT NULL,
+      last_seen_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_teacher_devices_teacher ON teacher_devices(teacher_id, school_id);
+
+    CREATE TABLE IF NOT EXISTS proximity_sessions (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      classroom_id TEXT NOT NULL REFERENCES classrooms(id) ON DELETE CASCADE,
+      teacher_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      teacher_device_id TEXT NOT NULL REFERENCES teacher_devices(id) ON DELETE CASCADE,
+      schedule_title TEXT NOT NULL,
+      room_code TEXT NOT NULL,
+      ble_service_uuid TEXT NOT NULL,
+      beacon_token TEXT NOT NULL,
+      fallback_code TEXT NOT NULL,
+      rssi_threshold INTEGER NOT NULL DEFAULT -72,
+      verification_window_mins INTEGER NOT NULL DEFAULT 15,
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','closed')),
+      started_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      closed_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_proximity_sessions_school_status ON proximity_sessions(school_id, status);
+
+    CREATE TABLE IF NOT EXISTS proximity_attendance (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES proximity_sessions(id) ON DELETE CASCADE,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      classroom_id TEXT NOT NULL REFERENCES classrooms(id) ON DELETE CASCADE,
+      teacher_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      verification_method TEXT NOT NULL CHECK(verification_method IN ('ble_proximity','teacher_approved_code','teacher_manual')),
+      verification_status TEXT NOT NULL CHECK(verification_status IN ('verified','needs_teacher_review','corrected','excused')),
+      rssi_dbm INTEGER,
+      signal_quality TEXT,
+      nonce_hash TEXT,
+      device_note TEXT,
+      verified_at TEXT NOT NULL,
+      corrected_by TEXT,
+      correction_reason TEXT,
+      corrected_at TEXT,
+      UNIQUE(session_id, student_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_proximity_attendance_student ON proximity_attendance(student_id, verified_at);
+    CREATE INDEX IF NOT EXISTS idx_proximity_attendance_session ON proximity_attendance(session_id);
+
+    CREATE TABLE IF NOT EXISTS proximity_nonces (
+      nonce_hash TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES proximity_sessions(id) ON DELETE CASCADE,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      used_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS guardian_location_settings (
+      id TEXT PRIMARY KEY,
+      guardian_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      location_sharing_enabled INTEGER NOT NULL DEFAULT 0,
+      child_notified_at TEXT,
+      consent_granted_at TEXT,
+      retention_hours INTEGER NOT NULL DEFAULT 24,
+      notify_on_emergency INTEGER NOT NULL DEFAULT 1,
+      notify_on_attendance INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL,
+      UNIQUE(guardian_id, student_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS device_location_records (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      encrypted_payload TEXT NOT NULL,
+      iv TEXT NOT NULL,
+      auth_tag TEXT NOT NULL,
+      accuracy_meters REAL,
+      battery_level REAL,
+      source_type TEXT NOT NULL CHECK(source_type IN ('browser_geolocation','manual_device_checkin')),
+      captured_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_device_location_student_time ON device_location_records(student_id, captured_at DESC);
+
+    CREATE TABLE IF NOT EXISTS safeguarding_designations (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      role_title TEXT NOT NULL,
+      can_activate_emergency INTEGER NOT NULL DEFAULT 1,
+      can_view_emergency_gps INTEGER NOT NULL DEFAULT 0,
+      designated_by TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      revoked_at TEXT,
+      UNIQUE(user_id, school_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS emergency_incidents (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      reported_by_id TEXT NOT NULL REFERENCES users(id),
+      reported_by_role TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','ESCALATED','RESOLVED','CLOSED')),
+      severity TEXT NOT NULL DEFAULT 'HIGH' CHECK(severity IN ('HIGH','CRITICAL')),
+      reason TEXT NOT NULL,
+      last_confirmed_classroom TEXT,
+      last_verified_attendance_at TEXT,
+      last_verified_method TEXT,
+      emergency_services_advised INTEGER NOT NULL DEFAULT 1,
+      access_expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      escalated_at TEXT,
+      closed_at TEXT,
+      closed_by_id TEXT,
+      closure_notes TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_emergency_incidents_school ON emergency_incidents(school_id, status);
+
+    CREATE TABLE IF NOT EXISTS emergency_timeline_events (
+      id TEXT PRIMARY KEY,
+      incident_id TEXT NOT NULL REFERENCES emergency_incidents(id) ON DELETE CASCADE,
+      actor_id TEXT NOT NULL,
+      actor_name TEXT NOT NULL,
+      actor_role TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      details_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tamper_evident_audit (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT UNIQUE NOT NULL,
+      actor_id TEXT,
+      actor_role TEXT,
+      school_id TEXT,
+      action TEXT NOT NULL,
+      resource_type TEXT NOT NULL,
+      resource_id TEXT,
+      reason TEXT,
+      result_summary TEXT,
+      prev_hash TEXT NOT NULL,
+      event_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  const hasMig5 = db.prepare('SELECT 1 FROM schema_migrations WHERE version = 5').get();
+  if (!hasMig5) {
+    db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (5, ?, ?)').run(
+      'teacher_proximity_parent_gps_and_emergency_recovery',
+      new Date().toISOString()
+    );
+  }
+
+  // Idempotent seeds for v5 (ZERO fabricated GPS coordinates! Location sharing starts OFF until explicitly enabled.)
+  const horizonExists = db.prepare("SELECT 1 FROM schools WHERE id = 'school-horizon'").get();
+  if (horizonExists) {
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT OR IGNORE INTO school_proximity_config (school_id, default_rssi_threshold, default_window_mins, require_teacher_confirmation_for_weak_ble, location_retention_hours, emergency_access_expiry_mins, updated_by, updated_at)
+       VALUES ('school-horizon', -72, 15, 1, 24, 60, 'admin-owner', ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO school_proximity_config (school_id, default_rssi_threshold, default_window_mins, require_teacher_confirmation_for_weak_ble, location_retention_hours, emergency_access_expiry_mins, updated_by, updated_at)
+       VALUES ('school-willow', -72, 15, 1, 24, 60, 'admin-owner', ?)`
+    ).run(now);
+
+    const brooksExists = db.prepare("SELECT 1 FROM users WHERE id = 'teacher-brooks'").get();
+    if (brooksExists) {
+      db.prepare(
+        `INSERT OR IGNORE INTO teacher_devices (id, teacher_id, school_id, device_label, ble_identifier, device_fingerprint, secret_hmac, is_active, registered_at, last_seen_at)
+         VALUES ('tdev-brooks-east204', 'teacher-brooks', 'school-horizon', 'Ms. Brooks Classroom Tablet (EAST-204)', 'BYB-BLE-EAST204-A1', ?, ?, 1, ?, ?)`
+      ).run(
+        crypto.createHash('sha256').update('teacher-brooks:east204:v1').digest('hex').slice(0, 24),
+        crypto.randomBytes(32).toString('hex'),
+        now,
+        now
+      );
+
+      // Ms. Brooks can activate an emergency incident, but does NOT have automatic GPS visibility
+      db.prepare(
+        `INSERT OR IGNORE INTO safeguarding_designations (id, user_id, school_id, role_title, can_activate_emergency, can_view_emergency_gps, designated_by, active, created_at)
+         VALUES ('sgdes-brooks', 'teacher-brooks', 'school-horizon', 'Classroom Safeguarding Reporter', 1, 0, 'admin-owner', 1, ?)`
+      ).run(now);
+    }
+
+    // Notice: admin-owner is intentionally NOT auto-granted can_view_emergency_gps unless explicitly designated in Admin Portal!
+    const davidExists = db.prepare("SELECT 1 FROM users WHERE id = 'parent-david'").get();
+    if (davidExists && mayaExists) {
+      db.prepare(
+        `INSERT OR IGNORE INTO guardian_location_settings (id, guardian_id, student_id, location_sharing_enabled, child_notified_at, consent_granted_at, retention_hours, notify_on_emergency, notify_on_attendance, updated_at)
+         VALUES ('gls-david-maya', 'parent-david', 'student-maya', 0, NULL, NULL, 24, 1, 1, ?)`
+      ).run(now);
+    }
+
+    const insV5Feat = db.prepare(
+      `INSERT OR IGNORE INTO feature_inventory (id, feature_name, phase, status, completed_functionality, missing_functionality, backend_status, db_status, frontend_status, test_summary, known_defects, dependencies, evidence, updated_at)
+       VALUES (?, ?, 'Phase 12 — Proximity, GPS & Safeguarding', 'IMPLEMENTED', ?, ?, 'CONNECTED', ?, 'IMPLEMENTED', 'Awaiting test run', 'None recorded', ?, 'Implemented in v5 schema + AES-256-GCM + tamper-evident audit + Express + React.', ?)`
+    );
+    insV5Feat.run(
+      'feat-proximity-attendance',
+      'Teacher Proximity Attendance (BLE + Approved Fallback)',
+      'Authorized teacher device registration, timed classroom proximity sessions, Web Bluetooth detection where browser-supported, HMAC anti-replay nonces, duplicate & out-of-window blocking, teacher-approved fallback code, auditable teacher corrections.',
+      'Native background BLE scanning on iOS Safari / restricted browsers requires native wrapper; teacher-approved fallback code operates on all browsers.',
+      'SQLite teacher_devices, proximity_sessions, proximity_attendance, proximity_nonces',
+      'Web Bluetooth browser/OS hardware support',
+      now
+    );
+    insV5Feat.run(
+      'feat-parent-gps',
+      'Parent & Guardian GPS Visibility (Consent + Encryption)',
+      'Guardian consent controls with step-up auth, child-transparent status indicator, real navigator.geolocation reporting, AES-256-GCM encryption at rest, CURRENT/LAST_KNOWN/STALE/UNAVAILABLE classification, retention purge, tamper-evident access logs.',
+      'Requires explicit browser/device geolocation permission on child device; zero simulated coordinates.',
+      'SQLite guardian_location_settings, device_location_records, tamper_evident_audit',
+      'Device GPS hardware & browser geolocation permission',
+      now
+    );
+    insV5Feat.run(
+      'feat-emergency-recovery',
+      'Emergency Child Location & Recovery Workflow',
+      'Separate safeguarding emergency activation, last-confirmed classroom & attendance capture, explicit safeguarding personnel designation (no unrestricted admin/teacher GPS), step-up authenticated time-limited emergency lookup, incident timeline, escalation, 911 guidance, and closure access revocation.',
+      'SMS/push alerting to external carriers requires external telephony/FCM provider; in-app notifications & audit trail active.',
+      'SQLite safeguarding_designations, emergency_incidents, emergency_timeline_events, tamper_evident_audit',
+      'Designated safeguarding personnel + explicit child device location permission',
+      now
+    );
+  }
 }
 
 export function logAudit(params: {

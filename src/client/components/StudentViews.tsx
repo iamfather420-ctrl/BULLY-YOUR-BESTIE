@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   BookOpen,
   Calendar,
   CheckCircle2,
@@ -14,6 +15,7 @@ import {
   Pencil,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Target,
   WifiOff,
@@ -35,6 +37,7 @@ import type {
   AttendanceStreakSummary,
   AuthUser,
   AvatarConfig,
+  BadgesSummary,
   BestieSharedGoal,
   Classroom,
   GrowthRecord,
@@ -43,9 +46,12 @@ import type {
   ScheduleException,
   SmartGoal,
   TimetableEntry,
+  TodayAffirmationSummary,
   AchievementItem,
 } from '../../shared/types';
 import { CORE_PHILOSOPHY } from '../../shared/curriculum';
+import { DailyAffirmationCard } from './DailyAffirmationCard';
+import { StudentProximityCheckInCard } from './ProximityAttendancePanel';
 
 const MIRA_IMG = '/src/assets/images/mira_companion_portrait_1795887518542.jpg';
 const BEDROOM_IMG = '/src/assets/images/digital_bedroom_preview_1795887518471.jpg';
@@ -84,6 +90,13 @@ export interface StudentDashboardData {
   attendanceSummary?: AttendanceStreakSummary;
   todayAttendanceLogs?: AttendanceLog[];
   smartGoals?: SmartGoal[];
+  badgesSummary?: BadgesSummary;
+  todayAffirmationSummary?: TodayAffirmationSummary;
+  locationTransparency?: {
+    sharingEnabled: boolean;
+    childFriendlyExplanation: string;
+    latestCheckinStatus?: string;
+  };
 }
 
 export const StudentHomeView: React.FC<{
@@ -155,8 +168,16 @@ export const StudentHomeView: React.FC<{
                 </div>
               </div>
               <div>
-                <div className="inline-block px-3.5 py-1 rounded-xl byb-glossy-btn text-white text-xs font-bold tracking-wide mb-2">
-                  You belong here!
+                <div className="flex flex-wrap items-center gap-2 mb-2">
+                  <div className="inline-block px-3.5 py-1 rounded-xl byb-glossy-btn text-white text-xs font-bold tracking-wide">
+                    You belong here!
+                  </div>
+                  {data.badgesSummary?.equippedBadge && (
+                    <span className="text-xs font-semibold text-amber-200 inline-flex items-center gap-1.5">
+                      <Award className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                      {data.badgesSummary.equippedBadge.title}
+                    </span>
+                  )}
                 </div>
                 <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-white leading-tight">
                   Welcome back, {user.displayName}
@@ -435,6 +456,86 @@ export const StudentHomeView: React.FC<{
           )}
         </section>
       </div>
+
+      {/* Daily Affirmations & Gamification Badges Strip */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <DailyAffirmationCard summary={data.todayAffirmationSummary} onClaimed={onRefresh} />
+        </div>
+
+        <section className="lg:col-span-5 bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-5 sm:p-6 flex flex-col justify-between gap-4">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+                <Award className="w-5 h-5 text-amber-500 dark:text-amber-300" />
+              </div>
+              <div>
+                <div className="text-xs font-semibold text-amber-600 dark:text-amber-300">
+                  Gamification Badges · Permanent Progress
+                </div>
+                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                  {data.badgesSummary?.unlockedCount ?? 0} of {data.badgesSummary?.totalCount ?? 12} Unlocked
+                </h2>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('achievements')}
+              className="px-3 py-1.5 rounded-lg border border-sky-400/40 text-xs font-semibold text-[#1D4ED8] dark:text-sky-300 hover:bg-blue-50 dark:hover:bg-[#122C63] whitespace-nowrap"
+            >
+              Badge Vault →
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {(data.badgesSummary?.recentBadges || []).length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-blue-200/80">
+                Complete attendance check-ins, SMART goals, daily affirmations, or worlds to unlock your first permanent medallion!
+              </p>
+            ) : (
+              (data.badgesSummary?.recentBadges || []).slice(0, 3).map((b) => (
+                <div
+                  key={b.key}
+                  className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#081738] border border-slate-200 dark:border-sky-400/20 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 dark:text-white truncate">{b.title}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-blue-200/75 truncate">
+                      {b.tier.toUpperCase()} · +{b.xpReward} XP
+                    </div>
+                  </div>
+                  {b.equipped && (
+                    <span className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-300 shrink-0">
+                      Equipped
+                    </span>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+
+          {data.locationTransparency && (
+            <div className="pt-2 border-t border-slate-100 dark:border-blue-900/60 flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-blue-200/80">
+              <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span className="truncate">
+                  Family Location Safety: <strong>{data.locationTransparency.sharingEnabled ? 'ON' : 'OFF'}</strong>
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => onNavigate('settings')}
+                className="font-semibold text-[#1D4ED8] dark:text-sky-300 hover:underline shrink-0"
+              >
+                Privacy Settings
+              </button>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Classroom Proximity Attendance Check-In (No GPS Tracking) */}
+      <StudentProximityCheckInCard onVerified={onRefresh} />
 
       {/* Main Content Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1015,6 +1116,8 @@ export const AgendaAndTimetableView: React.FC<{
           </table>
         </div>
       </div>
+
+      <StudentProximityCheckInCard onVerified={onRefresh} />
     </div>
   );
 };
@@ -1059,6 +1162,8 @@ export const ClassesView: React.FC<{ data: StudentDashboardData | null; onNaviga
           {savedToast}
         </div>
       )}
+
+      <StudentProximityCheckInCard />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {data.classes.map((cls) => (

@@ -26,6 +26,9 @@ import type {
   IssueRecord,
   SafetyReport,
 } from '../../shared/types';
+import { TeacherProximityAttendancePanel } from './ProximityAttendancePanel';
+import { ParentGpsVisibilityPanel, StudentLocationTransparencyCard } from './ParentGpsPanel';
+import { AdminSafeguardingGovernancePanel, EmergencyRecoveryPanel } from './EmergencyRecoveryPanel';
 
 /* ============================================================================
  * 1. TEACHER & SCHOOL PORTAL
@@ -33,7 +36,9 @@ import type {
 export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [data, setData] = useState<any>(null);
   const [attendanceData, setAttendanceData] = useState<{ today: string; roster: any[]; logs: any[] } | null>(null);
-  const [tab, setTab] = useState<'classrooms' | 'assignments' | 'submissions' | 'attendance' | 'announcements' | 'exceptions'>('classrooms');
+  const [tab, setTab] = useState<
+    'classrooms' | 'proximity' | 'emergency' | 'assignments' | 'submissions' | 'attendance' | 'announcements' | 'exceptions'
+  >('classrooms');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   // Forms
@@ -183,6 +188,8 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
         {(
           [
             ['classrooms', `Classrooms (${data.classrooms.length})`],
+            ['proximity', 'Proximity Attendance (BLE)'],
+            ['emergency', 'Emergency Recovery'],
             ['assignments', 'Post Assignment'],
             ['submissions', `Submissions & Grading (${data.submissions.length})`],
             ['attendance', `Attendance Roster (${attendanceData?.logs.length ?? 0})`],
@@ -196,7 +203,9 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
             onClick={() => setTab(k)}
             className={`px-4 py-2 rounded-lg text-xs font-medium min-h-[40px] ${
               tab === k
-                ? 'bg-[#1D4ED8] text-white'
+                ? k === 'emergency'
+                  ? 'bg-rose-700 text-white'
+                  : 'bg-[#1D4ED8] text-white'
                 : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700'
             }`}
           >
@@ -273,6 +282,10 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
           </form>
         </div>
       )}
+
+      {tab === 'proximity' && <TeacherProximityAttendancePanel onUpdated={loadTeacher} />}
+
+      {tab === 'emergency' && <EmergencyRecoveryPanel user={user} schoolStudents={data.students || []} />}
 
       {tab === 'assignments' && (
         <form
@@ -788,6 +801,12 @@ export const ParentPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
           </div>
         </div>
       ))}
+
+      {/* Separate Parent & Guardian GPS Visibility System */}
+      <ParentGpsVisibilityPanel />
+
+      {/* Guardian Emergency Safeguarding Alerts (Only Shown For Verified Linked Children) */}
+      <EmergencyRecoveryPanel user={user} />
     </div>
   );
 };
@@ -798,7 +817,7 @@ export const ParentPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
 export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [data, setData] = useState<any>(null);
   const [tab, setTab] = useState<
-    'overview' | 'tests' | 'activity' | 'mira' | 'safety' | 'infra' | 'issues' | 'approvals' | 'reports'
+    'overview' | 'tests' | 'activity' | 'mira' | 'safety' | 'recovery' | 'infra' | 'issues' | 'approvals' | 'reports'
   >('overview');
   const [expandedFeat, setExpandedFeat] = useState<string | null>(null);
   const [testFilter, setTestFilter] = useState<'all' | 'acceptance' | 'reporting' | 'FAIL' | 'BLOCKED'>('all');
@@ -1029,6 +1048,7 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
             ['activity', 'Activity Log'],
             ['mira', 'Mira Ops'],
             ['safety', `Safeguarding (${data.safetyReports.length})`],
+            ['recovery', 'Emergency & GPS Governance'],
             ['infra', 'Infrastructure'],
             ['issues', `Issues (${data.issues.length})`],
             ['approvals', `Approvals (${data.approvals.length})`],
@@ -1294,6 +1314,8 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
           )}
         </div>
       )}
+
+      {tab === 'recovery' && <AdminSafeguardingGovernancePanel user={user} />}
 
       {tab === 'infra' && (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
@@ -1735,11 +1757,15 @@ export const SettingsAndSafetyView: React.FC<{
               )}
             </div>
             <p className="text-xs text-slate-500 leading-relaxed pt-1">
-              Technical safeguards implemented: password hashing, role-based access control, school tenant isolation,
-              zero real-world GPS tracking, and private student reflections. Formal COPPA/FERPA legal sign-off is
-              tracked openly as a human compliance prerequisite prior to live school deployment.
+              Technical safeguards implemented: password hashing, step-up authentication for sensitive actions,
+              role-based access control, school tenant isolation, routine classroom proximity attendance (no GPS),
+              consent-based AES-256-GCM encrypted guardian GPS visibility, tamper-evident audit chains, and private
+              student reflections. Formal COPPA/FERPA legal sign-off is tracked openly as a human compliance
+              prerequisite prior to live school deployment.
             </p>
           </div>
+
+          {user.role === 'student' && <StudentLocationTransparencyCard />}
         </div>
       </div>
     </div>
