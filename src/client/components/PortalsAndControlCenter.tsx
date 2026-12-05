@@ -29,6 +29,7 @@ import type {
 import { TeacherProximityAttendancePanel } from './ProximityAttendancePanel';
 import { ParentGpsVisibilityPanel, StudentLocationTransparencyCard } from './ParentGpsPanel';
 import { AdminSafeguardingGovernancePanel, EmergencyRecoveryPanel } from './EmergencyRecoveryPanel';
+import { AuthRbacTenantPanel } from './AuthRbacTenantPanel';
 
 /* ============================================================================
  * 1. TEACHER & SCHOOL PORTAL
@@ -90,76 +91,96 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const createClassroom = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/teacher/classrooms', {
-      method: 'POST',
-      body: JSON.stringify({ name: clsName, subject: clsSubject, roomCode: clsRoom, description: clsDesc }),
-    });
-    setClsName('');
-    setClsDesc('');
-    setStatusMsg('New classroom created and stored in school directory.');
-    loadTeacher();
+    try {
+      await apiFetch('/api/teacher/classrooms', {
+        method: 'POST',
+        body: JSON.stringify({ name: clsName, subject: clsSubject, roomCode: clsRoom, description: clsDesc }),
+      });
+      setClsName('');
+      setClsDesc('');
+      setStatusMsg('New classroom created and stored in school directory.');
+      loadTeacher();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to create classroom.');
+    }
   };
 
   const createAssignment = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/teacher/assignments', {
-      method: 'POST',
-      body: JSON.stringify({
-        classroomId: asgClassId,
-        title: asgTitle,
-        subject: asgSubject,
-        dueDate: asgDue,
-        instructions: asgInstr,
-        worksheetPrompt: asgPrompt,
-      }),
-    });
-    setAsgTitle('');
-    setAsgInstr('');
-    setAsgPrompt('');
-    setStatusMsg('Assignment published and enrolled students notified.');
-    loadTeacher();
+    try {
+      await apiFetch('/api/teacher/assignments', {
+        method: 'POST',
+        body: JSON.stringify({
+          classroomId: asgClassId,
+          title: asgTitle,
+          subject: asgSubject,
+          dueDate: asgDue,
+          instructions: asgInstr,
+          worksheetPrompt: asgPrompt,
+        }),
+      });
+      setAsgTitle('');
+      setAsgInstr('');
+      setAsgPrompt('');
+      setStatusMsg('Assignment published and enrolled students notified.');
+      loadTeacher();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to publish assignment.');
+    }
   };
 
   const postFeedback = async (submissionId: string) => {
     const d = fbDrafts[submissionId];
     if (!d?.comment?.trim()) return;
-    await apiFetch(`/api/teacher/submissions/${submissionId}/feedback`, {
-      method: 'POST',
-      body: JSON.stringify({ comment: d.comment, gradeDisplay: d.grade || 'Reviewed' }),
-    });
-    setStatusMsg('Authorized teacher feedback and grade returned to student.');
-    loadTeacher();
+    try {
+      await apiFetch(`/api/teacher/submissions/${submissionId}/feedback`, {
+        method: 'POST',
+        body: JSON.stringify({ comment: d.comment, gradeDisplay: d.grade || 'Reviewed' }),
+      });
+      setStatusMsg('Authorized teacher feedback and grade returned to student.');
+      loadTeacher();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to save teacher feedback.');
+    }
   };
 
   const postAnnouncement = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/teacher/announcements', {
-      method: 'POST',
-      body: JSON.stringify({ classroomId: asgClassId || null, audience: annAudience, title: annTitle, body: annBody }),
-    });
-    setAnnTitle('');
-    setAnnBody('');
-    setStatusMsg('Announcement posted.');
-    loadTeacher();
+    try {
+      await apiFetch('/api/teacher/announcements', {
+        method: 'POST',
+        body: JSON.stringify({ classroomId: asgClassId || null, audience: annAudience, title: annTitle, body: annBody }),
+      });
+      setAnnTitle('');
+      setAnnBody('');
+      setStatusMsg('Announcement posted.');
+      loadTeacher();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to post announcement.');
+    }
   };
 
   const postException = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/teacher/schedule-exception', {
-      method: 'POST',
-      body: JSON.stringify({
-        targetClassroomId: asgClassId || null,
-        exceptionDate: excDate,
-        exceptionType: excType,
-        title: excTitle,
-        notes: excNotes,
-        newLocation: excLoc || null,
-      }),
-    });
-    setExcTitle('');
-    setExcNotes('');
-    setStatusMsg('Temporary schedule exception recorded without overwriting permanent student timetables.');
-    loadTeacher();
+    try {
+      await apiFetch('/api/teacher/schedule-exception', {
+        method: 'POST',
+        body: JSON.stringify({
+          targetClassroomId: asgClassId || null,
+          exceptionDate: excDate,
+          exceptionType: excType,
+          title: excTitle,
+          notes: excNotes,
+          newLocation: excLoc || null,
+        }),
+      });
+      setExcTitle('');
+      setExcNotes('');
+      setStatusMsg('Temporary schedule exception recorded without overwriting permanent student timetables.');
+      loadTeacher();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to record schedule exception.');
+    }
   };
 
   const verifyAttendance = async (logId: string, status: 'on_time' | 'present' | 'late' | 'excused') => {
@@ -671,12 +692,16 @@ export const ParentPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const toggleSetting = async (child: any, key: string) => {
     const next = { ...child.settings, [key]: !child.settings[key] };
-    await apiFetch(`/api/parent/preferences/${child.relationshipId}`, {
-      method: 'PUT',
-      body: JSON.stringify(next),
-    });
-    setSavedMsg(`Updated family privacy & notification preferences for ${child.studentName}.`);
-    loadParent();
+    try {
+      await apiFetch(`/api/parent/preferences/${child.relationshipId}`, {
+        method: 'PUT',
+        body: JSON.stringify(next),
+      });
+      setSavedMsg(`Updated family privacy & notification preferences for ${child.studentName}.`);
+      loadParent();
+    } catch (err) {
+      setSavedMsg(err instanceof Error ? err.message : 'Unable to update family privacy preferences.');
+    }
   };
 
   if (!data) {
@@ -817,7 +842,17 @@ export const ParentPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
 export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [data, setData] = useState<any>(null);
   const [tab, setTab] = useState<
-    'overview' | 'tests' | 'activity' | 'mira' | 'safety' | 'recovery' | 'infra' | 'issues' | 'approvals' | 'reports'
+    | 'overview'
+    | 'auth-rbac'
+    | 'tests'
+    | 'activity'
+    | 'mira'
+    | 'safety'
+    | 'recovery'
+    | 'infra'
+    | 'issues'
+    | 'approvals'
+    | 'reports'
   >('overview');
   const [expandedFeat, setExpandedFeat] = useState<string | null>(null);
   const [testFilter, setTestFilter] = useState<'all' | 'acceptance' | 'reporting' | 'FAIL' | 'BLOCKED'>('all');
@@ -877,51 +912,71 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
   };
 
   const updateSafety = async (id: string, status: SafetyReport['status']) => {
-    await apiFetch(`/api/admin/safety-reports/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status, resolutionNotes: `Status set to ${status} by ${user.email}` }),
-    });
-    setBanner(`Safeguarding report ${id} updated to ${status}.`);
-    loadControlCenter();
+    try {
+      await apiFetch(`/api/admin/safety-reports/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, resolutionNotes: `Status set to ${status} by ${user.email}` }),
+      });
+      setBanner(`Safeguarding report ${id} updated to ${status}.`);
+      loadControlCenter();
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Unable to update safeguarding report.');
+    }
   };
 
   const addIssue = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!issDesc.trim()) return;
-    await apiFetch('/api/admin/issues', {
-      method: 'POST',
-      body: JSON.stringify({ description: issDesc.trim(), severity: issSev, affectedFeature: issFeat }),
-    });
-    setIssDesc('');
-    setBanner('Issue logged to Centralized Issue Register.');
-    loadControlCenter();
+    try {
+      await apiFetch('/api/admin/issues', {
+        method: 'POST',
+        body: JSON.stringify({ description: issDesc.trim(), severity: issSev, affectedFeature: issFeat }),
+      });
+      setIssDesc('');
+      setBanner('Issue logged to Centralized Issue Register.');
+      loadControlCenter();
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Unable to log issue.');
+    }
   };
 
   const updateIssueStatus = async (id: string, status: IssueRecord['status']) => {
-    await apiFetch(`/api/admin/issues/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status, assignedOwner: user.email }),
-    });
-    setBanner(`Issue ${id} moved to ${status}.`);
-    loadControlCenter();
+    try {
+      await apiFetch(`/api/admin/issues/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, assignedOwner: user.email }),
+      });
+      setBanner(`Issue ${id} moved to ${status}.`);
+      loadControlCenter();
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Unable to update issue status.');
+    }
   };
 
   const decideApproval = async (id: string, decision: 'APPROVED' | 'REJECTED') => {
-    const res = await apiFetch<{ executionResult: string }>(`/api/admin/approvals/${id}/decide`, {
-      method: 'POST',
-      body: JSON.stringify({ decision }),
-    });
-    setBanner(res.executionResult);
-    loadControlCenter();
+    try {
+      const res = await apiFetch<{ executionResult: string }>(`/api/admin/approvals/${id}/decide`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      setBanner(res.executionResult);
+      loadControlCenter();
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Unable to record approval decision.');
+    }
   };
 
   const generateReport = async (level: 'DAILY' | 'WEEKLY' | 'RELEASE') => {
-    const res = await apiFetch<{ id: string }>('/api/admin/reports/generate', {
-      method: 'POST',
-      body: JSON.stringify({ level }),
-    });
-    setBanner(`Generated ${level} Control Center report (${res.id}).`);
-    loadControlCenter();
+    try {
+      const res = await apiFetch<{ id: string }>('/api/admin/reports/generate', {
+        method: 'POST',
+        body: JSON.stringify({ level }),
+      });
+      setBanner(`Generated ${level} Control Center report (${res.id}).`);
+      loadControlCenter();
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Unable to generate Control Center report.');
+    }
   };
 
   const downloadCsv = async (reportId: string) => {
@@ -1044,6 +1099,7 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
         {(
           [
             ['overview', 'Overview & Features'],
+            ['auth-rbac', 'Auth, RBAC & Tenants'],
             ['tests', `Tests (${data.summary.totalTests})`],
             ['activity', 'Activity Log'],
             ['mira', 'Mira Ops'],
@@ -1315,6 +1371,8 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
         </div>
       )}
 
+      {tab === 'auth-rbac' && <AuthRbacTenantPanel user={user} />}
+
       {tab === 'recovery' && <AdminSafeguardingGovernancePanel user={user} />}
 
       {tab === 'infra' && (
@@ -1558,36 +1616,48 @@ export const SettingsAndSafetyView: React.FC<{
   const submitSafety = async (e: React.FormEvent) => {
     e.preventDefault();
     if (desc.trim().length < 5) return;
-    const res = await apiFetch<{ guidance: string }>('/api/safety/report', {
-      method: 'POST',
-      body: JSON.stringify({ category: cat, description: desc.trim() }),
-    });
-    setDesc('');
-    setSafetyMsg(res.guidance);
+    try {
+      const res = await apiFetch<{ guidance: string }>('/api/safety/report', {
+        method: 'POST',
+        body: JSON.stringify({ category: cat, description: desc.trim() }),
+      });
+      setDesc('');
+      setSafetyMsg(res.guidance);
+    } catch (err) {
+      setSafetyMsg(err instanceof Error ? err.message : 'Unable to submit safeguarding report.');
+    }
   };
 
   const exportData = async () => {
-    const payload = await apiFetch('/api/privacy/export');
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `bully-your-bestie-export-${user.id}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    setPrivacyMsg('Your account data export has been downloaded.');
+    try {
+      const payload = await apiFetch('/api/privacy/export');
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `bully-your-bestie-export-${user.id}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setPrivacyMsg('Your account data export has been downloaded.');
+    } catch (err) {
+      setPrivacyMsg(err instanceof Error ? err.message : 'Unable to export account data.');
+    }
   };
 
   const clearLearningData = async (clearMiraChats: boolean, clearMemories: boolean) => {
-    await apiFetch('/api/privacy/delete-learning-data', {
-      method: 'POST',
-      body: JSON.stringify({ clearMiraChats, clearMemories }),
-    });
-    setPrivacyMsg(
-      clearMiraChats
-        ? 'Private Mira Reflecta chat history cleared.'
-        : 'Authorized learning memory notes cleared.'
-    );
+    try {
+      await apiFetch('/api/privacy/delete-learning-data', {
+        method: 'POST',
+        body: JSON.stringify({ clearMiraChats, clearMemories }),
+      });
+      setPrivacyMsg(
+        clearMiraChats
+          ? 'Private Mira Reflecta chat history cleared.'
+          : 'Authorized learning memory notes cleared.'
+      );
+    } catch (err) {
+      setPrivacyMsg(err instanceof Error ? err.message : 'Unable to clear learning data.');
+    }
   };
 
   return (

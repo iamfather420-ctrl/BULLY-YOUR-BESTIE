@@ -15,11 +15,17 @@ import {
 import {
   hashPassword,
   verifyPassword,
-  signSessionToken,
+  issueSessionForUser,
   requireAuth,
   requireRole,
   type AuthedRequest,
 } from './src/server/auth.ts';
+import {
+  requirePermission,
+  requirePrivateStudentDataAccess,
+  requireTenantContext,
+} from './src/server/rbac.ts';
+import { createTenantAuthRouter } from './src/server/tenantAuthRoutes.ts';
 import { generateMiraReply, getMiraAvailabilityStatus } from './src/server/mira.ts';
 import { runFullAcceptanceTestSuite } from './src/server/testRunner.ts';
 import { ACADEMY_LOCATIONS } from './src/shared/curriculum.ts';
@@ -42,6 +48,7 @@ app.use((_req, res, next) => {
   next();
 });
 
+app.use(createTenantAuthRouter());
 app.use(createSafetyAndEngagementRouter());
 
 // Lightweight in-memory rate limiter for auth & AI endpoints
@@ -127,7 +134,7 @@ app.get('/api/health', (_req, res) => {
 });
 
 // --- AUTHENTICATION ---
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', rateLimit(30, 60_000), (req, res) => {
   const { email, password } = req.body ?? {};
   if (typeof email !== 'string' || typeof password !== 'string') {
     res.status(400).json({ error: 'Email and password are required.' });
@@ -142,9 +149,12 @@ app.post('/api/auth/login', (req, res) => {
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
   }
-  const token = signSessionToken({ sub: user.id, email: user.email, role: user.role, schoolId: user.school_id, orgId: user.org_id });
-  logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'LOGIN', resourceType: 'session', resourceId: user.id });
-  res.json({ token, user: getUserPayload(user.id) });
+  const session = issueSessionForUser(
+    { id: user.id, email: user.email, role: user.role, schoolId: user.school_id, orgId: user.org_id },
+    { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
+  );
+  logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'LOGIN', resourceType: 'session', resourceId: session.jti });
+  res.json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(user.id) });
 });
 
 // Preview-friendly seeded account selector (issues genuine signed Bearer tokens for seeded demo roles)
@@ -162,9 +172,12 @@ app.post('/api/auth/demo-login', (req, res) => {
     res.status(404).json({ error: 'Account not found.' });
     return;
   }
-  const token = signSessionToken({ sub: user.id, email: user.email, role: user.role, schoolId: user.school_id, orgId: user.org_id });
-  logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'PREVIEW_LOGIN', resourceType: 'session', resourceId: user.id });
-  res.json({ token, user: getUserPayload(user.id) });
+  const session = issueSessionForUser(
+    { id: user.id, email: user.email, role: user.role, schoolId: user.school_id, orgId: user.org_id },
+    { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
+  );
+  logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'PREVIEW_LOGIN', resourceType: 'session', resourceId: session.jti });
+  res.json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(user.id) });
 });
 
 app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
@@ -175,6 +188,7 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
     role,
     grade,
     realSchoolName,
+    schoolJoinCode,
     visionStatement,
     initialAgenda,
     guardianEmail,
@@ -184,11 +198,31 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
     res.status(400).json({ error: 'Valid name, email, and password (at least 8 characters) are required.' });
     return;
   }
+  if (role === 'admin') {
+    res.status(403).json({ error: 'Administrator accounts cannot be self-registered. Contact your school tenant administrator.' });
+    return;
+  }
   const safeRole: 'student' | 'teacher' | 'parent' = role === 'teacher' || role === 'parent' ? role : 'student';
   if (safeRole === 'student' && !guardianConsent) {
     res.status(400).json({ error: 'Parent or guardian consent acknowledgment is required for student onboarding.' });
     return;
   }
+
+  // Multi-tenant school resolution via optional schoolJoinCode
+  let targetSchoolId = 'school-horizon';
+  let targetOrgId = 'org-horizon';
+  if (typeof schoolJoinCode === 'string' && schoolJoinCode.trim()) {
+    const policy = db
+      .prepare('SELECT school_id, org_id FROM school_tenant_policies WHERE upper(join_code) = upper(?)')
+      .get(schoolJoinCode.trim()) as { school_id: string; org_id: string } | undefined;
+    if (!policy) {
+      res.status(404).json({ error: 'Invalid school join code. Please check the code provided by your school administrator.' });
+      return;
+    }
+    targetSchoolId = policy.school_id;
+    targetOrgId = policy.org_id;
+  }
+
   const existing = db.prepare('SELECT id FROM users WHERE lower(email) = lower(?)').get(email.trim());
   if (existing) {
     res.status(409).json({ error: 'An account with that email already exists.' });
@@ -199,8 +233,13 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
   try {
     db.prepare(
       `INSERT INTO users (id, org_id, school_id, email, password_hash, display_name, role, is_active, created_at)
-       VALUES (?, 'org-horizon', 'school-horizon', ?, ?, ?, ?, 1, ?)`
-    ).run(id, email.trim().toLowerCase(), hashPassword(password), displayName.trim().slice(0, 80), safeRole, now);
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
+    ).run(id, targetOrgId, targetSchoolId, email.trim().toLowerCase(), hashPassword(password), displayName.trim().slice(0, 80), safeRole, now);
+
+    db.prepare(
+      `INSERT OR IGNORE INTO user_role_assignments (id, user_id, school_id, org_id, role_key, granted_by, is_active, created_at)
+       VALUES (?, ?, ?, ?, ?, 'self-registration', 1, ?)`
+    ).run(`ura-${id}-${safeRole}`, id, targetSchoolId, targetOrgId, safeRole, now);
 
     if (safeRole === 'student') {
       db.prepare(
@@ -234,17 +273,18 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
         now
       );
 
-      // Save student's own entered initial daily agenda right on sign-up
+      // Save student's own entered initial daily agenda right on sign-up (scoped to targetSchoolId)
       if (Array.isArray(initialAgenda) && initialAgenda.length > 0) {
         const insertPeriod = db.prepare(
           `INSERT INTO timetables (id, student_id, school_id, schedule_type, day_key, period_num, start_time, end_time, classroom_id, title, academy_location, custom_teacher, subject_tag, is_break, is_extracurricular)
-           VALUES (?, ?, 'school-horizon', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
         );
         initialAgenda.slice(0, 12).forEach((row: any, idx: number) => {
           if (!row?.title || !row?.academyLocation) return;
           insertPeriod.run(
             `tt-${crypto.randomUUID().slice(0, 8)}`,
             id,
+            targetSchoolId,
             ['weekday', 'ab_day', 'rotating', 'block', 'alternating_week'].includes(row.scheduleType) ? row.scheduleType : 'weekday',
             String(row.dayKey || 'Mon-Fri').slice(0, 30),
             Number(row.periodNum) || idx + 1,
@@ -260,8 +300,11 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
         });
       }
 
+      // Strictly enforce same-school guardian linkage during registration
       if (typeof guardianEmail === 'string' && guardianEmail.trim()) {
-        const gUser = db.prepare("SELECT id FROM users WHERE lower(email) = lower(?) AND role = 'parent'").get(guardianEmail.trim()) as { id: string } | undefined;
+        const gUser = db
+          .prepare("SELECT id FROM users WHERE lower(email) = lower(?) AND role = 'parent' AND school_id = ? AND is_active = 1")
+          .get(guardianEmail.trim(), targetSchoolId) as { id: string } | undefined;
         if (gUser) {
           db.prepare(
             `INSERT INTO guardian_relationships (id, guardian_id, student_id, relationship_type, consent_verified, created_at) VALUES (?, ?, ?, 'Guardian', 1, ?)`
@@ -273,9 +316,12 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
          VALUES (?, 0, 0, 0, 0, 1, 'Rising Bulldog')`
       ).run(id);
     }
-    const token = signSessionToken({ sub: id, email: email.trim().toLowerCase(), role: safeRole, schoolId: 'school-horizon', orgId: 'org-horizon' });
-    logAudit({ actorId: id, actorRole: safeRole, schoolId: 'school-horizon', action: 'REGISTER', resourceType: 'user', resourceId: id });
-    res.status(201).json({ token, user: getUserPayload(id) });
+    const session = issueSessionForUser(
+      { id, email: email.trim().toLowerCase(), role: safeRole, schoolId: targetSchoolId, orgId: targetOrgId },
+      { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
+    );
+    logAudit({ actorId: id, actorRole: safeRole, schoolId: targetSchoolId, action: 'REGISTER', resourceType: 'user', resourceId: id });
+    res.status(201).json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(id) });
   } catch (err) {
     DB_META.queryErrors += 1;
     res.status(500).json({ error: err instanceof Error ? err.message : 'Registration failed.' });
@@ -1326,7 +1372,7 @@ app.post('/api/assignments/:id/submit', requireAuth, requireRole('student'), (re
 });
 
 // --- MIRA REFLECTA AI, LEARNING PREFERENCES & MEMORY ---
-app.get('/api/mira/state', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+app.get('/api/mira/state', requireAuth, requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:mira'), (req: AuthedRequest, res) => {
   const sid = req.user!.sub;
   const prefs = db.prepare('SELECT * FROM learning_preferences WHERE student_id = ?').all(sid);
   const memories = db.prepare('SELECT * FROM authorized_learning_memory WHERE student_id = ? ORDER BY updated_at DESC').all(sid);
@@ -1378,7 +1424,7 @@ app.get('/api/mira/state', requireAuth, requireRole('student'), (req: AuthedRequ
   });
 });
 
-app.post('/api/mira/chat', requireAuth, requireRole('student'), async (req: AuthedRequest, res) => {
+app.post('/api/mira/chat', requireAuth, requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:mira'), async (req: AuthedRequest, res) => {
   const sid = req.user!.sub;
   const { message, subject = 'General', conversationId, mode = 'tutor' } = req.body ?? {};
   if (typeof message !== 'string' || !message.trim()) {
@@ -1558,13 +1604,13 @@ app.post('/api/mira/memory', requireAuth, requireRole('student'), (req: AuthedRe
   res.status(201).json({ ok: true, id });
 });
 
-app.delete('/api/mira/memory/:id', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+app.delete('/api/mira/memory/:id', requireAuth, requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:mira'), (req: AuthedRequest, res) => {
   db.prepare('DELETE FROM authorized_learning_memory WHERE id = ? AND student_id = ?').run(req.params.id, req.user!.sub);
   res.json({ ok: true });
 });
 
 // --- PERSONAL DEVELOPMENT: SCENARIOS, REFLECTIONS (STRICTLY PRIVATE), GROWTH ---
-app.get('/api/personal-dev/state', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+app.get('/api/personal-dev/state', requireAuth, requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:dashboard'), (req: AuthedRequest, res) => {
   const sid = req.user!.sub;
   const reflections = db.prepare('SELECT * FROM personal_reflections WHERE student_id = ? ORDER BY created_at DESC').all(sid);
   const growthRecords = db.prepare('SELECT * FROM growth_records WHERE student_id = ? ORDER BY documented_at DESC').all(sid);
@@ -1621,9 +1667,14 @@ app.post('/api/personal-dev/decision', requireAuth, requireRole('student'), (req
   res.status(201).json({ ok: true, id });
 });
 
-app.post('/api/personal-dev/reflection', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+app.post('/api/personal-dev/reflection', requireAuth, requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:dashboard'), (req: AuthedRequest, res) => {
   const sid = req.user!.sub;
   const { entryType = 'before_during_after', before, during, after, flawId, fixId } = req.body ?? {};
+  const validEntryTypes = ['daily', 'weekly', 'before_during_after', 'learn_one_do_one'];
+  if (!validEntryTypes.includes(String(entryType))) {
+    res.status(400).json({ error: `Invalid reflection entryType. Allowed: ${validEntryTypes.join(', ')}.` });
+    return;
+  }
   const id = `ref-${crypto.randomUUID().slice(0, 8)}`;
   const now = new Date().toISOString();
   db.prepare(
@@ -2189,7 +2240,7 @@ app.post('/api/privacy/delete-learning-data', requireAuth, requireRole('student'
 });
 
 // --- TEACHER & SCHOOL PORTAL ---
-app.get('/api/teacher/dashboard', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+app.get('/api/teacher/dashboard', requireAuth, requireTenantContext(), requirePermission('teacher:classrooms'), (req: AuthedRequest, res) => {
   const tid = req.user!.sub;
   const schoolId = req.user!.schoolId;
   const isAdmin = req.user!.role === 'admin';
@@ -2343,6 +2394,11 @@ app.post('/api/teacher/announcements', requireAuth, requireRole('teacher', 'admi
     res.status(400).json({ error: 'Title and message body are required.' });
     return;
   }
+  const validAudiences = ['school', 'class', 'parents', 'selected'];
+  if (!validAudiences.includes(String(audience))) {
+    res.status(400).json({ error: `Invalid audience. Allowed: ${validAudiences.join(', ')}.` });
+    return;
+  }
   const id = `ann-${crypto.randomUUID().slice(0, 8)}`;
   const now = new Date().toISOString();
   db.prepare(
@@ -2356,6 +2412,11 @@ app.post('/api/teacher/schedule-exception', requireAuth, requireRole('teacher', 
   const { targetStudentId, targetClassroomId, exceptionDate, exceptionType = 'room_change', title, notes, newLocation, substituteTeacher } = req.body ?? {};
   if (!title || !exceptionDate) {
     res.status(400).json({ error: 'Exception title and date are required.' });
+    return;
+  }
+  const validExceptionTypes = ['substitute', 'assembly', 'field_trip', 'early_dismissal', 'room_change', 'cancel'];
+  if (!validExceptionTypes.includes(String(exceptionType))) {
+    res.status(400).json({ error: `Invalid exceptionType. Allowed: ${validExceptionTypes.join(', ')}.` });
     return;
   }
   const id = `exc-${crypto.randomUUID().slice(0, 8)}`;
@@ -2415,17 +2476,18 @@ app.patch('/api/teacher/attendance/:id', requireAuth, requireRole('teacher', 'ad
 });
 
 // --- PARENT & GUARDIAN PORTAL (STRICT PRIVACY BOUNDARIES) ---
-app.get('/api/parent/dashboard', requireAuth, requireRole('parent'), (req: AuthedRequest, res) => {
+app.get('/api/parent/dashboard', requireAuth, requireTenantContext(), requirePermission('parent:linked_students'), (req: AuthedRequest, res) => {
   const gid = req.user!.sub;
+  const guardianSchoolId = req.tenant!.schoolId;
   const links = db
     .prepare(
       `SELECT gr.*, u.display_name as student_name, u.email as student_email, sp.grade
        FROM guardian_relationships gr
        JOIN users u ON u.id = gr.student_id
        LEFT JOIN student_profiles sp ON sp.student_id = gr.student_id
-       WHERE gr.guardian_id = ? AND gr.consent_verified = 1`
+       WHERE gr.guardian_id = ? AND gr.consent_verified = 1 AND u.school_id = ? AND u.is_active = 1`
     )
-    .all(gid) as any[];
+    .all(gid, guardianSchoolId) as any[];
 
   const children = links.map((l) => {
     const schedule = l.schedule_visible
@@ -2466,28 +2528,35 @@ app.get('/api/parent/dashboard', requireAuth, requireRole('parent'), (req: Authe
 
   const announcements = db
     .prepare(`SELECT a.*, u.display_name as author_name FROM announcements a JOIN users u ON u.id = a.author_id WHERE a.school_id = ? AND a.audience IN ('school','parents') ORDER BY a.created_at DESC LIMIT 12`)
-    .all(req.user!.schoolId);
+    .all(req.tenant!.schoolId);
 
   res.json({ children, announcements });
 });
 
-app.put('/api/parent/preferences/:relationshipId', requireAuth, requireRole('parent'), (req: AuthedRequest, res) => {
+app.put('/api/parent/preferences/:relationshipId', requireAuth, requireTenantContext(), requirePermission('parent:linked_students'), (req: AuthedRequest, res) => {
   const { messagingAllowed, scheduleVisible, gradesVisible, notifyAnnouncements, notifyAssignments, notifyScheduleChanges } = req.body ?? {};
-  const rel = db.prepare('SELECT id FROM guardian_relationships WHERE id = ? AND guardian_id = ?').get(req.params.relationshipId, req.user!.sub);
+  const rel = db
+    .prepare(
+      `SELECT gr.id
+       FROM guardian_relationships gr
+       JOIN users u ON u.id = gr.student_id
+       WHERE gr.id = ? AND gr.guardian_id = ? AND u.school_id = ?`
+    )
+    .get(req.params.relationshipId, req.user!.sub, req.tenant!.schoolId);
   if (!rel) {
-    res.status(404).json({ error: 'Guardian link not found.' });
+    res.status(404).json({ error: 'Guardian link not found in your school.' });
     return;
   }
   db.prepare(
     `UPDATE guardian_relationships SET messaging_allowed = ?, schedule_visible = ?, grades_visible = ?, notify_announcements = ?, notify_assignments = ?, notify_schedule_changes = ?
      WHERE id = ?`
   ).run(messagingAllowed ? 1 : 0, scheduleVisible ? 1 : 0, gradesVisible ? 1 : 0, notifyAnnouncements ? 1 : 0, notifyAssignments ? 1 : 0, notifyScheduleChanges ? 1 : 0, req.params.relationshipId);
-  logAudit({ actorId: req.user!.sub, actorRole: 'parent', schoolId: req.user!.schoolId, action: 'GUARDIAN_PREFS_UPDATED', resourceType: 'guardian_relationship', resourceId: req.params.relationshipId });
+  logAudit({ actorId: req.user!.sub, actorRole: 'parent', schoolId: req.tenant!.schoolId, action: 'GUARDIAN_PREFS_UPDATED', resourceType: 'guardian_relationship', resourceId: req.params.relationshipId });
   res.json({ ok: true });
 });
 
 // --- SECTION 29: ADMINISTRATOR PROJECT CONTROL CENTER ---
-app.get('/api/admin/control-center', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
+app.get('/api/admin/control-center', requireAuth, requireTenantContext(), requirePermission('admin:control_center'), (req: AuthedRequest, res) => {
   const features = db.prepare('SELECT * FROM feature_inventory ORDER BY phase, feature_name').all() as any[];
   const tests = db.prepare('SELECT * FROM test_results ORDER BY suite, test_id').all() as any[];
   const activity = db.prepare('SELECT * FROM dev_activity_log ORDER BY created_at DESC LIMIT 50').all();
@@ -2725,6 +2794,11 @@ app.post('/api/admin/issues', requireAuth, requireRole('admin'), (req: AuthedReq
     res.status(400).json({ error: 'Description and affectedFeature are required.' });
     return;
   }
+  const validSeverities = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFORMATIONAL'];
+  if (!validSeverities.includes(String(severity))) {
+    res.status(400).json({ error: `Invalid issue severity. Allowed: ${validSeverities.join(', ')}.` });
+    return;
+  }
   const id = `ISS-${crypto.randomUUID().slice(0, 5).toUpperCase()}`;
   const now = new Date().toISOString();
   db.prepare(
@@ -2737,14 +2811,24 @@ app.post('/api/admin/issues', requireAuth, requireRole('admin'), (req: AuthedReq
 
 app.patch('/api/admin/issues/:id', requireAuth, requireRole('admin'), (req: AuthedRequest, res) => {
   const { status, assignedOwner, resolutionNotes, verificationResult } = req.body ?? {};
-  db.prepare('UPDATE issue_register SET status = ?, assigned_owner = ?, resolution_notes = ?, verification_result = ? WHERE id = ?').run(
-    String(status ?? 'ACKNOWLEDGED'),
+  const nextStatus = String(status ?? 'ACKNOWLEDGED');
+  const validStatuses = ['OPEN', 'ACKNOWLEDGED', 'IN PROGRESS', 'RESOLVED_PENDING_RETEST', 'VERIFIED_CLOSED'];
+  if (!validStatuses.includes(nextStatus)) {
+    res.status(400).json({ error: `Invalid issue status. Allowed: ${validStatuses.join(', ')}.` });
+    return;
+  }
+  const result = db.prepare('UPDATE issue_register SET status = ?, assigned_owner = ?, resolution_notes = ?, verification_result = ? WHERE id = ?').run(
+    nextStatus,
     assignedOwner ?? null,
     resolutionNotes ?? null,
     verificationResult ?? null,
     req.params.id
   );
-  logDevActivity('ISSUE_UPDATED', `Updated issue ${req.params.id} to ${status}.`, req.user!.email, req.params.id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Issue not found.' });
+    return;
+  }
+  logDevActivity('ISSUE_UPDATED', `Updated issue ${req.params.id} to ${nextStatus}.`, req.user!.email, req.params.id);
   res.json({ ok: true });
 });
 
@@ -2869,4 +2953,8 @@ async function startServer() {
   });
 }
 
-startServer();
+export { app };
+
+if (!process.env.BYB_DISABLE_AUTO_LISTEN) {
+  startServer();
+}

@@ -8,7 +8,7 @@ export interface BleScanOutcome {
   deviceId?: string;
   deviceName?: string;
   rssiDbm?: number | null;
-  beaconToken?: string | null;
+  signedPacket?: Record<string, unknown> | null;
   message: string;
 }
 
@@ -88,7 +88,7 @@ export async function probeTeacherBleDevice(): Promise<{
 /**
  * Student-side real classroom BLE beacon scan.
  * Invokes navigator.bluetooth.requestDevice() scoped to the session's BLE Service UUID,
- * attempts GATT connection + beacon token characteristic read where available, and never fabricates RSSI.
+ * attempts GATT connection + signed beacon packet read where available, and never fabricates RSSI or signatures.
  */
 export async function scanTeacherClassroomBeacon(session: ProximitySession): Promise<BleScanOutcome> {
   const caps = await inspectBleHardwareCapabilities();
@@ -115,19 +115,24 @@ export async function scanTeacherClassroomBeacon(session: ProximitySession): Pro
       optionalServices: [session.bleServiceUuid, CLIENT_BLE_SERVICE_UUID],
     });
 
-    let readToken: string | null = null;
+    let parsedPacket: Record<string, unknown> | null = null;
     try {
       if (device?.gatt) {
         const server = await device.gatt.connect();
         const service = await server.getPrimaryService(session.bleServiceUuid);
         const char = await service.getCharacteristic(CLIENT_BEACON_TOKEN_CHAR_UUID);
         const val = await char.readValue();
-        readToken = new TextDecoder().decode(val.buffer).trim();
+        const rawText = new TextDecoder().decode(val.buffer).trim();
+        if (rawText.startsWith('{')) {
+          const maybeJson = JSON.parse(rawText);
+          if (maybeJson && typeof maybeJson === 'object' && !Array.isArray(maybeJson)) {
+            parsedPacket = maybeJson as Record<string, unknown>;
+          }
+        }
         server.disconnect();
       }
     } catch {
-      // GATT characteristic read is optional if browser only completes advertisement discovery
-      readToken = null;
+      parsedPacket = null;
     }
 
     return {
@@ -136,8 +141,10 @@ export async function scanTeacherClassroomBeacon(session: ProximitySession): Pro
       deviceName: device?.name || session.teacherDeviceLabel || 'Teacher Classroom Device',
       // Web Bluetooth requestDevice() does not expose raw RSSI in standard spec without experimental watchAdvertisements
       rssiDbm: null,
-      beaconToken: readToken,
-      message: `Detected teacher Bluetooth device "${device?.name || 'Classroom Beacon'}".`,
+      signedPacket: parsedPacket,
+      message: parsedPacket
+        ? `Detected teacher Bluetooth device "${device?.name || 'Classroom Beacon'}" and read signed classroom beacon packet.`
+        : `Detected Bluetooth device "${device?.name || 'Classroom Beacon'}", but no cryptographically signed classroom packet could be read over Web Bluetooth GATT. Fail closed: enter the Teacher-Approved Classroom Code or ask your teacher to confirm.`,
     };
   } catch (err) {
     const raw = err instanceof Error ? err.message : 'Bluetooth scan cancelled.';

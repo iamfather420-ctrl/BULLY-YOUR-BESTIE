@@ -3,12 +3,13 @@ import express from 'express';
 import { db, logAudit, logDevActivity } from './db.ts';
 import { requireAuth, requireRole, verifyPassword, type AuthedRequest } from './auth.ts';
 import {
+  LocationEncryptionConfigError,
   appendTamperEvidentAudit,
   classifyLocationFreshness,
   decryptLocationPayload,
   encryptLocationPayload,
   generateFallbackCode,
-  getLocationEncryptionKeyInfo,
+  getLocationEncryptionStatus,
   hashProximityNonce,
   purgeExpiredLocationRecords,
   signStepUpToken,
@@ -22,7 +23,10 @@ import {
   buildSignedBeaconPacket,
   getTeacherBleSpec,
   recordTeacherDeviceHeartbeat,
+  replaceTeacherDevice,
+  revokeTeacherDevice,
   rotateProximitySessionBeacon,
+  verifySignedBleAttendanceProof,
 } from './teacherBleService.ts';
 import {
   createEncryptedSafeZone,
@@ -326,8 +330,10 @@ export function getStudentLocationTransparency(studentId: string) {
 
 function buildChildLocationSnapshot(studentId: string, studentName: string, sharingEnabled: boolean): ChildLocationSnapshot {
   purgeExpiredLocationRecords();
-  const encInfo = getLocationEncryptionKeyInfo();
-  const encLabel = encInfo.source === 'env' ? 'AES-256-GCM (Server Key)' : 'AES-256-GCM (Session Key)';
+  const encStatus = getLocationEncryptionStatus();
+  const encLabel = encStatus.configured
+    ? `AES-256-GCM (Key ${encStatus.activeKeyVersion})`
+    : 'AES-256-GCM (UNCONFIGURED — FAIL-CLOSED)';
 
   if (!sharingEnabled) {
     return {
@@ -345,6 +351,28 @@ function buildChildLocationSnapshot(studentId: string, studentName: string, shar
       expiresAt: null,
       reasonIfUnavailable: 'Guardian location sharing is turned OFF. Enable sharing with consent and share from the child’s device when ready.',
       encryptionAtRest: encLabel,
+      keyVersion: null,
+    };
+  }
+
+  if (!encStatus.configured) {
+    return {
+      studentId,
+      studentName,
+      sharingEnabled: true,
+      status: 'UNAVAILABLE',
+      ageMinutes: null,
+      latitude: null,
+      longitude: null,
+      accuracyMeters: null,
+      batteryLevel: null,
+      sourceType: null,
+      capturedAt: null,
+      expiresAt: null,
+      reasonIfUnavailable:
+        'GPS storage and retrieval are disabled (fail-closed) because LOCATION_ENCRYPTION_KEY is missing or invalid on the server.',
+      encryptionAtRest: encLabel,
+      keyVersion: null,
     };
   }
 
@@ -369,10 +397,12 @@ function buildChildLocationSnapshot(studentId: string, studentName: string, shar
       reasonIfUnavailable:
         'Location sharing is enabled, but no live GPS fix has been sent from the child’s device yet (device may be offline, permission not granted in browser, or battery depleted).',
       encryptionAtRest: encLabel,
+      keyVersion: null,
     };
   }
 
-  const decoded = decryptLocationPayload(latest.encrypted_payload, latest.iv, latest.auth_tag);
+  const recordKeyVersion = String(latest.key_version || 'v1');
+  const decoded = decryptLocationPayload(latest.encrypted_payload, latest.iv, latest.auth_tag, recordKeyVersion);
   if (!decoded) {
     return {
       studentId,
@@ -387,8 +417,9 @@ function buildChildLocationSnapshot(studentId: string, studentName: string, shar
       sourceType: latest.source_type,
       capturedAt: latest.captured_at,
       expiresAt: latest.expires_at,
-      reasonIfUnavailable: 'Stored location record could not be decrypted with the current server encryption key. Ask the child’s device to share a fresh GPS update.',
+      reasonIfUnavailable: `Stored location record (key version "${recordKeyVersion}") failed cryptographic decryption or integrity verification (fail-closed).`,
       encryptionAtRest: encLabel,
+      keyVersion: recordKeyVersion,
     };
   }
 
@@ -411,6 +442,7 @@ function buildChildLocationSnapshot(studentId: string, studentName: string, shar
         ? `Location fix is ${freshness.ageMinutes} minutes old (stale) and should not be treated as live.`
         : null,
     encryptionAtRest: encLabel,
+    keyVersion: recordKeyVersion,
   };
 }
 
@@ -1127,10 +1159,10 @@ export function createSafetyAndEngagementRouter(): express.Router {
     const config = db.prepare('SELECT * FROM school_proximity_config WHERE school_id = ?').get(schoolId) as any;
     const devices = db
       .prepare(
-        `SELECT id, teacher_id, school_id, device_label, ble_identifier, device_fingerprint, is_active, registered_at, last_seen_at
+        `SELECT id, teacher_id, school_id, device_label, ble_identifier, device_fingerprint, is_active, registered_at, last_seen_at, revoked_at, replaced_by_device_id
          FROM teacher_devices
          WHERE school_id = ? ${isAdmin ? '' : 'AND teacher_id = ?'}
-         ORDER BY registered_at DESC`
+         ORDER BY is_active DESC, registered_at DESC`
       )
       .all(...(isAdmin ? [schoolId] : [schoolId, uid])) as any[];
 
@@ -1191,9 +1223,11 @@ export function createSafetyAndEngagementRouter(): express.Router {
         deviceLabel: d.device_label,
         bleIdentifier: d.ble_identifier,
         deviceFingerprint: d.device_fingerprint,
-        isActive: Boolean(d.is_active),
+        isActive: Boolean(d.is_active) && !d.revoked_at,
         registeredAt: d.registered_at,
         lastSeenAt: d.last_seen_at,
+        revokedAt: d.revoked_at ?? null,
+        replacedByDeviceId: d.replaced_by_device_id ?? null,
       })),
       classrooms,
       enrolledStudents,
@@ -1232,6 +1266,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
         rssiDbm: a.rssi_dbm,
         signalQuality: a.signal_quality,
         deviceNote: a.device_note,
+        hardwareAttested: Boolean(a.hardware_attested),
         verifiedAt: a.verified_at,
         correctedBy: a.corrected_by,
         correctionReason: a.correction_reason,
@@ -1291,10 +1326,10 @@ export function createSafetyAndEngagementRouter(): express.Router {
       return;
     }
     const device = db
-      .prepare('SELECT * FROM teacher_devices WHERE id = ? AND school_id = ? AND is_active = 1')
+      .prepare('SELECT * FROM teacher_devices WHERE id = ? AND school_id = ? AND is_active = 1 AND revoked_at IS NULL')
       .get(teacherDeviceId, req.user!.schoolId) as any;
     if (!device || (req.user!.role === 'teacher' && device.teacher_id !== req.user!.sub)) {
-      res.status(400).json({ error: 'An active registered teacher device is required to open a proximity session.' });
+      res.status(400).json({ error: 'An active, non-revoked registered teacher device is required to open a proximity session.' });
       return;
     }
 
@@ -1333,10 +1368,15 @@ export function createSafetyAndEngagementRouter(): express.Router {
 
     const signedPacket = buildSignedBeaconPacket({
       sessionId: id,
+      schoolId: req.user!.schoolId,
+      classroomId: cls.id,
+      teacherDeviceId: device.id,
       roomCode: cls.room_code,
       beaconToken,
       teacherDeviceSecret: device.secret_hmac,
       expiresAt,
+      issuedAt: startedAt,
+      serviceUuid: bleServiceUuid,
     });
 
     appendTamperEvidentAudit({
@@ -1346,7 +1386,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       action: 'PROXIMITY_SESSION_OPENED',
       resourceType: 'proximity_session',
       resourceId: id,
-      resultSummary: `${cls.name} (${cls.room_code}) · RSSI>=${safeRssi} dBm · Window ${safeWindow}m`,
+      resultSummary: `${cls.name} (${cls.room_code}) · Device ${device.id} · RSSI>=${safeRssi} dBm · Window ${safeWindow}m`,
     });
 
     res.status(201).json({
@@ -1356,6 +1396,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
         classroomId: cls.id,
         classroomName: cls.name,
         roomCode: cls.room_code,
+        teacherDeviceId: device.id,
         bleServiceUuid,
         beaconToken,
         fallbackCode,
@@ -1368,7 +1409,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     });
   });
 
-  // Dedicated Teacher BLE Service endpoints: GATT spec, beacon rotation, and device heartbeat
+  // Dedicated Teacher BLE Service endpoints: GATT spec, heartbeat, revoke/replace device, beacon rotation
   router.get('/api/proximity/ble-spec', requireAuth, (req: AuthedRequest, res) => {
     res.json(getTeacherBleSpec(req.user!.schoolId));
   });
@@ -1385,6 +1426,48 @@ export function createSafetyAndEngagementRouter(): express.Router {
       return;
     }
     res.json(out);
+  });
+
+  router.post('/api/proximity/teacher/devices/:id/revoke', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const { reason = 'Revoked by authorized teacher/admin' } = req.body ?? {};
+    if (typeof reason !== 'string' || reason.trim().length < 4) {
+      res.status(400).json({ error: 'An auditable reason (min 4 characters) is required to revoke a teacher device.' });
+      return;
+    }
+    const out = revokeTeacherDevice({
+      deviceId: String(req.params.id || ''),
+      actorId: req.user!.sub,
+      actorRole: req.user!.role,
+      schoolId: req.user!.schoolId,
+      reason,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.json(out);
+  });
+
+  router.post('/api/proximity/teacher/devices/:id/replace', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const { newDeviceLabel, newBleIdentifier, reason = 'Device replaced by authorized teacher/admin' } = req.body ?? {};
+    if (typeof reason !== 'string' || reason.trim().length < 4) {
+      res.status(400).json({ error: 'An auditable reason (min 4 characters) is required to replace a teacher device.' });
+      return;
+    }
+    const out = replaceTeacherDevice({
+      oldDeviceId: String(req.params.id || ''),
+      newDeviceLabel: String(newDeviceLabel ?? ''),
+      newBleIdentifier: typeof newBleIdentifier === 'string' ? newBleIdentifier : undefined,
+      actorId: req.user!.sub,
+      actorRole: req.user!.role,
+      schoolId: req.user!.schoolId,
+      reason,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.status(201).json(out);
   });
 
   router.post('/api/proximity/sessions/:id/rotate-beacon', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
@@ -1430,11 +1513,13 @@ export function createSafetyAndEngagementRouter(): express.Router {
   router.get('/api/proximity/student/sessions', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
     const sid = req.user!.sub;
     const schoolId = req.user!.schoolId;
+    // SECURITY: NEVER select or return beacon_token, fallback_code, or secret_hmac to student-facing endpoints!
     const sessions = db
       .prepare(
         `SELECT ps.id, ps.school_id, ps.classroom_id, ps.teacher_id, ps.teacher_device_id, ps.schedule_title, ps.room_code,
-                ps.ble_service_uuid, ps.beacon_token, ps.rssi_threshold, ps.verification_window_mins, ps.status, ps.started_at, ps.expires_at, ps.closed_at,
-                c.name as classroom_name, u.display_name as teacher_name, td.device_label as teacher_device_label, td.ble_identifier
+                ps.ble_service_uuid, ps.rssi_threshold, ps.verification_window_mins, ps.status, ps.started_at, ps.expires_at, ps.closed_at,
+                c.name as classroom_name, u.display_name as teacher_name, td.device_label as teacher_device_label, td.ble_identifier,
+                td.is_active as device_active, td.revoked_at as device_revoked_at
          FROM proximity_sessions ps
          JOIN enrollments e ON e.classroom_id = ps.classroom_id AND e.student_id = ?
          JOIN classrooms c ON c.id = ps.classroom_id
@@ -1458,6 +1543,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       sessions: sessions.map((s) => {
         const rec = bySession.get(s.id) || null;
         const isExpired = Date.parse(s.expires_at) < Date.now();
+        const deviceUsable = Boolean(s.device_active) && !s.device_revoked_at;
         return {
           id: s.id,
           schoolId: s.school_id,
@@ -1471,10 +1557,9 @@ export function createSafetyAndEngagementRouter(): express.Router {
           scheduleTitle: s.schedule_title,
           roomCode: s.room_code,
           bleServiceUuid: s.ble_service_uuid,
-          beaconToken: s.beacon_token,
           rssiThreshold: s.rssi_threshold,
           verificationWindowMins: s.verification_window_mins,
-          status: s.status === 'open' && !isExpired ? 'open' : 'closed',
+          status: s.status === 'open' && !isExpired && deviceUsable ? 'open' : 'closed',
           startedAt: s.started_at,
           expiresAt: s.expires_at,
           closedAt: s.closed_at,
@@ -1492,6 +1577,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
                 rssiDbm: rec.rssi_dbm,
                 signalQuality: rec.signal_quality,
                 deviceNote: rec.device_note,
+                hardwareAttested: Boolean(rec.hardware_attested),
                 verifiedAt: rec.verified_at,
                 correctedBy: rec.corrected_by,
                 correctionReason: rec.correction_reason,
@@ -1512,6 +1598,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
         rssiDbm: rec.rssi_dbm,
         signalQuality: rec.signal_quality,
         deviceNote: rec.device_note,
+        hardwareAttested: Boolean(rec.hardware_attested),
         verifiedAt: rec.verified_at,
         correctedBy: rec.corrected_by,
         correctionReason: rec.correction_reason,
@@ -1523,7 +1610,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
   router.post('/api/proximity/sessions/:id/checkin', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
     const sid = req.user!.sub;
     const schoolId = req.user!.schoolId;
-    const { method, beaconToken, nonce, rssiDbm, fallbackCode, deviceNote } = req.body ?? {};
+    const { method, signedPacket, studentProofSignature, nonce, rssiDbm, fallbackCode, deviceNote } = req.body ?? {};
 
     const sess = db
       .prepare('SELECT * FROM proximity_sessions WHERE id = ? AND school_id = ?')
@@ -1538,31 +1625,32 @@ export function createSafetyAndEngagementRouter(): express.Router {
       .prepare('SELECT 1 FROM enrollments WHERE classroom_id = ? AND student_id = ?')
       .get(sess.classroom_id, sid);
     if (!enrolled) {
+      appendTamperEvidentAudit({
+        actorId: sid,
+        actorRole: 'student',
+        schoolId,
+        action: 'PROXIMITY_CHECKIN_REJECTED_UNENROLLED',
+        resourceType: 'proximity_session',
+        resourceId: sess.id,
+        resultSummary: `Blocked unenrolled student ${sid} for classroom ${sess.classroom_id}`,
+      });
       res.status(403).json({ error: 'You are not enrolled in this classroom session.' });
       return;
     }
 
     // Prevent attendance outside active authorized session window
-    if (sess.status !== 'open' || Date.parse(sess.expires_at) < Date.now()) {
+    if (sess.status !== 'open' || Date.parse(sess.expires_at) <= Date.now()) {
       res.status(400).json({ error: 'Attendance window is closed or expired. Ask your teacher for an authorized correction.' });
       return;
     }
 
-    // Prevent duplicate attendance per session
-    const dup = db
-      .prepare('SELECT id FROM proximity_attendance WHERE session_id = ? AND student_id = ?')
-      .get(sess.id, sid);
-    if (dup) {
-      res.status(409).json({ error: 'Attendance has already been recorded for this classroom session.' });
-      return;
-    }
-
-    // Replay protection via one-time cryptographic nonce
+    // Replay protection via unique cryptographic nonce
     if (typeof nonce !== 'string' || nonce.trim().length < 8) {
-      res.status(400).json({ error: 'A unique verification nonce is required to prevent replayed signals.' });
+      res.status(400).json({ error: 'A unique verification nonce (min 8 chars) is required to prevent replayed signals.' });
       return;
     }
-    const nonceHash = hashProximityNonce(sess.id, sid, nonce.trim());
+    const cleanNonce = nonce.trim();
+    const nonceHash = hashProximityNonce(sess.id, sid, cleanNonce);
     const replayed = db.prepare('SELECT 1 FROM proximity_nonces WHERE nonce_hash = ?').get(nonceHash);
     if (replayed) {
       appendTamperEvidentAudit({
@@ -1578,78 +1666,142 @@ export function createSafetyAndEngagementRouter(): express.Router {
       return;
     }
 
+    // Prevent duplicate attendance per session
+    const dup = db
+      .prepare('SELECT id FROM proximity_attendance WHERE session_id = ? AND student_id = ?')
+      .get(sess.id, sid);
+    if (dup) {
+      res.status(409).json({ error: 'Attendance has already been recorded for this classroom session.' });
+      return;
+    }
+
     const now = new Date().toISOString();
     let verificationMethod: 'ble_proximity' | 'teacher_approved_code';
-    let verificationStatus: 'verified' | 'needs_teacher_review' = 'verified';
+    let verificationStatus: 'verified' | 'needs_teacher_review' = 'needs_teacher_review';
     let signalQuality: string | null = null;
     let safeRssi: number | null = null;
+    let hardwareAttested = false;
+    let verifiedTeacherDeviceId: string | null = sess.teacher_device_id;
+    let responseMessage = '';
 
     if (method === 'ble_proximity') {
-      if (typeof beaconToken !== 'string' || beaconToken !== sess.beacon_token) {
-        res.status(403).json({ error: 'Invalid or mismatched classroom proximity beacon token.' });
+      const verification = verifySignedBleAttendanceProof({
+        sessionRow: sess,
+        studentId: sid,
+        schoolId,
+        nonce: cleanNonce,
+        signedPacket,
+        studentProofSignature,
+        rssiDbm,
+      });
+
+      if (!verification.ok) {
+        appendTamperEvidentAudit({
+          actorId: sid,
+          actorRole: 'student',
+          schoolId,
+          action: 'PROXIMITY_BLE_PROOF_REJECTED',
+          resourceType: 'proximity_session',
+          resourceId: sess.id,
+          reason: verification.reasonCode,
+          resultSummary: verification.error,
+        });
+        res.status(verification.status).json({ error: verification.error, code: verification.reasonCode });
         return;
       }
-      if (typeof rssiDbm !== 'number' || Number.isNaN(rssiDbm) || rssiDbm > 0 || rssiDbm < -120) {
-        res.status(400).json({ error: 'Valid BLE signal strength (RSSI in dBm) is required for Bluetooth verification.' });
-        return;
-      }
+
       verificationMethod = 'ble_proximity';
-      safeRssi = Math.round(rssiDbm);
-      if (safeRssi >= sess.rssi_threshold) {
-        signalQuality = 'strong_classroom_proximity';
-        verificationStatus = 'verified';
-      } else {
-        // NEVER treat a weak/inaccurate Bluetooth signal as unquestionable proof!
-        signalQuality = 'weak_or_uncertain_signal';
-        verificationStatus = 'needs_teacher_review';
-      }
+      verifiedTeacherDeviceId = verification.teacherDeviceId;
+      hardwareAttested = verification.hardwareAttested;
+      safeRssi = verification.safeRssi;
+      verificationStatus = verification.verificationStatus;
+      signalQuality = verification.signalQuality;
+      responseMessage =
+        verificationStatus === 'verified'
+          ? 'Classroom presence cryptographically verified via registered teacher BLE hardware! No GPS tracking was used.'
+          : `${verification.explanation} Attendance is recorded as pending teacher confirmation (client-submitted RSSI is never accepted as independent proof of physical presence).`;
     } else if (method === 'teacher_approved_code') {
+      // Ensure the teacher device bound to this session has not been revoked
+      const dev = db
+        .prepare('SELECT is_active, revoked_at FROM teacher_devices WHERE id = ? AND school_id = ?')
+        .get(sess.teacher_device_id, schoolId) as { is_active: number; revoked_at: string | null } | undefined;
+      if (!dev || !dev.is_active || dev.revoked_at) {
+        res.status(403).json({ error: 'This session reference device has been revoked. Ask your teacher to open a new session.' });
+        return;
+      }
+
       const provided = typeof fallbackCode === 'string' ? fallbackCode.trim().toUpperCase() : '';
       const expected = String(sess.fallback_code || '').toUpperCase();
       const pBuf = Buffer.from(provided);
       const eBuf = Buffer.from(expected);
-      if (pBuf.length !== eBuf.length || !crypto.timingSafeEqual(pBuf, eBuf)) {
+      if (pBuf.length === 0 || pBuf.length !== eBuf.length || !crypto.timingSafeEqual(pBuf, eBuf)) {
         res.status(403).json({ error: 'Teacher-approved classroom verification code does not match.' });
         return;
       }
       verificationMethod = 'teacher_approved_code';
       signalQuality = 'teacher_code_verified';
       verificationStatus = 'verified';
+      hardwareAttested = false;
+      responseMessage = 'Classroom presence verified via teacher-approved classroom code! No GPS tracking was used.';
     } else {
       res.status(400).json({ error: 'Unsupported verification method. Use ble_proximity or teacher_approved_code.' });
       return;
     }
 
     const recId = `patt-${crypto.randomUUID().slice(0, 10)}`;
-    const tx = db.transaction(() => {
-      db.prepare('INSERT INTO proximity_nonces (nonce_hash, session_id, student_id, used_at) VALUES (?, ?, ?, ?)').run(
-        nonceHash,
-        sess.id,
-        sid,
-        now
-      );
-      db.prepare(
-        `INSERT INTO proximity_attendance (id, session_id, student_id, school_id, classroom_id, teacher_id, verification_method, verification_status, rssi_dbm, signal_quality, nonce_hash, device_note, verified_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        recId,
-        sess.id,
-        sid,
-        schoolId,
-        sess.classroom_id,
-        sess.teacher_id,
-        verificationMethod,
-        verificationStatus,
-        safeRssi,
-        signalQuality,
-        nonceHash,
-        typeof deviceNote === 'string' ? deviceNote.trim().slice(0, 180) : null,
-        now
-      );
-    });
-    tx();
+    try {
+      const tx = db.transaction(() => {
+        db.prepare('INSERT INTO proximity_nonces (nonce_hash, session_id, student_id, used_at) VALUES (?, ?, ?, ?)').run(
+          nonceHash,
+          sess.id,
+          sid,
+          now
+        );
+        db.prepare(
+          `INSERT INTO proximity_attendance (id, session_id, student_id, school_id, classroom_id, teacher_id, teacher_device_id, verification_method, verification_status, rssi_dbm, signal_quality, hardware_attested, nonce_hash, device_note, verified_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          recId,
+          sess.id,
+          sid,
+          schoolId,
+          sess.classroom_id,
+          sess.teacher_id,
+          verifiedTeacherDeviceId,
+          verificationMethod,
+          verificationStatus,
+          safeRssi,
+          signalQuality,
+          hardwareAttested ? 1 : 0,
+          nonceHash,
+          typeof deviceNote === 'string' ? deviceNote.trim().slice(0, 180) : null,
+          now
+        );
+      });
+      tx();
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('proximity_nonces')) {
+        appendTamperEvidentAudit({
+          actorId: sid,
+          actorRole: 'student',
+          schoolId,
+          action: 'PROXIMITY_REPLAY_BLOCKED',
+          resourceType: 'proximity_session',
+          resourceId: sess.id,
+          resultSummary: 'Transaction constraint blocked replayed nonce',
+        });
+        res.status(409).json({ error: 'Replay detected: this proximity verification signal was already used.' });
+        return;
+      }
+      if (msg.includes('UNIQUE') || msg.includes('proximity_attendance')) {
+        res.status(409).json({ error: 'Attendance has already been recorded for this classroom session.' });
+        return;
+      }
+      throw err;
+    }
 
-    // Non-punitive XP award for verified classroom proximity presence (zero GPS used!)
+    // Non-punitive XP award ONLY for verified classroom presence (never for unverified/needs_teacher_review!)
     if (verificationStatus === 'verified') {
       awardStudentXp(sid, 10);
       evaluateAndSyncStudentBadges(sid);
@@ -1682,7 +1834,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       action: 'PROXIMITY_ATTENDANCE_RECORDED',
       resourceType: 'proximity_attendance',
       resourceId: recId,
-      resultSummary: `${verificationMethod} -> ${verificationStatus} (RSSI=${safeRssi ?? 'N/A'})`,
+      resultSummary: `${verificationMethod} -> ${verificationStatus} (hardwareAttested=${hardwareAttested}, RSSI=${safeRssi ?? 'N/A'})`,
     });
 
     res.status(201).json({
@@ -1690,11 +1842,9 @@ export function createSafetyAndEngagementRouter(): express.Router {
       id: recId,
       verificationMethod,
       verificationStatus,
+      hardwareAttested,
       verifiedAt: now,
-      message:
-        verificationStatus === 'verified'
-          ? 'Classroom presence verified! No GPS tracking was used for routine attendance.'
-          : 'Bluetooth signal was below the classroom proximity threshold—flagged for quick teacher visual confirmation (BLE alone is never treated as unquestionable proof).',
+      message: responseMessage,
     });
   });
 
@@ -1927,6 +2077,11 @@ export function createSafetyAndEngagementRouter(): express.Router {
     const now = new Date().toISOString();
     const id = `gls-${gid}-${studentId}`;
 
+    const prevSetting = db
+      .prepare('SELECT location_sharing_enabled, retention_hours FROM guardian_location_settings WHERE guardian_id = ? AND student_id = ?')
+      .get(gid, studentId) as { location_sharing_enabled: number; retention_hours: number } | undefined;
+    const wasEnabled = Boolean(prevSetting?.location_sharing_enabled);
+
     db.prepare(
       `INSERT INTO guardian_location_settings (id, guardian_id, student_id, location_sharing_enabled, child_notified_at, consent_granted_at, retention_hours, notify_on_emergency, notify_on_attendance, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1951,6 +2106,9 @@ export function createSafetyAndEngagementRouter(): express.Router {
       now
     );
 
+    const ledgerAction: 'GRANTED' | 'REVOKED' | 'RETENTION_UPDATED' =
+      wasEnabled && enableSharing ? 'RETENTION_UPDATED' : enableSharing ? 'GRANTED' : 'REVOKED';
+
     // Transparency: ALWAYS notify the child clearly in age-appropriate language — NEVER silently track!
     db.prepare(
       `INSERT INTO notifications (id, user_id, category, title, body, link_route, is_read, created_at)
@@ -1958,9 +2116,13 @@ export function createSafetyAndEngagementRouter(): express.Router {
     ).run(
       `notif-${crypto.randomUUID().slice(0, 8)}`,
       studentId,
-      enableSharing ? 'Family Location Safety Turned ON' : 'Family Location Safety Turned OFF',
+      ledgerAction === 'RETENTION_UPDATED'
+        ? 'Family Location Retention Updated'
+        : enableSharing
+        ? 'Family Location Safety Turned ON'
+        : 'Family Location Safety Turned OFF',
       enableSharing
-        ? `Your verified parent/guardian enabled Family Location Safety (kept for ${safeRetention}h). Only your verified guardian can see your device location when your browser grants permission.`
+        ? `Your verified parent/guardian ${ledgerAction === 'RETENTION_UPDATED' ? 'updated' : 'enabled'} Family Location Safety (kept for ${safeRetention}h). Only your verified guardian can see your device location when your browser grants permission.`
         : 'Your parent/guardian turned Family Location Safety OFF. Your device will not share GPS coordinates.',
       now
     );
@@ -1969,7 +2131,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       guardianId: gid,
       studentId,
       schoolId: req.user!.schoolId,
-      action: enableSharing ? 'GRANTED' : 'REVOKED',
+      action: ledgerAction,
       retentionHours: safeRetention,
       childNotifiedAt: now,
     });
@@ -1978,14 +2140,25 @@ export function createSafetyAndEngagementRouter(): express.Router {
       actorId: gid,
       actorRole: 'parent',
       schoolId: req.user!.schoolId,
-      action: enableSharing ? 'GUARDIAN_LOCATION_ENABLED' : 'GUARDIAN_LOCATION_DISABLED',
+      action:
+        ledgerAction === 'RETENTION_UPDATED'
+          ? 'GUARDIAN_LOCATION_RETENTION_UPDATED'
+          : enableSharing
+          ? 'GUARDIAN_LOCATION_ENABLED'
+          : 'GUARDIAN_LOCATION_DISABLED',
       resourceType: 'device_location',
       resourceId: studentId,
       reason: `Retention ${safeRetention}h; child notified`,
-      resultSummary: `location_sharing_enabled=${enableSharing}`,
+      resultSummary: `action=${ledgerAction}, location_sharing_enabled=${enableSharing}`,
     });
 
-    res.json({ ok: true, locationSharingEnabled: enableSharing, retentionHours: safeRetention, childNotifiedAt: now });
+    res.json({
+      ok: true,
+      ledgerAction,
+      locationSharingEnabled: enableSharing,
+      retentionHours: safeRetention,
+      childNotifiedAt: now,
+    });
   });
 
   router.delete('/api/location/parent/history/:studentId', requireAuth, requireRole('parent'), (req: AuthedRequest, res) => {
@@ -2097,15 +2270,31 @@ export function createSafetyAndEngagementRouter(): express.Router {
       res.status(400).json({ error: 'Valid zone name and GPS coordinates (latitude/longitude) are required.' });
       return;
     }
-    const zone = createEncryptedSafeZone({
-      guardianId: gid,
-      studentId,
-      zoneName: zoneName.trim(),
-      latitude,
-      longitude,
-      radiusMeters: Number(radiusMeters) || 150,
-      alertOnExit: Boolean(alertOnExit),
-    });
+    const encStatus = getLocationEncryptionStatus();
+    if (!encStatus.configured) {
+      res.status(503).json({
+        error: 'GPS safe zone storage is disabled (fail-closed): LOCATION_ENCRYPTION_KEY is missing or invalid on the server.',
+      });
+      return;
+    }
+    let zone;
+    try {
+      zone = createEncryptedSafeZone({
+        guardianId: gid,
+        studentId,
+        zoneName: zoneName.trim(),
+        latitude,
+        longitude,
+        radiusMeters: Number(radiusMeters) || 150,
+        alertOnExit: Boolean(alertOnExit),
+      });
+    } catch (err) {
+      if (err instanceof LocationEncryptionConfigError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
     appendTamperEvidentAudit({
       actorId: gid,
       actorRole: 'parent',
@@ -2113,7 +2302,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       action: 'GUARDIAN_SAFE_ZONE_CREATED',
       resourceType: 'guardian_safe_zone',
       resourceId: zone.id,
-      resultSummary: `Encrypted safe zone "${zone.zoneName}" (${zone.radiusMeters}m radius)`,
+      resultSummary: `Encrypted safe zone "${zone.zoneName}" (${zone.radiusMeters}m radius, key=${encStatus.activeKeyVersion})`,
     });
     res.status(201).json({ ok: true, zone });
   });
@@ -2182,7 +2371,34 @@ export function createSafetyAndEngagementRouter(): express.Router {
     const safeBattery = typeof batteryLevel === 'number' && !Number.isNaN(batteryLevel) && batteryLevel >= 0 && batteryLevel <= 100 ? Math.round(batteryLevel) : null;
     const safeSource = sourceType === 'manual_device_checkin' ? 'manual_device_checkin' : 'browser_geolocation';
 
-    const encrypted = encryptLocationPayload({ latitude, longitude });
+    const encStatus = getLocationEncryptionStatus();
+    if (!encStatus.configured) {
+      appendTamperEvidentAudit({
+        actorId: sid,
+        actorRole: 'student',
+        schoolId,
+        action: 'GPS_STORAGE_BLOCKED_UNCONFIGURED_KEY',
+        resourceType: 'device_location',
+        resourceId: sid,
+        resultSummary: `Fail-closed: LOCATION_ENCRYPTION_KEY ${encStatus.source}`,
+      });
+      res.status(503).json({
+        error: 'GPS location storage is disabled (fail-closed) because LOCATION_ENCRYPTION_KEY is missing or invalid on the server.',
+      });
+      return;
+    }
+
+    let encrypted;
+    try {
+      encrypted = encryptLocationPayload({ latitude, longitude });
+    } catch (err) {
+      if (err instanceof LocationEncryptionConfigError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
+      throw err;
+    }
+
     const nowMs = Date.now();
     const capturedAt = new Date(nowMs).toISOString();
     const retentionHours = Number(enabledSetting.retention_hours || 24);
@@ -2190,9 +2406,22 @@ export function createSafetyAndEngagementRouter(): express.Router {
     const id = `loc-${crypto.randomUUID().slice(0, 10)}`;
 
     db.prepare(
-      `INSERT INTO device_location_records (id, student_id, school_id, encrypted_payload, iv, auth_tag, accuracy_meters, battery_level, source_type, captured_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, sid, schoolId, encrypted.encryptedPayload, encrypted.iv, encrypted.authTag, safeAccuracy, safeBattery, safeSource, capturedAt, expiresAt);
+      `INSERT INTO device_location_records (id, student_id, school_id, encrypted_payload, iv, auth_tag, key_version, accuracy_meters, battery_level, source_type, captured_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      sid,
+      schoolId,
+      encrypted.encryptedPayload,
+      encrypted.iv,
+      encrypted.authTag,
+      encrypted.keyVersion,
+      safeAccuracy,
+      safeBattery,
+      safeSource,
+      capturedAt,
+      expiresAt
+    );
 
     registerOrUpdateChildDevice({
       studentId: sid,
@@ -2211,10 +2440,17 @@ export function createSafetyAndEngagementRouter(): express.Router {
       action: 'STUDENT_DEVICE_LOCATION_RECORDED',
       resourceType: 'device_location',
       resourceId: sid,
-      resultSummary: `Encrypted AES-256-GCM fix stored (accuracy=${safeAccuracy ?? 'N/A'}m, expires=${expiresAt.slice(0, 16)})`,
+      resultSummary: `Encrypted AES-256-GCM fix stored (key=${encrypted.keyVersion}, accuracy=${safeAccuracy ?? 'N/A'}m, expires=${expiresAt.slice(0, 16)})`,
     });
 
-    res.status(201).json({ ok: true, id, capturedAt, expiresAt, accuracyMeters: safeAccuracy });
+    res.status(201).json({
+      ok: true,
+      id,
+      keyVersion: encrypted.keyVersion,
+      capturedAt,
+      expiresAt,
+      accuracyMeters: safeAccuracy,
+    });
   });
 
   /* ============================================================================
@@ -2264,8 +2500,11 @@ export function createSafetyAndEngagementRouter(): express.Router {
             canViewEmergencyGps: Boolean(des.can_view_emergency_gps),
           }
         : {
-            roleTitle: role === 'admin' ? 'School Administrator (Not Designated for Emergency GPS)' : 'Classroom Staff',
-            canActivateEmergency: true,
+            roleTitle:
+              role === 'admin'
+                ? 'School Administrator (Not Designated for Emergency Safeguarding)'
+                : 'Classroom Staff (Not Designated for Emergency Safeguarding)',
+            canActivateEmergency: false,
             canViewEmergencyGps: false,
           },
     });
@@ -2273,18 +2512,57 @@ export function createSafetyAndEngagementRouter(): express.Router {
 
   router.post('/api/emergency/incidents', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
     const uid = req.user!.sub;
+    const role = req.user!.role;
     const schoolId = req.user!.schoolId;
     const { studentId, reason, severity = 'HIGH' } = req.body ?? {};
+
+    // 1. STRICT FAIL-CLOSED AUTHORIZATION: a role (teacher/admin) is NOT a safeguarding designation.
+    // Must hold an active safeguarding_designations record with can_activate_emergency = 1 for this exact user AND school.
+    const activationDesignation = db
+      .prepare(
+        `SELECT * FROM safeguarding_designations
+         WHERE user_id = ? AND school_id = ? AND active = 1 AND can_activate_emergency = 1`
+      )
+      .get(uid, schoolId) as any;
+
+    if (!activationDesignation) {
+      appendTamperEvidentAudit({
+        actorId: uid,
+        actorRole: role,
+        schoolId,
+        action: 'UNAUTHORIZED_EMERGENCY_ACTIVATION_ATTEMPT',
+        resourceType: 'emergency_incident',
+        resourceId: typeof studentId === 'string' ? studentId.slice(0, 64) : null,
+        reason: typeof reason === 'string' ? reason.trim().slice(0, 200) : 'Missing safeguarding designation',
+        resultSummary: `BLOCKED: ${role} lacks active safeguarding_designations.can_activate_emergency=1 for school ${schoolId}`,
+      });
+      res.status(403).json({
+        error:
+          'Access denied (fail-closed): an active school safeguarding designation with emergency activation authorization (can_activate_emergency) is required. Teacher or administrator roles alone do not grant emergency activation authority.',
+      });
+      return;
+    }
+
     if (typeof studentId !== 'string' || typeof reason !== 'string' || reason.trim().length < 8) {
       res.status(400).json({ error: 'Student selection and detailed reason (min 8 characters) are required to activate an emergency incident.' });
       return;
     }
 
     const student = db
-      .prepare("SELECT id, display_name FROM users WHERE id = ? AND school_id = ? AND role = 'student' AND is_active = 1")
-      .get(studentId, schoolId) as { id: string; display_name: string } | undefined;
-    if (!student) {
-      res.status(404).json({ error: 'Student not found in your school.' });
+      .prepare("SELECT id, display_name, school_id FROM users WHERE id = ? AND school_id = ? AND role = 'student' AND is_active = 1")
+      .get(studentId, schoolId) as { id: string; display_name: string; school_id: string } | undefined;
+    if (!student || student.school_id !== activationDesignation.school_id) {
+      appendTamperEvidentAudit({
+        actorId: uid,
+        actorRole: role,
+        schoolId,
+        action: 'UNAUTHORIZED_EMERGENCY_ACTIVATION_ATTEMPT',
+        resourceType: 'emergency_incident',
+        resourceId: studentId.slice(0, 64),
+        reason: reason.trim().slice(0, 200),
+        resultSummary: `BLOCKED: target student not in authorized school ${schoolId}`,
+      });
+      res.status(403).json({ error: 'Student not found in your authorized school scope.' });
       return;
     }
 
@@ -2552,7 +2830,26 @@ export function createSafetyAndEngagementRouter(): express.Router {
       return;
     }
 
-    // 4. Perform honest lookup — NEVER fabricate coordinates or bypass device permissions!
+    // 4. Fail closed if server GPS encryption key is missing/invalid before attempting retrieval
+    const encStatus = getLocationEncryptionStatus();
+    if (!encStatus.configured) {
+      appendTamperEvidentAudit({
+        actorId: uid,
+        actorRole: role,
+        schoolId,
+        action: 'EMERGENCY_LOCATION_LOOKUP_BLOCKED_UNCONFIGURED_KEY',
+        resourceType: 'emergency_location',
+        resourceId: inc.student_id,
+        reason: reason.trim().slice(0, 300),
+        resultSummary: `Fail-closed: LOCATION_ENCRYPTION_KEY ${encStatus.source}`,
+      });
+      res.status(503).json({
+        error: 'Emergency GPS retrieval is disabled (fail-closed) because LOCATION_ENCRYPTION_KEY is missing or invalid on the server.',
+      });
+      return;
+    }
+
+    // 5. Perform honest lookup — NEVER fabricate coordinates or bypass device permissions!
     const sharingRow = db
       .prepare(
         `SELECT 1 FROM guardian_location_settings gls
@@ -2711,7 +3008,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       .prepare('SELECT * FROM tamper_evident_audit ORDER BY seq DESC LIMIT 60')
       .all() as any[];
     const auditChainVerification = verifyTamperEvidentAuditChain();
-    const encInfo = getLocationEncryptionKeyInfo();
+    const encStatus = getLocationEncryptionStatus();
 
     res.json({
       schoolConfig: cfg
@@ -2758,7 +3055,10 @@ export function createSafetyAndEngagementRouter(): express.Router {
         createdAt: a.created_at,
       })),
       auditChainVerification,
-      encryptionKeySource: encInfo.source,
+      encryptionKeySource: encStatus.source,
+      encryptionConfigured: encStatus.configured,
+      activeKeyVersion: encStatus.activeKeyVersion,
+      loadedKeyVersions: encStatus.keyVersionsLoaded,
     });
   });
 

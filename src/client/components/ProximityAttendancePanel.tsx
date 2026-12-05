@@ -69,6 +69,8 @@ export const TeacherProximityAttendancePanel: React.FC<{
   const [bleSpec, setBleSpec] = useState<TeacherBleSpec | null>(null);
   const [bleCaps, setBleCaps] = useState<BleCapabilities | null>(null);
   const [bleProbeMsg, setBleProbeMsg] = useState<string | null>(null);
+  const [deviceReasonDrafts, setDeviceReasonDrafts] = useState<Record<string, string>>({});
+  const [replaceLabelDrafts, setReplaceLabelDrafts] = useState<Record<string, string>>({});
 
   const loadOverview = async () => {
     try {
@@ -81,7 +83,10 @@ export const TeacherProximityAttendancePanel: React.FC<{
       const res = await apiFetch<any>('/api/proximity/teacher/overview');
       setData(res);
       if (!selClassroomId && res.classrooms?.[0]?.id) setSelClassroomId(res.classrooms[0].id);
-      if (!selDeviceId && res.devices?.[0]?.id) setSelDeviceId(res.devices[0].id);
+      const activeDevs = (res.devices || []).filter((d: TeacherDevice) => d.isActive && !d.revokedAt);
+      if ((!selDeviceId || !activeDevs.some((d: TeacherDevice) => d.id === selDeviceId)) && activeDevs[0]?.id) {
+        setSelDeviceId(activeDevs[0].id);
+      }
       if (res.config) {
         setRssiThreshold((prev) => (prev === -72 ? res.config.defaultRssiThreshold : prev));
         setWindowMins((prev) => (prev === 15 ? res.config.defaultWindowMins : prev));
@@ -272,17 +277,19 @@ export const TeacherProximityAttendancePanel: React.FC<{
               </select>
             </div>
             <div>
-              <label className="block text-xs text-slate-500 mb-1">Authorized Reference Device</label>
+              <label className="block text-xs text-slate-500 mb-1">Authorized Reference Device (Active Only)</label>
               <select
                 value={selDeviceId}
                 onChange={(e) => setSelDeviceId(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
               >
-                {data.devices.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.deviceLabel} · {d.bleIdentifier}
-                  </option>
-                ))}
+                {data.devices
+                  .filter((d) => d.isActive && !d.revokedAt)
+                  .map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.deviceLabel} · {d.bleIdentifier}
+                    </option>
+                  ))}
               </select>
             </div>
             <div className="grid grid-cols-2 gap-3">
@@ -369,32 +376,119 @@ export const TeacherProximityAttendancePanel: React.FC<{
               </div>
             )}
             {data.devices.length > 0 && (
-              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
                 <div className="text-[11px] font-semibold text-slate-500">Registered Teacher BLE Devices ({data.devices.length})</div>
-                {data.devices.map((d) => (
-                  <div key={d.id} className="flex items-center justify-between gap-2 text-[11px]">
-                    <div className="truncate">
-                      <span className="font-semibold text-slate-800 dark:text-slate-200">{d.deviceLabel}</span>
-                      <span className="font-mono text-slate-500"> · {d.bleIdentifier}</span>
+                {data.devices.map((d) => {
+                  const isRevoked = !d.isActive || Boolean(d.revokedAt);
+                  return (
+                    <div key={d.id} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2 text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="truncate">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">{d.deviceLabel}</span>
+                          <span className="font-mono text-slate-500"> · {d.bleIdentifier}</span>
+                        </div>
+                        <span className={`font-mono text-[10px] font-bold shrink-0 ${isRevoked ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                          {isRevoked ? 'REVOKED' : 'ACTIVE'}
+                        </span>
+                      </div>
+                      {isRevoked ? (
+                        <div className="text-[10px] font-mono text-slate-500">
+                          Revoked {d.revokedAt ? d.revokedAt.slice(0, 19).replace('T', ' ') + ' UTC' : ''}
+                          {d.replacedByDeviceId ? ` · Replaced by ${d.replacedByDeviceId}` : ''}
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            <input
+                              type="text"
+                              value={deviceReasonDrafts[d.id] || ''}
+                              onChange={(e) => setDeviceReasonDrafts((p) => ({ ...p, [d.id]: e.target.value }))}
+                              placeholder="Reason for revoke/replace..."
+                              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
+                            />
+                            <input
+                              type="text"
+                              value={replaceLabelDrafts[d.id] || ''}
+                              onChange={(e) => setReplaceLabelDrafts((p) => ({ ...p, [d.id]: e.target.value }))}
+                              placeholder="New label (for Replace)"
+                              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
+                            />
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setErr(null);
+                                try {
+                                  const hb = await apiFetch<{ lastSeenAt: string }>(`/api/proximity/teacher/devices/${d.id}/heartbeat`, { method: 'POST' });
+                                  setMsg(`BLE device heartbeat confirmed at ${hb.lastSeenAt.slice(11, 19)} UTC.`);
+                                  await loadOverview();
+                                } catch (e2) {
+                                  setErr(e2 instanceof Error ? e2.message : 'Unable to ping device heartbeat.');
+                                }
+                              }}
+                              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-[10px] font-semibold"
+                            >
+                              Ping Heartbeat
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const reason = (deviceReasonDrafts[d.id] || '').trim();
+                                const newLabel = (replaceLabelDrafts[d.id] || '').trim();
+                                if (reason.length < 4 || newLabel.length < 3) {
+                                  setErr('Enter a replacement device label (min 3 chars) and audit reason (min 4 chars) to replace this device.');
+                                  return;
+                                }
+                                setErr(null);
+                                try {
+                                  const rep = await apiFetch<{ replacementDevice: { bleIdentifier: string }; closedSessionsCount: number }>(
+                                    `/api/proximity/teacher/devices/${d.id}/replace`,
+                                    { method: 'POST', body: JSON.stringify({ newDeviceLabel: newLabel, reason }) }
+                                  );
+                                  setDeviceReasonDrafts((p) => ({ ...p, [d.id]: '' }));
+                                  setReplaceLabelDrafts((p) => ({ ...p, [d.id]: '' }));
+                                  setMsg(`Replaced device with ${rep.replacementDevice.bleIdentifier} (closed ${rep.closedSessionsCount} open session(s)).`);
+                                  await loadOverview();
+                                } catch (e2) {
+                                  setErr(e2 instanceof Error ? e2.message : 'Unable to replace device.');
+                                }
+                              }}
+                              className="px-2 py-1 rounded border border-sky-400 text-[#1D4ED8] dark:text-sky-300 text-[10px] font-semibold"
+                            >
+                              Replace Device
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const reason = (deviceReasonDrafts[d.id] || '').trim();
+                                if (reason.length < 4) {
+                                  setErr('Enter an auditable reason (min 4 chars) before revoking a teacher device.');
+                                  return;
+                                }
+                                setErr(null);
+                                try {
+                                  const rev = await apiFetch<{ closedSessionsCount: number }>(
+                                    `/api/proximity/teacher/devices/${d.id}/revoke`,
+                                    { method: 'POST', body: JSON.stringify({ reason }) }
+                                  );
+                                  setDeviceReasonDrafts((p) => ({ ...p, [d.id]: '' }));
+                                  setMsg(`Device revoked and ${rev.closedSessionsCount} open session(s) closed immediately.`);
+                                  await loadOverview();
+                                } catch (e2) {
+                                  setErr(e2 instanceof Error ? e2.message : 'Unable to revoke device.');
+                                }
+                              }}
+                              className="px-2 py-1 rounded border border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-300 text-[10px] font-semibold"
+                            >
+                              Revoke Device
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        setErr(null);
-                        try {
-                          const hb = await apiFetch<{ lastSeenAt: string }>(`/api/proximity/teacher/devices/${d.id}/heartbeat`, { method: 'POST' });
-                          setMsg(`BLE device heartbeat confirmed at ${hb.lastSeenAt.slice(11, 19)} UTC.`);
-                          await loadOverview();
-                        } catch (e2) {
-                          setErr(e2 instanceof Error ? e2.message : 'Unable to ping device heartbeat.');
-                        }
-                      }}
-                      className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-[10px] font-semibold shrink-0"
-                    >
-                      Ping Heartbeat
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </form>
@@ -676,13 +770,20 @@ export const StudentProximityCheckInCard: React.FC<{
         setBleStatus(scan.message);
         return;
       }
-      // If standard Web Bluetooth does not expose raw RSSI, use conservative weak RSSI so teacher confirms visually rather than fabricating proof.
+      if (!scan.signedPacket) {
+        setBleStatus(
+          scan.message ||
+            'Browser Bluetooth did not supply a signed classroom beacon packet. Fail closed: enter your Teacher-Approved Classroom Code or ask your teacher to verify visually.'
+        );
+        return;
+      }
+      // Client-submitted RSSI is never treated as independent proof; without hardware attestation the server holds the record in needs_teacher_review.
       const measuredRssi = typeof scan.rssiDbm === 'number' ? scan.rssiDbm : sess.rssiThreshold - 5;
       const res = await apiFetch<{ message: string }>(`/api/proximity/sessions/${sess.id}/checkin`, {
         method: 'POST',
         body: JSON.stringify({
           method: 'ble_proximity',
-          beaconToken: scan.beaconToken || sess.beaconToken,
+          signedPacket: scan.signedPacket,
           nonce: makeClientNonce(),
           rssiDbm: measuredRssi,
           deviceNote: `Web Bluetooth matched ${scan.deviceName || 'Teacher Device'}`,

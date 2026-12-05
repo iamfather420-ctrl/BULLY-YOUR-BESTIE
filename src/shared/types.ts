@@ -756,6 +756,8 @@ export interface TeacherDevice {
   isActive: boolean;
   registeredAt: string;
   lastSeenAt?: string | null;
+  revokedAt?: string | null;
+  replacedByDeviceId?: string | null;
 }
 
 export interface ProximitySession {
@@ -770,7 +772,7 @@ export interface ProximitySession {
   scheduleTitle: string;
   roomCode: string;
   bleServiceUuid: string;
-  beaconToken: string;
+  beaconToken?: string; // NEVER exposed to student-facing endpoints; owning teacher/admin only
   fallbackCode?: string; // Only exposed to owning teacher/admin
   rssiThreshold: number;
   verificationWindowMins: number;
@@ -796,6 +798,7 @@ export interface ProximityAttendanceRecord {
   rssiDbm?: number | null;
   signalQuality?: string | null;
   deviceNote?: string | null;
+  hardwareAttested?: boolean;
   verifiedAt: string;
   correctedBy?: string | null;
   correctionReason?: string | null;
@@ -833,6 +836,7 @@ export interface ChildLocationSnapshot {
   expiresAt: string | null;
   reasonIfUnavailable: string | null;
   encryptionAtRest: string;
+  keyVersion?: string | null;
 }
 
 // --- EMERGENCY CHILD LOCATION & RECOVERY ---
@@ -985,7 +989,10 @@ export interface GuardianSafeZone {
 export interface GpsSchemaSummary {
   schemaVersion: number;
   encryptionAlgorithm: string;
-  encryptionKeySource: 'env' | 'ephemeral';
+  encryptionKeySource: 'env' | 'unconfigured' | 'invalid';
+  encryptionConfigured?: boolean;
+  activeKeyVersion?: string | null;
+  loadedKeyVersions?: string[];
   tables: Array<{ name: string; purpose: string; rowCount: number; encryptedAtRest: boolean }>;
   defaultRetentionHours: number;
   zeroFakeCoordinatesEnforced: boolean;
@@ -1007,5 +1014,101 @@ export interface TamperEvidentAuditRecord {
   createdAt: string;
 }
 
+export type PermissionKey =
+  | 'student:dashboard'
+  | 'student:attendance'
+  | 'student:goals'
+  | 'student:mira'
+  | 'student:worlds'
+  | 'student:privacy'
+  | 'student:location_report'
+  | 'teacher:classrooms'
+  | 'teacher:assignments'
+  | 'teacher:grading'
+  | 'teacher:proximity_attendance'
+  | 'teacher:devices'
+  | 'parent:linked_students'
+  | 'parent:gps_visibility'
+  | 'parent:consent_manage'
+  | 'emergency:activate'
+  | 'emergency:view_gps'
+  | 'emergency:manage_incidents'
+  | 'admin:control_center'
+  | 'admin:audit_read'
+  | 'admin:tests_run'
+  | 'rbac:manage'
+  | 'tenant:manage'
+  | 'api_keys:manage'
+  | 'tenant:api_read';
 
+export interface TenantPolicySummary {
+  schoolId: string;
+  orgId: string;
+  schoolName: string;
+  orgName: string;
+  tenantSlug: string;
+  joinCode: string;
+  isolationMode: 'strict' | 'federated';
+  apiAccessEnabled: boolean;
+  sessionTtlHours: number;
+  allowedEmailDomains: string[];
+  activeUsers: number;
+  activeClassrooms: number;
+  activeApiKeys: number;
+  updatedAt: string;
+}
 
+export interface RbacRoleInfo {
+  roleKey: UserRole;
+  displayName: string;
+  description: string;
+  hierarchyLevel: number;
+  permissions: Array<{
+    permissionKey: PermissionKey;
+    resource: string;
+    action: string;
+    description: string;
+  }>;
+}
+
+export interface AuthSessionRecord {
+  jti: string;
+  userId: string;
+  schoolId: string;
+  roleAtIssue: UserRole;
+  userAgent: string | null;
+  ipAddress: string | null;
+  issuedAt: string;
+  expiresAt: string;
+  lastSeenAt: string;
+  revokedAt: string | null;
+  revokedReason: string | null;
+  isCurrent?: boolean;
+}
+
+export interface SchoolApiKeyRecord {
+  id: string;
+  schoolId: string;
+  name: string;
+  keyPrefix: string;
+  scopes: string[];
+  createdBy: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  isActive: boolean;
+}
+
+export interface TenantUserSummary {
+  id: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  schoolId: string;
+  orgId: string;
+  isActive: boolean;
+  createdAt: string;
+  activeSessions: number;
+  assignedRoles: UserRole[];
+}

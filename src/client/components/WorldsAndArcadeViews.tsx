@@ -2010,7 +2010,7 @@ const MathWordRocketGame: React.FC<{ onSaveScore: (score: number) => void }> = (
 };
 
 export const DigitalArcadeView: React.FC<{ user: AuthUser }> = ({ user }) => {
-  const [activeGame, setActiveGame] = useState<'horizon-kart' | 'pattern-pulse' | 'circuit-grid' | 'math-word-rocket'>('horizon-kart');
+  const [activeGame, setActiveGame] = useState<'kart-dash' | 'pattern-pulse' | 'logic-circuit' | 'rocket-coop'>('kart-dash');
   const [scores, setScores] = useState<Array<{ id: string; game_title: string; score: number; completed_at: string }>>([]);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
@@ -2024,7 +2024,7 @@ export const DigitalArcadeView: React.FC<{ user: AuthUser }> = ({ user }) => {
     loadArcade();
   }, []);
 
-  const recordScore = async (gameKey: string, score: number) => {
+  const recordScore = async (gameKey: 'kart-dash' | 'pattern-pulse' | 'logic-circuit' | 'rocket-coop', score: number) => {
     if (user.role !== 'student') return;
     try {
       await apiFetch('/api/arcade/score', {
@@ -2033,26 +2033,26 @@ export const DigitalArcadeView: React.FC<{ user: AuthUser }> = ({ user }) => {
       });
       setSavedNotice(`Saved ${score} pts + 3 creative credits to your profile.`);
       loadArcade();
-    } catch {
-      // ignore if non-student
+    } catch (err) {
+      setSavedNotice(err instanceof Error ? err.message : 'Unable to save arcade score.');
     }
   };
 
   const GAME_TABS = [
     {
-      key: 'math-word-rocket' as const,
+      key: 'rocket-coop' as const,
       title: 'Mind Challenge',
       subtitle: 'Math & Word Rocket',
       gradient: 'from-violet-600 to-purple-800',
     },
     {
-      key: 'circuit-grid' as const,
+      key: 'logic-circuit' as const,
       title: 'Puzzle Quest',
       subtitle: 'Solar Circuit Grid',
       gradient: 'from-emerald-500 to-green-700',
     },
     {
-      key: 'horizon-kart' as const,
+      key: 'kart-dash' as const,
       title: 'Turbo Kart Quest',
       subtitle: '3D Horizon Sprint',
       gradient: 'from-amber-500 to-orange-600',
@@ -2107,11 +2107,11 @@ export const DigitalArcadeView: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-8 bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-6 shadow-lg">
-          {activeGame === 'horizon-kart' && <KartDashGame onSaveScore={(s) => recordScore('horizon-kart', s)} />}
+          {activeGame === 'kart-dash' && <KartDashGame onSaveScore={(s) => recordScore('kart-dash', s)} />}
           {activeGame === 'pattern-pulse' && <PatternPulseGame onSaveScore={(s) => recordScore('pattern-pulse', s)} />}
-          {activeGame === 'circuit-grid' && <CircuitGridGame onSaveScore={(s) => recordScore('circuit-grid', s)} />}
-          {activeGame === 'math-word-rocket' && (
-            <MathWordRocketGame onSaveScore={(s) => recordScore('math-word-rocket', s)} />
+          {activeGame === 'logic-circuit' && <CircuitGridGame onSaveScore={(s) => recordScore('logic-circuit', s)} />}
+          {activeGame === 'rocket-coop' && (
+            <MathWordRocketGame onSaveScore={(s) => recordScore('rocket-coop', s)} />
           )}
         </div>
 
@@ -2194,46 +2194,62 @@ export const FriendsAndBestieView: React.FC<{
   }, [user.id]);
 
   const updateFriend = async (friendStudentId: string, action: 'approve' | 'block' | 'request') => {
-    await apiFetch('/api/friends/status', {
-      method: 'POST',
-      body: JSON.stringify({ friendStudentId, action }),
-    });
-    setNotice(`Friend preference updated (${action}).`);
-    loadSocial();
+    try {
+      await apiFetch('/api/friends/status', {
+        method: 'POST',
+        body: JSON.stringify({ friendStudentId, action }),
+      });
+      setNotice(`Friend preference updated (${action}).`);
+      loadSocial();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to update friend preference.');
+    }
   };
 
   const createGoal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!goalTitle.trim()) return;
-    await apiFetch('/api/bestie-goals', {
-      method: 'POST',
-      body: JSON.stringify({ title: goalTitle.trim(), goalType, partnerId: partnerId || null }),
-    });
-    setGoalTitle('');
-    setNotice('Voluntary Bestie Accountability goal created!');
-    loadSocial();
-    onRefreshDashboard();
+    try {
+      await apiFetch('/api/bestie-goals', {
+        method: 'POST',
+        body: JSON.stringify({ title: goalTitle.trim(), goalType, partnerId: partnerId || null }),
+      });
+      setGoalTitle('');
+      setNotice('Voluntary Bestie Accountability goal created!');
+      loadSocial();
+      onRefreshDashboard();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to create Bestie goal.');
+    }
   };
 
   const sendEncouragement = async (goalId: string) => {
     const msg = encourageMap[goalId]?.trim();
     if (!msg) return;
-    await apiFetch(`/api/bestie-goals/${goalId}/encourage`, {
-      method: 'POST',
-      body: JSON.stringify({ message: msg }),
-    });
-    setEncourageMap((prev) => ({ ...prev, [goalId]: '' }));
-    setNotice('Encouragement note shared with your bestie.');
-    loadSocial();
+    try {
+      await apiFetch(`/api/bestie-goals/${goalId}/encourage`, {
+        method: 'POST',
+        body: JSON.stringify({ message: msg }),
+      });
+      setEncourageMap((prev) => ({ ...prev, [goalId]: '' }));
+      setNotice('Encouragement note shared with your bestie.');
+      loadSocial();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to send encouragement note.');
+    }
   };
 
   const claimUnlock = async (item: (typeof WEEKLY_UNLOCK_CHOICES)[number]) => {
-    await apiFetch('/api/achievements/unlock', {
-      method: 'POST',
-      body: JSON.stringify({ unlockKey: item.key, title: item.title, description: item.desc }),
-    });
-    setNotice(`Unlocked "${item.title}"! Your earned creative items are permanently yours.`);
-    onRefreshDashboard();
+    try {
+      await apiFetch('/api/achievements/unlock', {
+        method: 'POST',
+        body: JSON.stringify({ unlockKey: item.key, title: item.title, description: item.desc }),
+      });
+      setNotice(`Unlocked "${item.title}"! Your earned creative items are permanently yours.`);
+      onRefreshDashboard();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to claim weekly creative unlock.');
+    }
   };
 
   if (mode === 'achievements') {

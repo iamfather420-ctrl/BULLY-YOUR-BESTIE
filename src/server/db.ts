@@ -6,10 +6,14 @@ import { hashPassword } from './auth.ts';
 import { FLAWS_OR_ERRORS, FIXES_OR_CORRECTIONS, BRANCHING_SCENARIOS } from '../shared/curriculum.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'bully_your_bestie.sqlite');
-const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const DB_PATH = process.env.BYB_DB_PATH?.trim()
+  ? path.resolve(process.env.BYB_DB_PATH.trim())
+  : path.join(DATA_DIR, 'bully_your_bestie.sqlite');
+const BACKUP_DIR = process.env.BYB_BACKUP_DIR?.trim()
+  ? path.resolve(process.env.BYB_BACKUP_DIR.trim())
+  : path.join(DATA_DIR, 'backups');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 fs.mkdirSync(BACKUP_DIR, { recursive: true });
 
 export const db = new Database(DB_PATH);
@@ -23,6 +27,377 @@ export const DB_META = {
   queryErrors: 0,
   authFailures: 0,
 };
+
+export function applyMigrationV7(targetDb: Database.Database = db): void {
+  const ensureColumn = (table: string, column: string, definition: string) => {
+    const cols = targetDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      targetDb.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  };
+
+  // Explicit key-version metadata on all encrypted location & safe-zone records
+  ensureColumn('device_location_records', 'key_version', "TEXT NOT NULL DEFAULT 'v1'");
+  ensureColumn('guardian_safe_zones', 'key_version', "TEXT NOT NULL DEFAULT 'v1'");
+
+  // Teacher BLE device revocation & replacement lineage
+  ensureColumn('teacher_devices', 'revoked_at', 'TEXT');
+  ensureColumn('teacher_devices', 'replaced_by_device_id', 'TEXT');
+
+  // Hardware-attested BLE proximity metadata on attendance records
+  ensureColumn('proximity_attendance', 'hardware_attested', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('proximity_attendance', 'teacher_device_id', 'TEXT');
+
+  // Security & lookup indexes + SQLite database-level append-only triggers for consent ledger & tamper-evident audit
+  targetDb.exec(`
+    CREATE INDEX IF NOT EXISTS idx_device_location_key_version ON device_location_records(key_version);
+    CREATE INDEX IF NOT EXISTS idx_teacher_devices_active ON teacher_devices(teacher_id, school_id, is_active);
+    CREATE INDEX IF NOT EXISTS idx_safeguarding_user_school_active ON safeguarding_designations(user_id, school_id, active);
+
+    CREATE TRIGGER IF NOT EXISTS trg_location_consent_ledger_no_update
+    BEFORE UPDATE ON location_consent_ledger
+    BEGIN
+      SELECT RAISE(ABORT, 'location_consent_ledger is append-only: updates are prohibited');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_location_consent_ledger_no_delete
+    BEFORE DELETE ON location_consent_ledger
+    BEGIN
+      SELECT RAISE(ABORT, 'location_consent_ledger is append-only: deletions are prohibited');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_tamper_evident_audit_no_update
+    BEFORE UPDATE ON tamper_evident_audit
+    BEGIN
+      SELECT RAISE(ABORT, 'tamper_evident_audit is append-only: updates are prohibited');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_tamper_evident_audit_no_delete
+    BEFORE DELETE ON tamper_evident_audit
+    BEGIN
+      SELECT RAISE(ABORT, 'tamper_evident_audit is append-only: deletions are prohibited');
+    END;
+  `);
+
+  const hasMig7 = targetDb.prepare('SELECT 1 FROM schema_migrations WHERE version = 7').get();
+  if (!hasMig7) {
+    targetDb.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (7, ?, ?)').run(
+      'security_hardening_key_versions_device_revocation_append_only_triggers',
+      new Date().toISOString()
+    );
+  }
+}
+
+export function applyMigrationV8(targetDb: Database.Database = db): void {
+  const now = new Date().toISOString();
+
+  targetDb.exec(`
+    -- Multi-Tenant School Isolation Policy & Onboarding Registry
+    CREATE TABLE IF NOT EXISTS school_tenant_policies (
+      school_id TEXT PRIMARY KEY REFERENCES schools(id) ON DELETE CASCADE,
+      org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      tenant_slug TEXT UNIQUE NOT NULL,
+      join_code TEXT UNIQUE NOT NULL,
+      allowed_email_domains_json TEXT NOT NULL DEFAULT '[]',
+      isolation_mode TEXT NOT NULL DEFAULT 'strict' CHECK(isolation_mode IN ('strict', 'federated')),
+      api_access_enabled INTEGER NOT NULL DEFAULT 1,
+      session_ttl_hours INTEGER NOT NULL DEFAULT 12 CHECK(session_ttl_hours BETWEEN 1 AND 168),
+      updated_at TEXT NOT NULL
+    );
+
+    -- Database-Backed RBAC Roles & Granular Permissions
+    CREATE TABLE IF NOT EXISTS rbac_roles (
+      role_key TEXT PRIMARY KEY CHECK(role_key IN ('student', 'teacher', 'parent', 'admin')),
+      display_name TEXT NOT NULL,
+      description TEXT NOT NULL,
+      hierarchy_level INTEGER NOT NULL,
+      is_system INTEGER NOT NULL DEFAULT 1
+    );
+
+    CREATE TABLE IF NOT EXISTS rbac_permissions (
+      permission_key TEXT PRIMARY KEY,
+      resource TEXT NOT NULL,
+      action TEXT NOT NULL,
+      description TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS rbac_role_permissions (
+      role_key TEXT NOT NULL REFERENCES rbac_roles(role_key) ON DELETE CASCADE,
+      permission_key TEXT NOT NULL REFERENCES rbac_permissions(permission_key) ON DELETE CASCADE,
+      PRIMARY KEY (role_key, permission_key)
+    );
+
+    -- Tenant-Scoped User Role Assignments (tracks active role bindings per school)
+    CREATE TABLE IF NOT EXISTS user_role_assignments (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      role_key TEXT NOT NULL REFERENCES rbac_roles(role_key) ON DELETE CASCADE,
+      granted_by TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      revoked_at TEXT,
+      UNIQUE(user_id, school_id, role_key)
+    );
+
+    -- Persistent Revocable Authentication Sessions (token_hash stored as SHA-256)
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+      jti TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      role_at_issue TEXT NOT NULL CHECK(role_at_issue IN ('student', 'teacher', 'parent', 'admin')),
+      token_hash TEXT UNIQUE NOT NULL,
+      user_agent TEXT,
+      ip_address TEXT,
+      issued_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      revoked_at TEXT,
+      revoked_reason TEXT
+    );
+
+    -- Scoped, Hashed, Revocable School API Integration Keys
+    CREATE TABLE IF NOT EXISTS school_api_keys (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+      org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      key_prefix TEXT NOT NULL,
+      key_hash TEXT UNIQUE NOT NULL,
+      scopes_json TEXT NOT NULL,
+      created_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL,
+      last_used_at TEXT,
+      expires_at TEXT,
+      revoked_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_active ON auth_sessions(user_id, revoked_at);
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_school_exp ON auth_sessions(school_id, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_school_api_keys_school_active ON school_api_keys(school_id, revoked_at);
+    CREATE INDEX IF NOT EXISTS idx_user_role_assignments_lookup ON user_role_assignments(user_id, school_id, is_active);
+    CREATE INDEX IF NOT EXISTS idx_users_school_role_active ON users(school_id, role, is_active);
+
+    -- Database-Level Multi-Tenant School Isolation Triggers
+    CREATE TRIGGER IF NOT EXISTS trg_enrollments_tenant_isolation
+    BEFORE INSERT ON enrollments
+    BEGIN
+      SELECT CASE
+        WHEN (SELECT school_id FROM users WHERE id = NEW.student_id)
+          != (SELECT school_id FROM classrooms WHERE id = NEW.classroom_id)
+        THEN RAISE(ABORT, 'Multi-tenant school isolation violation: student and classroom belong to different schools.')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_classrooms_teacher_tenant_isolation
+    BEFORE INSERT ON classrooms
+    BEGIN
+      SELECT CASE
+        WHEN (SELECT school_id FROM users WHERE id = NEW.teacher_id) != NEW.school_id
+        THEN RAISE(ABORT, 'Multi-tenant school isolation violation: teacher belongs to a different school than the classroom.')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_classrooms_teacher_tenant_isolation_upd
+    BEFORE UPDATE OF school_id, teacher_id ON classrooms
+    BEGIN
+      SELECT CASE
+        WHEN (SELECT school_id FROM users WHERE id = NEW.teacher_id) != NEW.school_id
+        THEN RAISE(ABORT, 'Multi-tenant school isolation violation: classroom teacher must belong to the same school.')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_guardian_relationships_tenant_isolation
+    BEFORE INSERT ON guardian_relationships
+    BEGIN
+      SELECT CASE
+        WHEN (SELECT school_id FROM users WHERE id = NEW.guardian_id)
+          != (SELECT school_id FROM users WHERE id = NEW.student_id)
+        THEN RAISE(ABORT, 'Multi-tenant school isolation violation: guardian and student belong to different schools.')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_assignments_tenant_isolation
+    BEFORE INSERT ON assignments
+    BEGIN
+      SELECT CASE
+        WHEN (SELECT school_id FROM classrooms WHERE id = NEW.classroom_id) != NEW.school_id
+        THEN RAISE(ABORT, 'Multi-tenant school isolation violation: assignment school does not match classroom school.')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_user_role_assignments_tenant_isolation
+    BEFORE INSERT ON user_role_assignments
+    BEGIN
+      SELECT CASE
+        WHEN (SELECT school_id FROM users WHERE id = NEW.user_id) != NEW.school_id
+          OR (SELECT org_id FROM users WHERE id = NEW.user_id) != NEW.org_id
+        THEN RAISE(ABORT, 'Multi-tenant school isolation violation: role assignment school/org does not match user tenant.')
+      END;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_user_role_assignments_tenant_isolation_upd
+    BEFORE UPDATE OF user_id, school_id, org_id ON user_role_assignments
+    BEGIN
+      SELECT CASE
+        WHEN (SELECT school_id FROM users WHERE id = NEW.user_id) != NEW.school_id
+          OR (SELECT org_id FROM users WHERE id = NEW.user_id) != NEW.org_id
+        THEN RAISE(ABORT, 'Multi-tenant school isolation violation: updated role assignment does not match user tenant.')
+      END;
+    END;
+  `);
+
+  // Seed system RBAC roles
+  const insRole = targetDb.prepare(
+    `INSERT OR IGNORE INTO rbac_roles (role_key, display_name, description, hierarchy_level, is_system)
+     VALUES (?, ?, ?, ?, 1)`
+  );
+  const roles: Array<[string, string, string, number]> = [
+    ['student', 'Student', 'Enrolled learner with access to personal dashboard, attendance, goals, Mira Reflecta, worlds, and privacy controls.', 10],
+    ['parent', 'Parent / Guardian', 'Verified guardian with read/consent visibility limited strictly to linked children in the same school.', 20],
+    ['teacher', 'Teacher / Educator', 'School faculty managing assigned classrooms, grading, BLE proximity sessions, and safeguarding reports within their school.', 30],
+    ['admin', 'School Administrator', 'School tenant governance, RBAC administration, API integration keys, acceptance testing, and tamper-evident audit oversight.', 40],
+  ];
+  for (const r of roles) insRole.run(...r);
+
+  // Seed granular RBAC permissions
+  const insPerm = targetDb.prepare(
+    `INSERT OR IGNORE INTO rbac_permissions (permission_key, resource, action, description)
+     VALUES (?, ?, ?, ?)`
+  );
+  const permissions: Array<[string, string, string, string]> = [
+    ['student:dashboard', 'student', 'dashboard', 'Access personal student dashboard, classes, and curriculum'],
+    ['student:attendance', 'student', 'attendance', 'Record daily or classroom proximity attendance check-ins'],
+    ['student:goals', 'student', 'goals', 'Create and track personal SMART goals and milestones'],
+    ['student:mira', 'student', 'mira', 'Converse with Mira Reflecta with private isolation'],
+    ['student:worlds', 'student', 'worlds', 'Customize digital bedroom, avatar, and virtual worlds'],
+    ['student:privacy', 'student', 'privacy', 'Export or delete own personal data and manage accessibility preferences'],
+    ['student:location_report', 'student', 'location_report', 'Report device GPS coordinates strictly when guardian consent is active'],
+    ['teacher:classrooms', 'teacher', 'classrooms', 'View and manage classrooms within own school'],
+    ['teacher:assignments', 'teacher', 'assignments', 'Create and publish classroom assignments'],
+    ['teacher:grading', 'teacher', 'grading', 'Grade and provide feedback on student submissions'],
+    ['teacher:proximity_attendance', 'teacher', 'proximity_attendance', 'Open classroom BLE proximity sessions and verify/correct attendance'],
+    ['teacher:devices', 'teacher', 'devices', 'Register, inspect, and revoke classroom BLE teacher devices'],
+    ['parent:linked_students', 'parent', 'linked_students', 'View schedules, attendance, and grades for verified linked children'],
+    ['parent:gps_visibility', 'parent', 'gps_visibility', 'View encrypted GPS status for consent-enabled linked children'],
+    ['parent:consent_manage', 'parent', 'consent_manage', 'Grant, revoke, and configure location sharing consent and safe zones'],
+    ['emergency:activate', 'emergency', 'activate', 'Activate child recovery emergency incident (also requires active safeguarding designation)'],
+    ['emergency:view_gps', 'emergency', 'view_gps', 'View time-limited emergency GPS lookup (also requires explicit safeguarding GPS designation + step-up)'],
+    ['emergency:manage_incidents', 'emergency', 'manage_incidents', 'Update emergency timeline, checklist, and resolution status within own school'],
+    ['admin:control_center', 'admin', 'control_center', 'Access Administrator Project Control Center and governance dashboards'],
+    ['admin:audit_read', 'admin', 'audit_read', 'Read school-scoped audit events and verify tamper-evident hash chains'],
+    ['admin:tests_run', 'admin', 'tests_run', 'Execute live acceptance and security verification test suites'],
+    ['rbac:manage', 'rbac', 'manage', 'View RBAC matrix and manage same-school user roles and activation status'],
+    ['tenant:manage', 'tenant', 'manage', 'View tenant isolation policy and provision new isolated school tenants'],
+    ['api_keys:manage', 'api_keys', 'manage', 'Issue and revoke scoped school API integration keys'],
+    ['tenant:api_read', 'tenant', 'api_read', 'Read school-partitioned directory and roster metadata via Integration API'],
+  ];
+  for (const p of permissions) insPerm.run(...p);
+
+  // Seed default role -> permission bindings (least-privilege; emergency:view_gps NOT granted automatically by role)
+  const insRolePerm = targetDb.prepare(
+    `INSERT OR IGNORE INTO rbac_role_permissions (role_key, permission_key) VALUES (?, ?)`
+  );
+  const matrix: Record<string, string[]> = {
+    student: [
+      'student:dashboard',
+      'student:attendance',
+      'student:goals',
+      'student:mira',
+      'student:worlds',
+      'student:privacy',
+      'student:location_report',
+    ],
+    parent: [
+      'parent:linked_students',
+      'parent:gps_visibility',
+      'parent:consent_manage',
+    ],
+    teacher: [
+      'teacher:classrooms',
+      'teacher:assignments',
+      'teacher:grading',
+      'teacher:proximity_attendance',
+      'teacher:devices',
+      'emergency:activate',
+      'emergency:manage_incidents',
+      'tenant:api_read',
+    ],
+    admin: [
+      'admin:control_center',
+      'admin:audit_read',
+      'admin:tests_run',
+      'rbac:manage',
+      'tenant:manage',
+      'api_keys:manage',
+      'tenant:api_read',
+      'teacher:classrooms',
+      'teacher:proximity_attendance',
+      'emergency:manage_incidents',
+    ],
+  };
+  for (const [roleKey, perms] of Object.entries(matrix)) {
+    for (const permKey of perms) {
+      insRolePerm.run(roleKey, permKey);
+    }
+  }
+
+  // Backfill tenant-scoped user_role_assignments for all existing users
+  const existingUsers = targetDb
+    .prepare('SELECT id, school_id, org_id, role, is_active FROM users')
+    .all() as Array<{ id: string; school_id: string; org_id: string; role: string; is_active: number }>;
+  const insUra = targetDb.prepare(
+    `INSERT OR IGNORE INTO user_role_assignments (id, user_id, school_id, org_id, role_key, granted_by, is_active, created_at)
+     VALUES (?, ?, ?, ?, ?, 'system-migration-v8', ?, ?)`
+  );
+  for (const u of existingUsers) {
+    insUra.run(`ura-${u.id}-${u.role}`, u.id, u.school_id, u.org_id, u.role, u.is_active ? 1 : 0, now);
+  }
+
+  // Seed multi-tenant school policies for all existing schools
+  const existingSchools = targetDb
+    .prepare('SELECT id, org_id, name FROM schools')
+    .all() as Array<{ id: string; org_id: string; name: string }>;
+  const insPolicy = targetDb.prepare(
+    `INSERT OR IGNORE INTO school_tenant_policies
+     (school_id, org_id, tenant_slug, join_code, allowed_email_domains_json, isolation_mode, api_access_enabled, session_ttl_hours, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'strict', 1, 12, ?)`
+  );
+  for (const s of existingSchools) {
+    if (s.id === 'school-horizon') {
+      insPolicy.run(s.id, s.org_id, 'horizon-crest', 'HORIZON-2026', JSON.stringify(['horizon.edu', 'example.edu']), now);
+    } else if (s.id === 'school-willow') {
+      insPolicy.run(s.id, s.org_id, 'willowbrook', 'WILLOW-2026', JSON.stringify(['willow.edu']), now);
+    } else {
+      const slugBase = s.id.replace(/^school-/, '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 32) || 'school';
+      const joinCode = `${slugBase.replace(/-/g, '').toUpperCase().slice(0, 10)}-2026`;
+      insPolicy.run(s.id, s.org_id, slugBase, joinCode, '[]', now);
+    }
+  }
+
+  const horizonExists = targetDb.prepare("SELECT 1 FROM schools WHERE id = 'school-horizon'").get();
+  if (horizonExists) {
+    targetDb.prepare(
+      `INSERT OR IGNORE INTO feature_inventory (id, feature_name, phase, status, completed_functionality, missing_functionality, backend_status, db_status, frontend_status, test_summary, known_defects, dependencies, evidence, updated_at)
+       VALUES ('feat-auth-rbac-tenants', 'Core Auth, DB-Backed RBAC & Multi-Tenant Isolation', 'Phase 13 — Auth, RBAC & Multi-Tenant Foundation', 'IMPLEMENTED', ?, ?, 'CONNECTED', ?, 'IMPLEMENTED', 'Awaiting test run', 'None recorded', 'None', 'Implemented in Migration v8 + auth_sessions + rbac_* + school_tenant_policies + school_api_keys + SQLite cross-tenant triggers.', ?)`
+    ).run(
+      'Persistent revocable auth sessions (logout, logout-all, refresh rotation), DB-backed RBAC roles & 25 granular permissions across Student/Teacher/Parent/Admin, SQLite cross-tenant isolation triggers, tenant join-code onboarding, spoofed tenant header blocking, and scoped SHA-256-hashed school API keys.',
+      'External OIDC/SAML district SSO requires school district IdP credentials.',
+      'SQLite auth_sessions, rbac_roles, rbac_permissions, rbac_role_permissions, user_role_assignments, school_tenant_policies, school_api_keys',
+      now
+    );
+  }
+
+  const hasMig8 = targetDb.prepare('SELECT 1 FROM schema_migrations WHERE version = 8').get();
+  if (!hasMig8) {
+    targetDb.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (8, ?, ?)').run(
+      'core_auth_sessions_rbac_and_multi_tenant_isolation',
+      now
+    );
+  }
+}
 
 export function runMigrations(): void {
   db.exec(`
@@ -1313,6 +1688,12 @@ export function runMigrations(): void {
       new Date().toISOString()
     );
   }
+
+  // Migration v7: Security hardening (key_version metadata, device revocation lineage, append-only SQLite triggers)
+  applyMigrationV7(db);
+
+  // Migration v8: Core Auth Sessions, DB-Backed RBAC, Multi-Tenant School Isolation & Scoped API Keys
+  applyMigrationV8(db);
 }
 
 export function logAudit(params: {
@@ -1961,5 +2342,58 @@ export function verifyDatabaseBackup(): { ok: boolean; verifiedTables?: number; 
   }
 }
 
+function ensureCoreArchitectureControlCenterRecord(): void {
+  const now = new Date().toISOString();
+  const exists = db.prepare("SELECT id FROM feature_inventory WHERE id = 'feat-core-architecture'").get();
+  if (!exists) {
+    db.prepare(
+      `INSERT INTO feature_inventory (
+        id, feature_name, phase, status, completed_functionality, missing_functionality,
+        backend_status, db_status, frontend_status, test_summary, known_defects,
+        dependencies, evidence, updated_at
+      ) VALUES (
+        'feat-core-architecture',
+        'Core Project Architecture & Multi-Tenant API Foundation',
+        'Phase 1 — Core Architecture',
+        'IMPLEMENTED',
+        ?,
+        ?,
+        'CONNECTED',
+        'SQLite v8 (users, schools, organizations, rbac_roles, rbac_permissions, rbac_role_permissions, user_role_assignments, auth_sessions, school_tenant_policies, school_api_keys + 7 cross-tenant isolation triggers)',
+        'IMPLEMENTED',
+        'Awaiting Acceptance Test Suite verification (ACC-59..ACC-62)',
+        'None recorded',
+        ?,
+        ?,
+        ?
+      )`
+    ).run(
+      'Initialized full-stack Express + Vite + TypeScript architecture, foundational normalized schema (users, schools, organizations, roles, permissions, role assignments, revocable sessions, tenant policies, scoped API keys), strict per-school tenant isolation (middleware + 7 SQLite triggers), and modular backend API routers.',
+      'None in application code; production school rollout requires deployment secrets, external SIS/SSO credentials if enabled, legal review, and owner release approval.',
+      'Production secrets (SESSION_SECRET, LOCATION_ENCRYPTION_KEY), external school IdP/SIS credentials, and owner approval gate.',
+      'Seeded in Project Control Center; run Acceptance Test Suite to verify end-to-end.',
+      now
+    );
+
+    const hasLog = db
+      .prepare("SELECT id FROM dev_activity_log WHERE reference_id = 'feat-core-architecture' LIMIT 1")
+      .get();
+    if (!hasLog) {
+      logDevActivity(
+        'ARCHITECTURE_INITIALIZED',
+        'Core project architecture, multi-tenant school-isolated database schema (users, schools, roles, authorization tables), and Express backend API structure documented in Project Control Center as IN PROGRESS.',
+        'system',
+        'feat-core-architecture'
+      );
+    }
+  }
+}
+
 runMigrations();
+const hadOrgBeforeSeed = Boolean(db.prepare('SELECT 1 FROM organizations LIMIT 1').get());
 seedInitialData();
+if (!hadOrgBeforeSeed) {
+  // Run idempotent post-seed v2..v8 baseline records on brand-new databases
+  runMigrations();
+}
+ensureCoreArchitectureControlCenterRecord();

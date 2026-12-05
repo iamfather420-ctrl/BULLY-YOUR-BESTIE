@@ -7,10 +7,12 @@ import {
   decryptLocationPayload,
   encryptLocationPayload,
   hashProximityNonce,
+  LocationEncryptionConfigError,
   verifyTamperEvidentAuditChain,
 } from './safetySecurity.ts';
 import { getGpsSchemaSummary } from './gpsSchema.ts';
-import { getTeacherBleSpec } from './teacherBleService.ts';
+import { getTeacherBleSpec, verifySignedBleAttendanceProof } from './teacherBleService.ts';
+import { getUserEffectivePermissions, verifyVerifiedGuardianLink } from './rbac.ts';
 import { ACADEMY_LOCATIONS, FLAWS_OR_ERRORS, FIXES_OR_CORRECTIONS, BRANCHING_SCENARIOS } from '../shared/curriculum.ts';
 import type { AcceptanceTestResult } from '../shared/types.ts';
 
@@ -521,39 +523,105 @@ export function runFullAcceptanceTestSuite(actor: string): {
     };
   });
 
-  record('ACC-50', 'acceptance', 'Proximity Attendance', 'Teacher Proximity Attendance registers devices, enforces session uniqueness, and blocks replayed nonces.', 'teacher_devices, proximity_sessions, proximity_attendance (UNIQUE session/student), and proximity_nonces exist.', () => {
+  record('ACC-50', 'acceptance', 'Proximity Attendance', 'Teacher Proximity Attendance verifies signed packets, supports revocation, enforces session uniqueness, and blocks replayed nonces.', 'teacher_devices has revoked_at/replaced_by_device_id, forged BLE packet rejected, and SHA-256 nonce hashing works.', () => {
     const dev = db.prepare("SELECT id FROM teacher_devices WHERE teacher_id = 'teacher-brooks' AND is_active = 1").get() as { id: string } | undefined;
+    const devCols = db.prepare('PRAGMA table_info(teacher_devices)').all() as Array<{ name: string }>;
     const nonceCols = db.prepare('PRAGMA table_info(proximity_nonces)').all() as Array<{ name: string }>;
     const h1 = hashProximityNonce('s1', 'st1', 'nonce-abc');
     const h2 = hashProximityNonce('s1', 'st1', 'nonce-abc');
-    const ok = Boolean(dev) && nonceCols.some((c) => c.name === 'nonce_hash') && h1 === h2 && h1.length === 64;
+    const forgedCheck = verifySignedBleAttendanceProof({
+      sessionRow: {
+        id: 'psess-probe',
+        school_id: 'school-horizon',
+        classroom_id: 'class-math-5a',
+        teacher_device_id: dev?.id || 'tdev-missing',
+        room_code: 'M-204',
+        ble_service_uuid: '0000b1e0-0000-1000-8000-00805f9b34fb',
+        beacon_token: 'tok-probe',
+        rssi_threshold: -72,
+        expires_at: new Date(Date.now() + 60000).toISOString(),
+      },
+      studentId: 'student-maya',
+      schoolId: 'school-horizon',
+      nonce: 'nonce-probe',
+      signedPacket: {
+        protocolVersion: 'BYB-BLE-GATT-1.0',
+        serviceUuid: '0000b1e0-0000-1000-8000-00805f9b34fb',
+        sessionId: 'psess-probe',
+        schoolId: 'school-horizon',
+        classroomId: 'class-math-5a',
+        teacherDeviceId: dev?.id || 'tdev-missing',
+        roomCode: 'M-204',
+        beaconToken: 'tok-probe',
+        issuedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60000).toISOString(),
+        signature: '0'.repeat(64),
+      },
+      rssiDbm: -60,
+    });
+    const ok =
+      Boolean(dev) &&
+      devCols.some((c) => c.name === 'revoked_at') &&
+      nonceCols.some((c) => c.name === 'nonce_hash') &&
+      h1 === h2 &&
+      h1.length === 64 &&
+      !forgedCheck.ok;
     return {
       status: ok ? 'PASS' : 'FAIL',
-      actual: `Registered teacher device=${dev?.id}; deterministic SHA-256 nonce hash verified.`,
-      evidence: 'SQLite teacher_devices & proximity_nonces.',
+      actual: `Registered teacher device=${dev?.id}; forged packet rejected=${!forgedCheck.ok}; deterministic SHA-256 nonce hash verified.`,
+      evidence: 'SQLite teacher_devices + teacherBleService.verifySignedBleAttendanceProof().',
     };
   });
 
-  record('ACC-51', 'acceptance', 'Parent GPS', 'Parent GPS Visibility encrypts device coordinates with AES-256-GCM at rest and classifies freshness honestly.', 'AES-256-GCM round-trip succeeds, default sharing is OFF, and freshness distinguishes CURRENT vs LAST_KNOWN vs STALE vs UNAVAILABLE.', () => {
-    const sample = { latitude: 37.422, longitude: -122.084 };
-    const enc = encryptLocationPayload(sample);
-    const dec = decryptLocationPayload(enc.encryptedPayload, enc.iv, enc.authTag);
-    const cur = classifyLocationFreshness(new Date().toISOString()).status;
-    const stale = classifyLocationFreshness(new Date(Date.now() - 90 * 60000).toISOString()).status;
-    const unavail = classifyLocationFreshness(null).status;
-    const ok =
-      Boolean(dec) &&
-      dec?.latitude === sample.latitude &&
-      dec?.longitude === sample.longitude &&
-      !enc.encryptedPayload.includes('37.422') &&
-      cur === 'CURRENT' &&
-      stale === 'STALE' &&
-      unavail === 'UNAVAILABLE';
-    return {
-      status: ok ? 'PASS' : 'FAIL',
-      actual: `AES-256-GCM verified (ciphertext opaque); freshness=${cur}/${stale}/${unavail}.`,
-      evidence: 'safetySecurity.ts encryption & freshness unit verification.',
-    };
+  record('ACC-51', 'acceptance', 'Parent GPS', 'Parent GPS Visibility fails closed without valid key, encrypts coordinates with AES-256-GCM + key version, and classifies freshness honestly.', 'Missing key throws LocationEncryptionConfigError; valid 32-byte key encrypts/decrypts and supports key rotation.', () => {
+    const prevKey = process.env.LOCATION_ENCRYPTION_KEY;
+    const prevPrevKeys = process.env.LOCATION_ENCRYPTION_PREVIOUS_KEYS;
+    try {
+      delete process.env.LOCATION_ENCRYPTION_KEY;
+      delete process.env.LOCATION_ENCRYPTION_PREVIOUS_KEYS;
+      let failedClosed = false;
+      try {
+        encryptLocationPayload({ latitude: 37.422, longitude: -122.084 });
+      } catch (e) {
+        failedClosed = e instanceof LocationEncryptionConfigError;
+      }
+
+      const keyV1 = crypto.randomBytes(32).toString('hex');
+      const keyV2 = crypto.randomBytes(32).toString('hex');
+      process.env.LOCATION_ENCRYPTION_KEY = `k1:${keyV1}`;
+      const sample = { latitude: 37.422, longitude: -122.084 };
+      const enc = encryptLocationPayload(sample);
+      const dec1 = decryptLocationPayload(enc.encryptedPayload, enc.iv, enc.authTag, enc.keyVersion);
+
+      // Simulate key rotation to k2 while retaining k1 in PREVIOUS_KEYS
+      process.env.LOCATION_ENCRYPTION_KEY = `k2:${keyV2}`;
+      process.env.LOCATION_ENCRYPTION_PREVIOUS_KEYS = `k1:${keyV1}`;
+      const decAfterRotate = decryptLocationPayload(enc.encryptedPayload, enc.iv, enc.authTag, enc.keyVersion);
+
+      const cur = classifyLocationFreshness(new Date().toISOString()).status;
+      const stale = classifyLocationFreshness(new Date(Date.now() - 90 * 60000).toISOString()).status;
+      const unavail = classifyLocationFreshness(null).status;
+      const ok =
+        failedClosed &&
+        enc.keyVersion === 'k1' &&
+        Boolean(dec1 && decAfterRotate) &&
+        dec1?.latitude === sample.latitude &&
+        decAfterRotate?.longitude === sample.longitude &&
+        !enc.encryptedPayload.includes('37.422') &&
+        cur === 'CURRENT' &&
+        stale === 'STALE' &&
+        unavail === 'UNAVAILABLE';
+      return {
+        status: ok ? 'PASS' : 'FAIL',
+        actual: `Fail-closed unset key=${failedClosed}; AES-256-GCM key-versioned roundtrip & rotation verified; freshness=${cur}/${stale}/${unavail}.`,
+        evidence: 'safetySecurity.ts fail-closed key lifecycle + rotation unit check.',
+      };
+    } finally {
+      if (prevKey === undefined) delete process.env.LOCATION_ENCRYPTION_KEY;
+      else process.env.LOCATION_ENCRYPTION_KEY = prevKey;
+      if (prevPrevKeys === undefined) delete process.env.LOCATION_ENCRYPTION_PREVIOUS_KEYS;
+      else process.env.LOCATION_ENCRYPTION_PREVIOUS_KEYS = prevPrevKeys;
+    }
   });
 
   record('ACC-52', 'acceptance', 'Parent GPS', 'Zero fabricated child GPS coordinates exist in seed data and unlinked guardians are blocked.', 'device_location_records has no pre-seeded fake coordinates; guardian_location_settings starts disabled.', () => {
@@ -568,17 +636,17 @@ export function runFullAcceptanceTestSuite(actor: string): {
     };
   });
 
-  record('ACC-53', 'acceptance', 'Emergency Recovery', 'Emergency GPS access is fail-closed: admin or teacher roles alone do NOT grant emergency GPS lookup.', 'safeguarding_designations requires explicit can_view_emergency_gps=1; seeded teacher-brooks has can_view_emergency_gps=0 and admin-owner is not auto-granted.', () => {
+  record('ACC-53', 'acceptance', 'Emergency Recovery', 'Emergency activation and GPS access are fail-closed: admin or teacher roles alone do NOT grant emergency authority.', 'safeguarding_designations requires explicit active can_activate_emergency=1 and separate can_view_emergency_gps=1.', () => {
     const brooks = db
       .prepare("SELECT can_activate_emergency, can_view_emergency_gps FROM safeguarding_designations WHERE user_id = 'teacher-brooks'")
       .get() as { can_activate_emergency: number; can_view_emergency_gps: number } | undefined;
     const adminAuto = db
-      .prepare("SELECT can_view_emergency_gps FROM safeguarding_designations WHERE user_id = 'admin-owner' AND active = 1")
-      .get() as { can_view_emergency_gps: number } | undefined;
+      .prepare("SELECT can_activate_emergency, can_view_emergency_gps FROM safeguarding_designations WHERE user_id = 'admin-owner' AND active = 1")
+      .get() as { can_activate_emergency: number; can_view_emergency_gps: number } | undefined;
     const ok = Boolean(brooks && brooks.can_activate_emergency === 1 && brooks.can_view_emergency_gps === 0);
     return {
       status: ok ? 'PASS' : 'FAIL',
-      actual: `teacher-brooks activate=${brooks?.can_activate_emergency}, gps=${brooks?.can_view_emergency_gps}; admin explicit designation=${Boolean(adminAuto?.can_view_emergency_gps)}.`,
+      actual: `teacher-brooks activate=${brooks?.can_activate_emergency}, gps=${brooks?.can_view_emergency_gps}; admin explicit activate=${Boolean(adminAuto?.can_activate_emergency)}, gps=${Boolean(adminAuto?.can_view_emergency_gps)}.`,
       evidence: 'SQLite safeguarding_designations least-privilege check.',
     };
   });
@@ -615,13 +683,21 @@ export function runFullAcceptanceTestSuite(actor: string): {
     };
   });
 
-  record('ACC-57', 'acceptance', 'GPS Schema v6', 'GPS Schema v6 tables (child_devices, location_consent_ledger, guardian_safe_zones) and encryption policy are initialized.', 'getGpsSchemaSummary() reports schemaVersion 6, AES-256-GCM, and 6 GPS/safeguarding tables.', () => {
+  record('ACC-57', 'acceptance', 'GPS Schema v7', 'GPS Schema v7 tables, key_version metadata, and SQLite append-only triggers on consent/audit tables are initialized.', 'getGpsSchemaSummary() reports schemaVersion 7 and all 4 append-only triggers exist in sqlite_master.', () => {
     const summary = getGpsSchemaSummary('school-horizon');
-    const ok = summary.schemaVersion === 6 && summary.encryptionAlgorithm === 'AES-256-GCM' && summary.tables.length === 6 && summary.zeroFakeCoordinatesEnforced;
+    const triggers = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ('trg_location_consent_ledger_no_update','trg_location_consent_ledger_no_delete','trg_tamper_evident_audit_no_update','trg_tamper_evident_audit_no_delete')")
+      .all() as Array<{ name: string }>;
+    const ok =
+      summary.schemaVersion === 7 &&
+      summary.encryptionAlgorithm === 'AES-256-GCM' &&
+      summary.tables.length === 6 &&
+      summary.zeroFakeCoordinatesEnforced &&
+      triggers.length === 4;
     return {
       status: ok ? 'PASS' : 'FAIL',
-      actual: `GPS Schema v${summary.schemaVersion}, ${summary.tables.length} tables verified, zeroFakeCoordinatesEnforced=${summary.zeroFakeCoordinatesEnforced}.`,
-      evidence: 'SQLite Migration v6 + gpsSchema.ts live verification.',
+      actual: `GPS Schema v${summary.schemaVersion}, ${summary.tables.length} tables, ${triggers.length}/4 append-only triggers verified.`,
+      evidence: 'SQLite Migration v7 + sqlite_master triggers + gpsSchema.ts live verification.',
     };
   });
 
@@ -632,6 +708,100 @@ export function runFullAcceptanceTestSuite(actor: string): {
       status: ok ? 'PASS' : 'FAIL',
       actual: `emergency_checklist_items columns: ${cols.map((c) => c.name).join(', ')}.`,
       evidence: 'SQLite PRAGMA table_info(emergency_checklist_items).',
+    };
+  });
+
+  record('ACC-59', 'acceptance', 'RBAC & Sessions', 'Migration v8 RBAC matrix, persistent auth_sessions, and scoped school_api_keys are initialized with least-privilege permissions across all 4 roles.', '4 RBAC roles, 25 permissions, active user_role_assignments, and distinct least-privilege sets for student/teacher/parent/admin.', () => {
+    const rolesCount = (db.prepare('SELECT COUNT(*) as c FROM rbac_roles').get() as { c: number }).c;
+    const permsCount = (db.prepare('SELECT COUNT(*) as c FROM rbac_permissions').get() as { c: number }).c;
+    const studentPerms = getUserEffectivePermissions('student-maya', 'school-horizon', 'student');
+    const teacherPerms = getUserEffectivePermissions('teacher-brooks', 'school-horizon', 'teacher');
+    const parentPerms = getUserEffectivePermissions('parent-david', 'school-horizon', 'parent');
+    const adminPerms = getUserEffectivePermissions('admin-owner', 'school-horizon', 'admin');
+    const ok =
+      rolesCount === 4 &&
+      permsCount >= 25 &&
+      studentPerms.includes('student:mira') &&
+      !studentPerms.includes('rbac:manage') &&
+      teacherPerms.includes('teacher:classrooms') &&
+      !teacherPerms.includes('student:mira') &&
+      !teacherPerms.includes('rbac:manage') &&
+      parentPerms.includes('parent:linked_students') &&
+      !parentPerms.includes('teacher:classrooms') &&
+      adminPerms.includes('rbac:manage') &&
+      adminPerms.includes('tenant:manage') &&
+      !adminPerms.includes('emergency:view_gps');
+    return {
+      status: ok ? 'PASS' : 'FAIL',
+      actual: `${rolesCount} roles, ${permsCount} permissions; student=${studentPerms.length}, teacher=${teacherPerms.length}, parent=${parentPerms.length}, admin=${adminPerms.length} effective permissions.`,
+      evidence: 'SQLite rbac_roles, rbac_permissions, rbac_role_permissions, user_role_assignments.',
+    };
+  });
+
+  record('ACC-60', 'acceptance', 'Privacy & Guardian Bounds', 'Teachers cannot access private student journals/Mira permissions, and parents are strictly restricted to verified same-school linked children.', 'verifyVerifiedGuardianLink allows David->Maya, blocks David->Leo (unrelated same-school) and David->Sam (cross-school); teacher lacks student:mira.', () => {
+    const teacherPerms = getUserEffectivePermissions('teacher-brooks', 'school-horizon', 'teacher');
+    const allowMaya = verifyVerifiedGuardianLink('parent-david', 'school-horizon', 'student-maya');
+    const blockLeo = verifyVerifiedGuardianLink('parent-david', 'school-horizon', 'student-leo');
+    const blockSam = verifyVerifiedGuardianLink('parent-david', 'school-horizon', 'student-sam');
+    const ok = !teacherPerms.includes('student:mira') && allowMaya.ok && !blockLeo.ok && !blockSam.ok;
+    return {
+      status: ok ? 'PASS' : 'FAIL',
+      actual: `David->Maya=${allowMaya.ok}, David->Leo=${blockLeo.ok}, David->Sam=${blockSam.ok}, teacherPrivateJournalPerm=${teacherPerms.includes('student:mira')}.`,
+      evidence: 'Live rbac.ts verifyVerifiedGuardianLink + permission matrix verification.',
+    };
+  });
+
+  record('ACC-61', 'acceptance', 'Multi-Tenant Isolation', 'SQLite cross-tenant isolation triggers and school_tenant_policies strictly partition school organizations at the database layer.', 'All 7 tenant-isolation triggers exist and cross-school enrollment insert is aborted by SQLite.', () => {
+    const triggers = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%tenant_isolation%'")
+      .all() as Array<{ name: string }>;
+    const policies = (db.prepare('SELECT COUNT(*) as c FROM school_tenant_policies').get() as { c: number }).c;
+    let crossSchoolBlocked = false;
+    try {
+      db.prepare('INSERT INTO enrollments (id, classroom_id, student_id, enrolled_at) VALUES (?, ?, ?, ?)').run(
+        `enr-probe-${crypto.randomUUID().slice(0, 6)}`,
+        'class-math-5a',
+        'student-sam',
+        new Date().toISOString()
+      );
+    } catch (err) {
+      crossSchoolBlocked = /Multi-tenant school isolation violation/i.test(err instanceof Error ? err.message : String(err));
+    }
+    const ok = triggers.length === 7 && policies >= 2 && crossSchoolBlocked;
+    return {
+      status: ok ? 'PASS' : 'FAIL',
+      actual: `${triggers.length}/7 cross-tenant SQLite triggers active, ${policies} school policies, cross-school enrollment blocked=${crossSchoolBlocked}.`,
+      evidence: 'SQLite Migration v8 triggers + live cross-tenant constraint probe.',
+    };
+  });
+
+  record('ACC-62', 'acceptance', 'Core Architecture', 'Core project architecture includes all foundational users, schools, organizations, roles, and authorization tables with schema migrations v1..v8.', 'All 10 foundational tables exist, roles/permissions/schools/users are populated, and migrations v1..v8 are applied.', () => {
+    const requiredTables = [
+      'organizations',
+      'schools',
+      'school_tenant_policies',
+      'users',
+      'rbac_roles',
+      'rbac_permissions',
+      'rbac_role_permissions',
+      'user_role_assignments',
+      'auth_sessions',
+      'school_api_keys',
+    ];
+    const existing = new Set(
+      (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name)
+    );
+    const missing = requiredTables.filter((t) => !existing.has(t));
+    const maxMigration = (db.prepare('SELECT MAX(version) as v FROM schema_migrations').get() as { v: number }).v || 0;
+    const roleCount = (db.prepare('SELECT COUNT(*) as c FROM rbac_roles').get() as { c: number }).c;
+    const permCount = (db.prepare('SELECT COUNT(*) as c FROM rbac_permissions').get() as { c: number }).c;
+    const schoolCount = (db.prepare('SELECT COUNT(*) as c FROM schools').get() as { c: number }).c;
+    const userCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+    const ok = missing.length === 0 && maxMigration >= 8 && roleCount >= 4 && permCount >= 25 && schoolCount >= 2 && userCount >= 6;
+    return {
+      status: ok ? 'PASS' : 'FAIL',
+      actual: `Found ${requiredTables.length - missing.length}/${requiredTables.length} foundational tables, migration v${maxMigration}, ${roleCount} roles, ${permCount} permissions, ${schoolCount} schools, ${userCount} users.`,
+      evidence: 'SQLite schema_migrations + live table & seed verification.',
     };
   });
 
@@ -777,6 +947,8 @@ export function runFullAcceptanceTestSuite(actor: string): {
     'feat-proximity-attendance': ['ACC-50', 'ACC-55', 'ACC-56'],
     'feat-parent-gps': ['ACC-51', 'ACC-52', 'ACC-55', 'ACC-57'],
     'feat-emergency-recovery': ['ACC-53', 'ACC-54', 'ACC-55', 'ACC-58'],
+    'feat-core-architecture': ['ACC-59', 'ACC-60', 'ACC-61', 'ACC-62'],
+    'feat-auth-rbac-tenants': ['ACC-59', 'ACC-60', 'ACC-61'],
   };
 
   const updFeat = db.prepare(

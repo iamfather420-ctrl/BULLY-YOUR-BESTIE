@@ -834,13 +834,17 @@ export const AgendaAndTimetableView: React.FC<{
   };
 
   const handleDelete = async (id: string) => {
-    await apiFetch(`/api/student/timetable/${id}`, { method: 'DELETE' });
-    if (editingId === id) {
-      resetForm();
-      setShowAdd(false);
+    try {
+      await apiFetch(`/api/student/timetable/${id}`, { method: 'DELETE' });
+      if (editingId === id) {
+        resetForm();
+        setShowAdd(false);
+      }
+      setMsg('Removed period from your agenda.');
+      onRefresh?.();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Unable to remove period from agenda.');
     }
-    setMsg('Removed period from your agenda.');
-    onRefresh?.();
   };
 
   return (
@@ -1526,8 +1530,12 @@ export const NotificationsAndMessagesView: React.FC<{
   }, []);
 
   const markRead = async (id: string) => {
-    await apiFetch(`/api/notifications/${id}/read`, { method: 'POST' });
-    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: true } : n)));
+    try {
+      await apiFetch(`/api/notifications/${id}/read`, { method: 'POST' });
+      setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: true } : n)));
+    } catch (err) {
+      setFeedbackMsg(err instanceof Error ? err.message : 'Unable to mark notification as read.');
+    }
   };
 
   const sendMessage = async (e: React.FormEvent) => {

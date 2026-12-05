@@ -338,48 +338,64 @@ export const LearningJourneyView: React.FC<{ onRefreshDashboard: () => void }> =
 
   const savePreference = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/mira/preferences', {
-      method: 'PUT',
-      body: JSON.stringify({
-        subject: newSubject,
-        preferredFormat: newFormat,
-        readingLevel: newReading,
-        pacing: newPacing,
-        ttsEnabled: newFormat === 'audio',
-      }),
-    });
-    setSavedNotice(`Saved ${newSubject} learning preference.`);
-    load();
+    try {
+      await apiFetch('/api/mira/preferences', {
+        method: 'PUT',
+        body: JSON.stringify({
+          subject: newSubject,
+          preferredFormat: newFormat,
+          readingLevel: newReading,
+          pacing: newPacing,
+          ttsEnabled: newFormat === 'audio',
+        }),
+      });
+      setSavedNotice(`Saved ${newSubject} learning preference.`);
+      load();
+    } catch (err) {
+      setSavedNotice(err instanceof Error ? err.message : 'Unable to save learning preference.');
+    }
   };
 
   const addMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!memSummary.trim()) return;
-    await apiFetch('/api/mira/memory', {
-      method: 'POST',
-      body: JSON.stringify({
-        category: 'helpful_method',
-        summary: memSummary,
-        helpfulMethod: memMethod || 'Guided step-by-step practice',
-        consentGranted: true,
-      }),
-    });
-    setMemSummary('');
-    setMemMethod('');
-    setSavedNotice('Added authorized learning memory.');
-    load();
+    try {
+      await apiFetch('/api/mira/memory', {
+        method: 'POST',
+        body: JSON.stringify({
+          category: 'helpful_method',
+          summary: memSummary,
+          helpfulMethod: memMethod || 'Guided step-by-step practice',
+          consentGranted: true,
+        }),
+      });
+      setMemSummary('');
+      setMemMethod('');
+      setSavedNotice('Added authorized learning memory.');
+      load();
+    } catch (err) {
+      setSavedNotice(err instanceof Error ? err.message : 'Unable to add learning memory.');
+    }
   };
 
   const deleteMemory = async (id: string) => {
-    await apiFetch(`/api/mira/memory/${id}`, { method: 'DELETE' });
-    setMemories((prev) => prev.filter((m) => m.id !== id));
+    try {
+      await apiFetch(`/api/mira/memory/${id}`, { method: 'DELETE' });
+      setMemories((prev) => prev.filter((m) => m.id !== id));
+    } catch (err) {
+      setSavedNotice(err instanceof Error ? err.message : 'Unable to remove learning memory.');
+    }
   };
 
   const saveAvatar = async () => {
     if (!avatar) return;
-    await apiFetch('/api/avatar', { method: 'PUT', body: JSON.stringify(avatar) });
-    setSavedNotice('Saved avatar & Mira Reflecta customization to database.');
-    onRefreshDashboard();
+    try {
+      await apiFetch('/api/avatar', { method: 'PUT', body: JSON.stringify(avatar) });
+      setSavedNotice('Saved avatar & Mira Reflecta customization to database.');
+      onRefreshDashboard();
+    } catch (err) {
+      setSavedNotice(err instanceof Error ? err.message : 'Unable to save avatar customization.');
+    }
   };
 
   return (

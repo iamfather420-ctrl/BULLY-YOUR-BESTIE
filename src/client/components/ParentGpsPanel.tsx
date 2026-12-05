@@ -164,11 +164,24 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
       </div>
 
       {schemaSummary && (
-        <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
-          <span>GPS Schema v{schemaSummary.schemaVersion} ({schemaSummary.tables.length} tables)</span>
-          <span>At-Rest Cipher: {schemaSummary.encryptionAlgorithm}</span>
-          <span>Default Retention: {schemaSummary.defaultRetentionHours}h</span>
-          <span>Zero Fake Coordinates: ENFORCED</span>
+        <div className="space-y-2">
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
+            <span>GPS Schema v{schemaSummary.schemaVersion} ({schemaSummary.tables.length} tables)</span>
+            <span>At-Rest Cipher: {schemaSummary.encryptionAlgorithm}</span>
+            <span>
+              Encryption Key: {schemaSummary.encryptionConfigured ? `ACTIVE (${schemaSummary.activeKeyVersion || 'v1'})` : `${schemaSummary.encryptionKeySource.toUpperCase()} (FAIL-CLOSED)`}
+            </span>
+            <span>Default Retention: {schemaSummary.defaultRetentionHours}h</span>
+            <span>Zero Fake Coordinates: ENFORCED</span>
+          </div>
+          {!schemaSummary.encryptionConfigured && (
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800 text-xs text-amber-950 dark:text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <span>
+                Fail-Closed Encryption Notice: Server GPS coordinate storage and decryption are disabled until a valid 32-byte <code className="font-mono">LOCATION_ENCRYPTION_KEY</code> is configured. No ephemeral fallback keys are ever generated.
+              </span>
+            </div>
+          )}
         </div>
       )}
 
@@ -278,21 +291,38 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
               </div>
               <div className="lg:col-span-5 flex flex-wrap gap-2">
                 {ch.settings.locationSharingEnabled ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateLocationSetting(
-                        ch.studentId,
-                        false,
-                        retHours,
-                        ch.settings.notifyOnEmergency,
-                        ch.settings.notifyOnAttendance
-                      )
-                    }
-                    className="px-3.5 py-2 rounded-lg bg-slate-800 dark:bg-slate-700 text-white text-xs font-semibold min-h-[40px]"
-                  >
-                    Turn GPS Sharing OFF
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateLocationSetting(
+                          ch.studentId,
+                          true,
+                          retHours,
+                          ch.settings.notifyOnEmergency,
+                          ch.settings.notifyOnAttendance
+                        )
+                      }
+                      className="px-3.5 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold min-h-[40px]"
+                    >
+                      Save Retention Policy
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateLocationSetting(
+                          ch.studentId,
+                          false,
+                          retHours,
+                          ch.settings.notifyOnEmergency,
+                          ch.settings.notifyOnAttendance
+                        )
+                      }
+                      className="px-3.5 py-2 rounded-lg bg-slate-800 dark:bg-slate-700 text-white text-xs font-semibold min-h-[40px]"
+                    >
+                      Turn GPS Sharing OFF
+                    </button>
+                  </>
                 ) : (
                   <button
                     type="button"
@@ -391,9 +421,13 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/location/parent/safe-zones/${z.id}`, { method: 'DELETE' });
-                            setMsg(`Removed private safe zone "${z.zoneName}".`);
-                            await loadChildrenGps();
+                            try {
+                              await apiFetch(`/api/location/parent/safe-zones/${z.id}`, { method: 'DELETE' });
+                              setMsg(`Removed private safe zone "${z.zoneName}".`);
+                              await loadChildrenGps();
+                            } catch (e2) {
+                              setErr(e2 instanceof Error ? e2.message : 'Unable to remove safe zone.');
+                            }
                           }}
                           className="text-[11px] text-rose-600 hover:underline font-semibold"
                         >

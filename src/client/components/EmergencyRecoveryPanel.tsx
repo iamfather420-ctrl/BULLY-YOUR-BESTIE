@@ -273,9 +273,15 @@ export const EmergencyRecoveryPanel: React.FC<{
               placeholder="Document last observed context, time noticed missing, and immediate checks performed..."
               className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
             />
+            {myDesignation && !myDesignation.canActivateEmergency && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+                Fail-Closed Authorization: Your account does not hold an active <strong>can_activate_emergency</strong> safeguarding designation for this school. Having a teacher or admin role alone does not grant emergency activation authority.
+              </div>
+            )}
             <button
               type="submit"
-              className="w-full py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold min-h-[44px]"
+              disabled={Boolean(myDesignation && !myDesignation.canActivateEmergency)}
+              className="w-full py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 disabled:bg-slate-400 disabled:cursor-not-allowed text-white text-xs font-bold min-h-[44px]"
             >
               Activate Emergency Incident & Notify Safeguarding
             </button>
@@ -580,13 +586,17 @@ export const AdminSafeguardingGovernancePanel: React.FC<{ user: AuthUser }> = ({
     auditLogs: TamperEvidentAuditRecord[];
     auditChainVerification: { valid: boolean; totalRecords: number; brokenAtSeq: number | null };
     encryptionKeySource: string;
+    encryptionConfigured?: boolean;
+    activeKeyVersion?: string | null;
+    loadedKeyVersions?: string[];
   } | null>(null);
   const [schoolStudents, setSchoolStudents] = useState<Array<{ id: string; display_name: string; grade?: string }>>([]);
 
   // Designation form
   const [desUserId, setDesUserId] = useState('');
   const [desTitle, setDesTitle] = useState('Designated Safeguarding Lead');
-  const [desCanGps, setDesCanGps] = useState(true);
+  const [desCanActivate, setDesCanActivate] = useState(true);
+  const [desCanGps, setDesCanGps] = useState(false);
   const [desActive, setDesActive] = useState(true);
   const [stepUpPwd, setStepUpPwd] = useState('');
 
@@ -637,7 +647,7 @@ export const AdminSafeguardingGovernancePanel: React.FC<{ user: AuthUser }> = ({
         body: JSON.stringify({
           userId: desUserId,
           roleTitle: desTitle,
-          canActivateEmergency: true,
+          canActivateEmergency: desCanActivate,
           canViewEmergencyGps: desCanGps,
           active: desActive,
           confirmPassword: stepUpPwd,
@@ -725,6 +735,10 @@ export const AdminSafeguardingGovernancePanel: React.FC<{ user: AuthUser }> = ({
           </div>
           <div className="flex flex-wrap gap-3 text-xs">
             <label className="inline-flex items-center gap-1.5">
+              <input type="checkbox" checked={desCanActivate} onChange={(e) => setDesCanActivate(e.target.checked)} />
+              <span>Authorize Emergency Activation</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5">
               <input type="checkbox" checked={desCanGps} onChange={(e) => setDesCanGps(e.target.checked)} />
               <span>Authorize Emergency GPS Lookup (Active Incidents Only)</span>
             </label>
@@ -756,7 +770,7 @@ export const AdminSafeguardingGovernancePanel: React.FC<{ user: AuthUser }> = ({
                   <span className="font-semibold text-slate-900 dark:text-white">{d.userName}</span> · {d.roleTitle}
                 </span>
                 <span className="font-mono text-[11px]">
-                  {d.active ? 'ACTIVE' : 'REVOKED'} · GPS: {d.canViewEmergencyGps ? 'YES' : 'NO'}
+                  {d.active ? 'ACTIVE' : 'REVOKED'} · ACTIVATE: {d.canActivateEmergency ? 'YES' : 'NO'} · GPS: {d.canViewEmergencyGps ? 'YES' : 'NO'}
                 </span>
               </div>
             ))}
@@ -818,7 +832,11 @@ export const AdminSafeguardingGovernancePanel: React.FC<{ user: AuthUser }> = ({
             </div>
           </div>
           <div className="text-[11px] text-slate-500 font-mono">
-            Location Encryption Key Source: {gov.encryptionKeySource.toUpperCase()} (AES-256-GCM)
+            Location Encryption Key Status:{' '}
+            {gov.encryptionConfigured
+              ? `CONFIGURED (${gov.encryptionKeySource.toUpperCase()} · Active Key ${gov.activeKeyVersion || 'v1'})`
+              : `FAIL-CLOSED (${gov.encryptionKeySource.toUpperCase()} — set LOCATION_ENCRYPTION_KEY)`}{' '}
+            (AES-256-GCM)
           </div>
           <button
             type="submit"

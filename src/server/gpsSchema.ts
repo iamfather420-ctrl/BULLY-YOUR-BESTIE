@@ -3,7 +3,7 @@ import { db } from './db.ts';
 import {
   decryptLocationPayload,
   encryptLocationPayload,
-  getLocationEncryptionKeyInfo,
+  getLocationEncryptionStatus,
 } from './safetySecurity.ts';
 import type {
   ChildDeviceTelemetry,
@@ -183,9 +183,21 @@ export function createEncryptedSafeZone(params: {
   });
 
   db.prepare(
-    `INSERT INTO guardian_safe_zones (id, guardian_id, student_id, zone_name, encrypted_center, iv, auth_tag, radius_meters, alert_on_exit, is_active, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
-  ).run(id, params.guardianId, params.studentId, safeName, enc.encryptedPayload, enc.iv, enc.authTag, safeRadius, params.alertOnExit ? 1 : 0, now);
+    `INSERT INTO guardian_safe_zones (id, guardian_id, student_id, zone_name, encrypted_center, iv, auth_tag, key_version, radius_meters, alert_on_exit, is_active, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+  ).run(
+    id,
+    params.guardianId,
+    params.studentId,
+    safeName,
+    enc.encryptedPayload,
+    enc.iv,
+    enc.authTag,
+    enc.keyVersion,
+    safeRadius,
+    params.alertOnExit ? 1 : 0,
+    now
+  );
 
   return {
     id,
@@ -216,7 +228,7 @@ export function listGuardianSafeZones(
 
   const result: GuardianSafeZone[] = [];
   for (const r of rows) {
-    const dec = decryptLocationPayload(r.encrypted_center, r.iv, r.auth_tag);
+    const dec = decryptLocationPayload(r.encrypted_center, r.iv, r.auth_tag, r.key_version || 'v1');
     if (!dec) continue;
     let distanceMeters: number | null = null;
     let isChildInside: boolean | null = null;
@@ -254,12 +266,15 @@ export function getGpsSchemaSummary(schoolId: string): GpsSchemaSummary {
   const cfg = db.prepare('SELECT location_retention_hours FROM school_proximity_config WHERE school_id = ?').get(schoolId) as
     | { location_retention_hours: number }
     | undefined;
-  const encInfo = getLocationEncryptionKeyInfo();
+  const encStatus = getLocationEncryptionStatus();
 
   return {
-    schemaVersion: 6,
+    schemaVersion: 7,
     encryptionAlgorithm: 'AES-256-GCM',
-    encryptionKeySource: encInfo.source,
+    encryptionKeySource: encStatus.source,
+    encryptionConfigured: encStatus.configured,
+    activeKeyVersion: encStatus.activeKeyVersion,
+    loadedKeyVersions: encStatus.keyVersionsLoaded,
     defaultRetentionHours: Number(cfg?.location_retention_hours ?? 24),
     zeroFakeCoordinatesEnforced: true,
     tables: [

@@ -44,19 +44,23 @@ export const FlawsOrErrorsView: React.FC<{
 
   const saveReflection = async () => {
     if (!reflectionText.trim()) return;
-    await apiFetch('/api/personal-dev/reflection', {
-      method: 'POST',
-      body: JSON.stringify({
-        entryType: 'learn_one_do_one',
-        flawId: mod.id,
-        fixId: mod.relatedFixIds[0],
-        before: { whatHappened: mod.situationTitle, thinking: mod.title, feeling: 'Reflecting', availableChoices: mod.choices.map((c) => c.label).join(' | ') },
-        during: { decisionMade: chosen?.label || 'Reviewed module', influencedBy: 'Mira guidance', couldDoDifferently: '', fixApplied: linkedFixes[0]?.title || '' },
-        after: { outcome: 'Module reflection saved', learned: reflectionText.trim(), tryNextTime: mod.learnOneDoOneChallenge, whereToApply: 'School and home' },
-      }),
-    });
-    setReflectionText('');
-    setSavedMsg('Private reflection & Learn One. Do One. entry recorded to your Growth Journey.');
+    try {
+      await apiFetch('/api/personal-dev/reflection', {
+        method: 'POST',
+        body: JSON.stringify({
+          entryType: 'learn_one_do_one',
+          flawId: mod.id,
+          fixId: mod.relatedFixIds[0],
+          before: { whatHappened: mod.situationTitle, thinking: mod.title, feeling: 'Reflecting', availableChoices: mod.choices.map((c) => c.label).join(' | ') },
+          during: { decisionMade: chosen?.label || 'Reviewed module', influencedBy: 'Mira guidance', couldDoDifferently: '', fixApplied: linkedFixes[0]?.title || '' },
+          after: { outcome: 'Module reflection saved', learned: reflectionText.trim(), tryNextTime: mod.learnOneDoOneChallenge, whereToApply: 'School and home' },
+        }),
+      });
+      setReflectionText('');
+      setSavedMsg('Private reflection & Learn One. Do One. entry recorded to your Growth Journey.');
+    } catch (err) {
+      setSavedMsg(err instanceof Error ? err.message : 'Unable to save private reflection.');
+    }
   };
 
   return (
@@ -259,17 +263,21 @@ export const FixesOrCorrectionsView: React.FC<{
   const selectedPractice = mod.practiceOptions.find((o) => o.id === practiceChoice);
 
   const recordLearning = async () => {
-    await apiFetch('/api/personal-dev/decision', {
-      method: 'POST',
-      body: JSON.stringify({
-        scenarioId: `fix-${mod.id}`,
-        stepId: 'practice',
-        choiceId: practiceChoice || 'studied',
-        fixExplored: mod.id,
-        titleForGrowth: `Demonstrated ${mod.title} in interactive practice`,
-      }),
-    });
-    setRecordedMsg(`Recorded demonstrated learning for ${mod.title} in your Growth Journey.`);
+    try {
+      await apiFetch('/api/personal-dev/decision', {
+        method: 'POST',
+        body: JSON.stringify({
+          scenarioId: `fix-${mod.id}`,
+          stepId: 'practice',
+          choiceId: practiceChoice || 'studied',
+          fixExplored: mod.id,
+          titleForGrowth: `Demonstrated ${mod.title} in interactive practice`,
+        }),
+      });
+      setRecordedMsg(`Recorded demonstrated learning for ${mod.title} in your Growth Journey.`);
+    } catch (err) {
+      setRecordedMsg(err instanceof Error ? err.message : 'Unable to record demonstrated learning.');
+    }
   };
 
   return (
@@ -644,52 +652,64 @@ export const GrowthJourneyView: React.FC<{
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean);
-    await apiFetch('/api/student/smart-goals', {
-      method: 'POST',
-      body: JSON.stringify({
-        title: sgTitle.trim(),
-        category: sgCategory,
-        specificDetail: sgSpecific.trim(),
-        measurableMetric: sgMeasurable.trim(),
-        targetValue: Number(sgTargetValue) || 5,
-        unitLabel: sgUnitLabel.trim() || 'steps',
-        achievablePlan: sgAchievable.trim(),
-        relevantVision: sgRelevant.trim() || visionStatement,
-        targetDate: sgTargetDate,
-        linkedLoopId: sgLinkedLoop || null,
-        steps,
-      }),
-    });
-    setSgTitle('');
-    setSgSpecific('');
-    setSgMeasurable('');
-    setSgAchievable('');
-    setSgRelevant('');
-    setSgStepsText('');
-    setSgLinkedLoop('');
-    setShowGoalForm(false);
-    setSgNotice('SMART Goal created! Check off sub-steps or record progress to earn +50 XP & +15 Credits.');
-    await load();
-    onRefreshDashboard?.();
+    try {
+      await apiFetch('/api/student/smart-goals', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: sgTitle.trim(),
+          category: sgCategory,
+          specificDetail: sgSpecific.trim(),
+          measurableMetric: sgMeasurable.trim(),
+          targetValue: Number(sgTargetValue) || 5,
+          unitLabel: sgUnitLabel.trim() || 'steps',
+          achievablePlan: sgAchievable.trim(),
+          relevantVision: sgRelevant.trim() || visionStatement,
+          targetDate: sgTargetDate,
+          linkedLoopId: sgLinkedLoop || null,
+          steps,
+        }),
+      });
+      setSgTitle('');
+      setSgSpecific('');
+      setSgMeasurable('');
+      setSgAchievable('');
+      setSgRelevant('');
+      setSgStepsText('');
+      setSgLinkedLoop('');
+      setShowGoalForm(false);
+      setSgNotice('SMART Goal created! Check off sub-steps or record progress to earn +50 XP & +15 Credits.');
+      await load();
+      onRefreshDashboard?.();
+    } catch (err) {
+      setSgNotice(err instanceof Error ? err.message : 'Unable to create SMART Goal.');
+    }
   };
 
   const updateSmartGoal = async (id: string, body: Record<string, unknown>) => {
-    const res = await apiFetch<{ justCompleted?: boolean }>(`/api/student/smart-goals/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    });
-    if (res.justCompleted) {
-      setSgNotice('SMART Goal Completed! Earned +50 XP, +15 Creative Credits & a new Growth Milestone!');
+    try {
+      const res = await apiFetch<{ justCompleted?: boolean }>(`/api/student/smart-goals/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      });
+      if (res.justCompleted) {
+        setSgNotice('SMART Goal Completed! Earned +50 XP, +15 Creative Credits & a new Growth Milestone!');
+      }
+      await load();
+      onRefreshDashboard?.();
+    } catch (err) {
+      setSgNotice(err instanceof Error ? err.message : 'Unable to update SMART Goal.');
     }
-    await load();
-    onRefreshDashboard?.();
   };
 
   const deleteSmartGoal = async (id: string) => {
-    await apiFetch(`/api/student/smart-goals/${id}`, { method: 'DELETE' });
-    setSgNotice('SMART Goal removed.');
-    await load();
-    onRefreshDashboard?.();
+    try {
+      await apiFetch(`/api/student/smart-goals/${id}`, { method: 'DELETE' });
+      setSgNotice('SMART Goal removed.');
+      await load();
+      onRefreshDashboard?.();
+    } catch (err) {
+      setSgNotice(err instanceof Error ? err.message : 'Unable to remove SMART Goal.');
+    }
   };
 
   const saveVision = async (e: React.FormEvent) => {
@@ -698,56 +718,72 @@ export const GrowthJourneyView: React.FC<{
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean);
-    await apiFetch('/api/student/vision', {
-      method: 'PUT',
-      body: JSON.stringify({ realSchoolName, visionStatement, targetGoals }),
-    });
-    setVisionSaved('Your real school, Personal Vision, and target goals are saved and synced to your 3D classrooms and Mira.');
-    load();
-    onRefreshDashboard?.();
+    try {
+      await apiFetch('/api/student/vision', {
+        method: 'PUT',
+        body: JSON.stringify({ realSchoolName, visionStatement, targetGoals }),
+      });
+      setVisionSaved('Your real school, Personal Vision, and target goals are saved and synced to your 3D classrooms and Mira.');
+      load();
+      onRefreshDashboard?.();
+    } catch (err) {
+      setVisionSaved(err instanceof Error ? err.message : 'Unable to save personal vision.');
+    }
   };
 
   const addLoop = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newLoopPattern.trim() || !newLoopAction.trim()) return;
-    await apiFetch('/api/student/loops', {
-      method: 'POST',
-      body: JSON.stringify({
-        loopPattern: newLoopPattern.trim(),
-        triggerNote: newLoopTrigger.trim(),
-        steeredAwayFrom: newLoopSteered.trim(),
-        visionAction: newLoopAction.trim(),
-      }),
-    });
-    setNewLoopPattern('');
-    setNewLoopTrigger('');
-    setNewLoopSteered('');
-    setNewLoopAction('');
-    setVisionSaved('Loop logged! Now you can spot it early and steer straight toward your vision.');
-    load();
-    onRefreshDashboard?.();
+    try {
+      await apiFetch('/api/student/loops', {
+        method: 'POST',
+        body: JSON.stringify({
+          loopPattern: newLoopPattern.trim(),
+          triggerNote: newLoopTrigger.trim(),
+          steeredAwayFrom: newLoopSteered.trim(),
+          visionAction: newLoopAction.trim(),
+        }),
+      });
+      setNewLoopPattern('');
+      setNewLoopTrigger('');
+      setNewLoopSteered('');
+      setNewLoopAction('');
+      setVisionSaved('Loop logged! Now you can spot it early and steer straight toward your vision.');
+      load();
+      onRefreshDashboard?.();
+    } catch (err) {
+      setVisionSaved(err instanceof Error ? err.message : 'Unable to log habit loop.');
+    }
   };
 
   const breakLoop = async (id: string) => {
-    await apiFetch(`/api/student/loops/${id}/break`, { method: 'PATCH' });
-    setVisionSaved('Loop broken! +10 Creative Credits and a new Growth Milestone recorded.');
-    load();
-    onRefreshDashboard?.();
+    try {
+      await apiFetch(`/api/student/loops/${id}/break`, { method: 'PATCH' });
+      setVisionSaved('Loop broken! +10 Creative Credits and a new Growth Milestone recorded.');
+      load();
+      onRefreshDashboard?.();
+    } catch (err) {
+      setVisionSaved(err instanceof Error ? err.message : 'Unable to mark loop broken.');
+    }
   };
 
   const submitReflection = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!before.whatHappened.trim() && !after.learned.trim()) return;
-    await apiFetch('/api/personal-dev/reflection', {
-      method: 'POST',
-      body: JSON.stringify({ entryType, before, during, after }),
-    });
-    setBefore({ whatHappened: '', thinking: '', feeling: '', availableChoices: '' });
-    setDuring({ decisionMade: '', influencedBy: '', couldDoDifferently: '', fixApplied: FIXES_OR_CORRECTIONS[0].title });
-    setAfter({ outcome: '', learned: '', tryNextTime: '', whereToApply: '' });
-    setSavedNotice('Private Before / During / After reflection saved. A tough day never erases your progress!');
-    load();
-    onRefreshDashboard?.();
+    try {
+      await apiFetch('/api/personal-dev/reflection', {
+        method: 'POST',
+        body: JSON.stringify({ entryType, before, during, after }),
+      });
+      setBefore({ whatHappened: '', thinking: '', feeling: '', availableChoices: '' });
+      setDuring({ decisionMade: '', influencedBy: '', couldDoDifferently: '', fixApplied: FIXES_OR_CORRECTIONS[0].title });
+      setAfter({ outcome: '', learned: '', tryNextTime: '', whereToApply: '' });
+      setSavedNotice('Private Before / During / After reflection saved. A tough day never erases your progress!');
+      load();
+      onRefreshDashboard?.();
+    } catch (err) {
+      setSavedNotice(err instanceof Error ? err.message : 'Unable to save private reflection.');
+    }
   };
 
   const brokenCount = loops.filter((l) => l.status === 'LOOP_BROKEN').length;

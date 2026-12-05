@@ -39,6 +39,7 @@ export const AuthGate: React.FC<{ onAuthenticated: (user: AuthUser) => void }> =
   const [role, setRole] = useState<'student' | 'teacher' | 'parent'>('student');
   const [grade, setGrade] = useState('Grade 6');
   const [realSchoolName, setRealSchoolName] = useState('');
+  const [schoolJoinCode, setSchoolJoinCode] = useState('');
   const [visionStatement, setVisionStatement] = useState('');
   const [initialAgenda, setInitialAgenda] = useState<DraftPeriod[]>(STARTER_AGENDA);
   const [guardianEmail, setGuardianEmail] = useState('dlin@family.local');
@@ -95,6 +96,7 @@ export const AuthGate: React.FC<{ onAuthenticated: (user: AuthUser) => void }> =
           role,
           grade,
           realSchoolName,
+          schoolJoinCode: schoolJoinCode.trim() || undefined,
           visionStatement,
           initialAgenda: role === 'student' ? initialAgenda : undefined,
           guardianEmail,
@@ -410,6 +412,18 @@ export const AuthGate: React.FC<{ onAuthenticated: (user: AuthUser) => void }> =
                       className="w-full px-3 py-2 rounded-xl border border-sky-400/30 bg-[#0D224F] text-white text-sm min-h-[44px]"
                     />
                   </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-sky-200 mb-1">
+                    School Tenant Join Code <span className="text-sky-300/70 font-normal">(optional — e.g., HORIZON-2026 or WILLOW-2026)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={schoolJoinCode}
+                    onChange={(e) => setSchoolJoinCode(e.target.value.toUpperCase())}
+                    placeholder="Leave blank for default Horizon Crest tenant, or enter your school code"
+                    className="w-full px-3 py-2 rounded-xl border border-sky-400/30 bg-[#0D224F] text-white placeholder:text-blue-300/60 font-mono text-sm min-h-[44px]"
+                  />
                 </div>
 
                 {role === 'student' && (

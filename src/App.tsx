@@ -203,6 +203,9 @@ export default function App() {
   };
 
   const handleSignOut = () => {
+    void apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {
+      // ignore network error on sign-out; local token is always cleared immediately
+    });
     setAuthToken(null);
     setUser(null);
     setDashboard(null);

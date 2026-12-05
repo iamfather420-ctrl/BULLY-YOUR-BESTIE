@@ -1,0 +1,42 @@
+name: Security & Regression Verification
+
+on:
+  push:
+    branches: ['main', 'master', 'security/**']
+  pull_request:
+    branches: ['main', 'master']
+
+jobs:
+  security-verification:
+    name: TypeScript Lint, Production Build & Security Integration Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck (lint)
+        run: npm run lint
+
+      - name: Production Vite build
+        run: npm run build
+
+      - name: Run real API & SQLite security integration tests
+        run: npm run test:security
+        env:
+          # Ephemeral per-run test key generated dynamically by CI (never committed)
+          CI_SECURITY_SUITE: 'true'
+
+      - name: Run Core Auth, RBAC & Multi-Tenant Isolation tests
+        run: npm run test:rbac
+        env:
+          CI_SECURITY_SUITE: 'true'
