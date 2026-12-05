@@ -19,7 +19,7 @@ export async function apiFetch<T = any>(
   if (memoryToken) {
     headers.Authorization = `Bearer ${memoryToken}`;
   }
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, { credentials: 'same-origin', ...options, headers });
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
     if (!res.ok) {

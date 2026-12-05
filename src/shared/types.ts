@@ -626,7 +626,7 @@ export interface SmartGoal {
 
 export interface CampusMapNode {
   id: string;
-  kind: 'agenda_room' | 'campus_zone';
+  kind: 'agenda_room' | 'campus_zone' | 'walkway_junction';
   periodNum?: number;
   title: string;
   locationName: string;
@@ -641,14 +641,58 @@ export interface CampusMapNode {
   checkedInToday: boolean;
   hasException: boolean;
   exceptionNote?: string | null;
+  isBlocked?: boolean;
+  blockReason?: string | null;
   isBreak?: boolean;
   category?: string;
+}
+
+export interface CampusMapEdge {
+  id: string;
+  from: string;
+  to: string;
+  walkwayName: string;
+  walkwayType: 'quad_path' | 'courtyard_ring' | 'colonnade' | 'wing_access';
+  distanceMeters: number;
+  accessible: boolean;
+  blocked: boolean;
+  blockReason?: string | null;
+}
+
+export interface CampusRouteStep {
+  stepNumber: number;
+  fromNodeId: string;
+  toNodeId: string;
+  edgeId: string;
+  walkwayName: string;
+  instruction: string;
+  distanceMeters: number;
+}
+
+export interface CampusRouteResult {
+  fromNodeId: string;
+  toNodeId: string;
+  fromTitle: string;
+  toTitle: string;
+  reachable: boolean;
+  pathNodeIds: string[];
+  pathEdgeIds: string[];
+  waypoints: Array<{ id: string; title: string; x: number; y: number }>;
+  steps: CampusRouteStep[];
+  totalDistanceMeters: number;
+  estimatedWalkSeconds: number;
+  detourActive: boolean;
+  unreachableReason?: string | null;
 }
 
 export interface CampusMapData {
   schoolName: string;
   today: string;
   nodes: CampusMapNode[];
+  edges: CampusMapEdge[];
+  blockedEdgeIds: string[];
+  blockedNodeIds: string[];
+  activeRoute: CampusRouteResult | null;
   currentPeriodId: string | null;
   nextPeriodId: string | null;
   checkedInCountToday: number;
@@ -758,6 +802,7 @@ export interface TeacherDevice {
   lastSeenAt?: string | null;
   revokedAt?: string | null;
   replacedByDeviceId?: string | null;
+  reenrollmentRequired?: boolean;
 }
 
 export interface ProximitySession {

@@ -1,8 +1,16 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import crypto from 'node:crypto';
 import { db } from './db.ts';
 
 const MIRA_MODEL = 'gemini-4-hydrogen';
+
+function sanitizeErrorText(raw: string): string {
+  // Strip any API key-like tokens or query parameters before storing in telemetry or returning to callers
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
+    .replace(/(api[_-]?key|key|token|authorization)=([^&\s]+)/gi, '$1=[REDACTED]')
+    .slice(0, 180);
+}
 
 function getGeminiClient(): GoogleGenAI | null {
   const key = process.env.GEMINI_API_KEY?.trim();
@@ -51,7 +59,7 @@ function recordMiraTelemetry(params: {
     params.latencyMs,
     params.safetyTriggered ? 1 : 0,
     params.memoryOp ?? null,
-    params.errorCode ?? null,
+    params.errorCode ? sanitizeErrorText(params.errorCode).slice(0, 120) : null,
     new Date().toISOString()
   );
 }
@@ -189,20 +197,28 @@ export async function generateMiraReply(params: {
 
   try {
     const systemInstruction = buildMiraSystemPrompt(params.context, params.mode ?? 'tutor');
-    const transcript = params.history
-      .slice(-8)
-      .map((m) => `${m.role === 'user' ? 'Student' : params.context.miraName}: ${m.content}`)
-      .join('\n');
-
-    const prompt = transcript
-      ? `Recent conversation:\n${transcript}\n\nStudent's new message: ${params.userMessage}`
-      : `Student's message: ${params.userMessage}`;
+    const structuredContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+    for (const msg of params.history.slice(-8)) {
+      const trimmed = String(msg.content || '').trim();
+      if (!trimmed) continue;
+      structuredContents.push({
+        role: msg.role === 'user' ? 'user' : 'model',
+        parts: [{ text: trimmed }],
+      });
+    }
+    structuredContents.push({
+      role: 'user',
+      parts: [{ text: params.userMessage }],
+    });
 
     const response = await client.models.generateContent({
       model: MIRA_MODEL,
-      contents: prompt,
+      contents: structuredContents,
       config: {
         systemInstruction,
+        thinkingConfig: {
+          thinkingLevel: ThinkingLevel.LOW,
+        },
       },
     });
 
@@ -242,20 +258,21 @@ export async function generateMiraReply(params: {
     };
   } catch (err) {
     const latencyMs = Date.now() - started;
-    const msg = err instanceof Error ? err.message : String(err);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = sanitizeErrorText(rawMsg);
     recordMiraTelemetry({
       schoolId: params.schoolId,
       endpoint: `/api/mira/${params.mode ?? 'chat'}`,
       status: 'error',
       latencyMs,
       safetyTriggered,
-      errorCode: msg.slice(0, 120),
+      errorCode: safeMsg.slice(0, 120),
     });
     return {
       ok: false,
       safetyGuidance: safetyTriggered,
       latencyMs,
-      error: `Mira Reflecta AI request failed: ${msg}. Please check your Gemini API key in Settings > Secrets.`,
+      error: `Mira Reflecta AI service could not complete this request right now (${safeMsg}). No simulated response was generated.`,
     };
   }
 }

@@ -175,19 +175,76 @@ export function revokeAllUserSessions(userId: string, reason = 'logout_all'): nu
   return Number(info.changes || 0);
 }
 
+export const SESSION_COOKIE_NAME = 'byb_session';
+
+export function setSessionCookie(res: Response, token: string, expiresAtIso?: string): void {
+  const maxAgeSec = expiresAtIso
+    ? Math.max(60, Math.floor((Date.parse(expiresAtIso) - Date.now()) / 1000))
+    : 60 * 60 * 12;
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (process.env.NODE_ENV === 'production') {
+    parts.push('Secure');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+export function clearSessionCookie(res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (process.env.NODE_ENV === 'production') {
+    parts.push('Secure');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function readSessionCookie(req: Request): string | null {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    if (name === SESSION_COOKIE_NAME) {
+      const val = part.slice(idx + 1).trim();
+      try {
+        return val ? decodeURIComponent(val) : null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
 /**
- * Verifies a Bearer token, validates live user status & tenant/role alignment in SQLite,
+ * Verifies a Bearer token or HttpOnly session cookie, validates live user status & tenant/role alignment in SQLite,
  * checks persistent session revocation (`auth_sessions`) when `jti` is present,
  * blocks spoofed tenant override headers (`X-School-Id` / `X-Tenant-Id`),
  * and populates `req.user` and `req.tenant` with DB-backed RBAC permissions.
  */
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
+  let token: string | null = null;
+  if (header && header.startsWith('Bearer ')) {
+    token = header.slice('Bearer '.length).trim();
+  } else {
+    token = readSessionCookie(req);
+  }
+  if (!token) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
     return;
   }
-  const token = header.slice('Bearer '.length).trim();
   const payload = verifySessionToken(token);
   if (!payload) {
     res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });

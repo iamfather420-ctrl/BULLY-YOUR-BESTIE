@@ -18,6 +18,7 @@ import {
   verifyPassword,
   issueSessionForUser,
   revokeAllUserSessions,
+  setSessionCookie,
   requireAuth,
   requireRole,
   type AuthedRequest,
@@ -32,6 +33,7 @@ import { createTenantAuthRouter } from './src/server/tenantAuthRoutes.ts';
 import { generateMiraReply, getMiraAvailabilityStatus } from './src/server/mira.ts';
 import { runFullAcceptanceTestSuite } from './src/server/testRunner.ts';
 import { ACADEMY_LOCATIONS } from './src/shared/curriculum.ts';
+import { buildCampusGraph, findCampusRoute } from './src/shared/campusPathfinding.ts';
 import {
   createSafetyAndEngagementRouter,
   evaluateAndSyncStudentBadges,
@@ -215,6 +217,7 @@ app.post('/api/auth/login', rateLimit(30, 60_000), (req, res) => {
     { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
   );
   logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'LOGIN', resourceType: 'session', resourceId: session.jti });
+  setSessionCookie(res, session.token, session.expiresAt);
   res.json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(user.id) });
 });
 
@@ -429,6 +432,7 @@ app.post('/api/auth/demo-login', rateLimit(40, 60_000), (req, res) => {
     { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
   );
   logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'PREVIEW_LOGIN', resourceType: 'session', resourceId: session.jti });
+  setSessionCookie(res, session.token, session.expiresAt);
   res.json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(user.id) });
 });
 
@@ -573,6 +577,7 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
       { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
     );
     logAudit({ actorId: id, actorRole: safeRole, schoolId: targetSchoolId, action: 'REGISTER', resourceType: 'user', resourceId: id });
+    setSessionCookie(res, session.token, session.expiresAt);
     res.status(201).json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(id) });
   } catch (err) {
     DB_META.queryErrors += 1;
@@ -1385,10 +1390,21 @@ app.delete('/api/student/smart-goals/:id', requireAuth, requireRole('student'), 
   res.json({ ok: true });
 });
 
-// --- INTERACTIVE CAMPUS ROUTE MAP (ALIGNED WITH REAL AGENDA + 3D QUAD, ZERO REAL-WORLD GPS) ---
-app.get('/api/academy/map', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
-  const sid = req.user!.sub;
-  const schoolId = req.user!.schoolId;
+// --- INTERACTIVE CAMPUS ROUTE MAP & GRAPH PATHFINDING (ALIGNED WITH REAL AGENDA + 3D QUAD, ZERO REAL-WORLD GPS) ---
+function parseCsvParam(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s.length <= 120)
+    .slice(0, 40);
+}
+
+function buildStudentCampusMapState(
+  sid: string,
+  schoolId: string,
+  opts?: { fromId?: string; toId?: string; blockedEdges?: string[]; blockedNodes?: string[]; nowTime?: string }
+) {
   const todayStr = new Date().toISOString().slice(0, 10);
   const userRow = db
     .prepare(
@@ -1437,9 +1453,16 @@ app.get('/api/academy/map', requireAuth, requireRole('student'), (req: AuthedReq
           is_break: 0,
         }));
 
-  // Compute current & next period based on current server time or first entry
+  // Compute current & next reachable period based on current server time (or optional HH:MM override for testing)
   const nowDate = new Date();
-  const nowMins = nowDate.getHours() * 60 + nowDate.getMinutes();
+  let nowMins = nowDate.getHours() * 60 + nowDate.getMinutes();
+  if (opts?.nowTime && /^\d{1,2}:\d{2}$/.test(opts.nowTime)) {
+    const [oh, om] = opts.nowTime.split(':').map(Number);
+    if (oh >= 0 && oh <= 23 && om >= 0 && om <= 59) {
+      nowMins = oh * 60 + om;
+    }
+  }
+
   let currentIdx = 0;
   for (let i = 0; i < roomsSource.length; i++) {
     const [sh, sm] = String(roomsSource[i].start_time || '08:30').split(':').map(Number);
@@ -1455,7 +1478,6 @@ app.get('/api/academy/map', requireAuth, requireRole('student'), (req: AuthedReq
       break;
     }
   }
-  const nextIdx = roomsSource.length > 1 ? (currentIdx + 1) % roomsSource.length : -1;
 
   const subjectColor = (title: string): string => {
     if (/math|algebra|geom/i.test(title)) return '#2563EB';
@@ -1471,65 +1493,171 @@ app.get('/api/academy/map', requireAuth, requireRole('student'), (req: AuthedReq
   const count = roomsSource.length;
   const radius = count <= 4 ? 14 : count <= 7 ? 17.5 : 21;
   const scale = 200 / radius;
-  const nodes: any[] = roomsSource.map((r, i) => {
+  const cancelledNodeIds: string[] = [];
+  const blockReasonsByNode: Record<string, string> = {};
+
+  const roomNodes: any[] = roomsSource.map((r, i) => {
     const t = count === 1 ? 0 : i / (count - 1);
     const angle = -Math.PI * 0.78 + t * Math.PI * 1.56;
     const worldX = Math.sin(angle) * radius;
     const worldZ = -Math.cos(angle) * radius * 0.86;
     const x = Math.round(400 + worldX * scale * 1.35);
     const y = Math.round(270 + worldZ * scale * 0.92);
-    const matchingExc = exceptions.find(
-      (ex) => (r.classroom_id && ex.target_classroom_id === r.classroom_id) || ex.exception_date === todayStr
+    const matchingExc =
+      exceptions.find(
+        (ex) =>
+          r.classroom_id &&
+          ex.target_classroom_id === r.classroom_id &&
+          ex.exception_date === todayStr &&
+          ex.exception_type === 'cancel'
+      ) ||
+      exceptions.find(
+        (ex) => r.classroom_id && ex.target_classroom_id === r.classroom_id && ex.exception_date === todayStr
+      ) ||
+      exceptions.find((ex) => r.classroom_id && ex.target_classroom_id === r.classroom_id) ||
+      exceptions.find(
+        (ex) => !ex.target_classroom_id && (!ex.target_student_id || ex.target_student_id === sid) && ex.exception_date === todayStr
+      );
+    const isCancelledToday = Boolean(
+      matchingExc && matchingExc.exception_type === 'cancel' && matchingExc.exception_date === todayStr
     );
+    if (isCancelledToday) {
+      cancelledNodeIds.push(r.id);
+      blockReasonsByNode[r.id] = `${matchingExc.title}: ${matchingExc.notes || 'Class cancelled today'}`;
+    }
+    const effectiveLocation =
+      matchingExc && matchingExc.exception_type === 'room_change' && matchingExc.new_location
+        ? `${matchingExc.new_location} (Relocated)`
+        : r.academy_location;
+
     return {
       id: r.id,
       kind: 'agenda_room',
       periodNum: r.period_num,
       title: r.title,
-      locationName: r.academy_location,
-      teacherName: r.teacher_name || null,
+      locationName: effectiveLocation,
+      teacherName: (matchingExc?.substitute_teacher || r.teacher_name) || null,
       startTime: r.start_time,
       endTime: r.end_time,
       x,
       y,
       accentColor: subjectColor(r.title),
       isCurrentPeriod: i === currentIdx,
-      isNextPeriod: i === nextIdx,
+      isNextPeriod: false,
       checkedInToday: checkedSet.has(Number(r.period_num)),
       hasException: Boolean(matchingExc),
       exceptionNote: matchingExc ? `${matchingExc.title}: ${matchingExc.new_location || matchingExc.notes}` : null,
+      isBlocked: isCancelledToday,
+      blockReason: isCancelledToday ? blockReasonsByNode[r.id] : null,
       isBreak: Boolean(r.is_break),
       category: r.is_break ? 'Break / Commons' : 'Class Period',
     };
   });
 
+  // Choose next period skipping any room cancelled today
+  let nextIdx = -1;
+  if (roomNodes.length > 1) {
+    for (let offset = 1; offset < roomNodes.length; offset++) {
+      const candidateIdx = (currentIdx + offset) % roomNodes.length;
+      if (!roomNodes[candidateIdx].isBlocked) {
+        nextIdx = candidateIdx;
+        break;
+      }
+    }
+  }
+  if (nextIdx >= 0) {
+    roomNodes[nextIdx].isNextPeriod = true;
+  }
+
   // Add 4 outer campus zone landmarks (Main Quad, Botanical Gardens, Library, Courtyard)
-  const landmarks = [
+  const landmarkNodes: any[] = [
     { id: 'zone-quad', title: 'Main Compass Quad', locationName: 'Central Gathering Plaza', x: 400, y: 270, accentColor: '#38BDF8', category: 'Central Hub' },
     { id: 'zone-gardens', title: 'Botanical Learning Gardens', locationName: 'Terrace B & Eco Plots', x: 110, y: 440, accentColor: '#16A34A', category: 'Outdoor Lab' },
     { id: 'zone-library', title: 'Reading & Reflection Library', locationName: 'Quiet Study Dome', x: 690, y: 440, accentColor: '#D97706', category: 'Study Zone' },
     { id: 'zone-pavilion', title: 'Indoor Sports & Wellness', locationName: 'Teamwork Court', x: 400, y: 455, accentColor: '#0EA5E9', category: 'Athletics' },
-  ];
-  for (const lm of landmarks) {
-    nodes.push({
-      ...lm,
-      kind: 'campus_zone',
-      isCurrentPeriod: false,
-      isNextPeriod: false,
-      checkedInToday: false,
-      hasException: false,
-      exceptionNote: null,
-    });
-  }
+  ].map((lm) => ({
+    ...lm,
+    kind: 'campus_zone',
+    isCurrentPeriod: false,
+    isNextPeriod: false,
+    checkedInToday: false,
+    hasException: false,
+    exceptionNote: null,
+    isBlocked: false,
+    blockReason: null,
+  }));
 
-  res.json({
+  const graph = buildCampusGraph({
+    roomNodes,
+    landmarkNodes,
+    blockedEdgeIds: opts?.blockedEdges ?? [],
+    blockedNodeIds: [...cancelledNodeIds, ...(opts?.blockedNodes ?? [])],
+    blockReasonsByNode,
+  });
+
+  const currentPeriodId = roomsSource[currentIdx]?.id ?? null;
+  const nextPeriodId = nextIdx >= 0 ? roomsSource[nextIdx]?.id ?? null : null;
+  const routeFrom = opts?.fromId || currentPeriodId;
+  const routeTo = opts?.toId || nextPeriodId;
+  const activeRoute =
+    routeFrom && routeTo ? findCampusRoute(graph, routeFrom, routeTo) : null;
+
+  return {
     schoolName: userRow?.school_name || 'My Academy',
     today: todayStr,
-    nodes,
-    currentPeriodId: roomsSource[currentIdx]?.id ?? null,
-    nextPeriodId: nextIdx >= 0 ? roomsSource[nextIdx]?.id ?? null : null,
+    nodes: graph.nodes,
+    edges: graph.edges,
+    blockedEdgeIds: graph.blockedEdgeIds,
+    blockedNodeIds: graph.blockedNodeIds,
+    activeRoute,
+    currentPeriodId,
+    nextPeriodId,
     checkedInCountToday: todayLogs.length,
     exceptionsCount: exceptions.length,
+  };
+}
+
+app.get('/api/academy/map', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const fromId = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : undefined;
+  const toId = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim() : undefined;
+  const nowTime = typeof req.query.nowTime === 'string' && req.query.nowTime.trim() ? req.query.nowTime.trim() : undefined;
+  const blockedEdges = parseCsvParam(req.query.blockedEdges);
+  const blockedNodes = parseCsvParam(req.query.blockedNodes);
+
+  const payload = buildStudentCampusMapState(req.user!.sub, req.user!.schoolId, {
+    fromId,
+    toId,
+    blockedEdges,
+    blockedNodes,
+    nowTime,
+  });
+  res.json(payload);
+});
+
+app.get('/api/academy/route', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const fromId = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+  const toId = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+  if (!fromId || !toId) {
+    res.status(400).json({ error: 'Both "from" and "to" campus node IDs are required.' });
+    return;
+  }
+  const blockedEdges = parseCsvParam(req.query.blockedEdges);
+  const blockedNodes = parseCsvParam(req.query.blockedNodes);
+  const nowTime = typeof req.query.nowTime === 'string' && req.query.nowTime.trim() ? req.query.nowTime.trim() : undefined;
+
+  const mapState = buildStudentCampusMapState(req.user!.sub, req.user!.schoolId, {
+    fromId,
+    toId,
+    blockedEdges,
+    blockedNodes,
+    nowTime,
+  });
+  res.json({
+    route: mapState.activeRoute,
+    blockedEdgeIds: mapState.blockedEdgeIds,
+    blockedNodeIds: mapState.blockedNodeIds,
+    currentPeriodId: mapState.currentPeriodId,
+    nextPeriodId: mapState.nextPeriodId,
   });
 });
 

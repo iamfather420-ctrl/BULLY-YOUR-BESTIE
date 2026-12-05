@@ -1161,7 +1161,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     const config = db.prepare('SELECT * FROM school_proximity_config WHERE school_id = ?').get(schoolId) as any;
     const devices = db
       .prepare(
-        `SELECT id, teacher_id, school_id, device_label, ble_identifier, device_fingerprint, is_active, registered_at, last_seen_at, revoked_at, replaced_by_device_id
+        `SELECT id, teacher_id, school_id, device_label, ble_identifier, device_fingerprint, is_active, registered_at, last_seen_at, revoked_at, replaced_by_device_id, COALESCE(reenrollment_required, 0) as reenrollment_required
          FROM teacher_devices
          WHERE school_id = ? ${isAdmin ? '' : 'AND teacher_id = ?'}
          ORDER BY is_active DESC, registered_at DESC`
@@ -1230,6 +1230,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
         lastSeenAt: d.last_seen_at,
         revokedAt: d.revoked_at ?? null,
         replacedByDeviceId: d.replaced_by_device_id ?? null,
+        reenrollmentRequired: Boolean(d.reenrollment_required),
       })),
       classrooms,
       enrolledStudents,

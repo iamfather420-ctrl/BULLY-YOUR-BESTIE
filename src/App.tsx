@@ -194,11 +194,58 @@ export default function App() {
     }
   };
 
+  const [restoringSession, setRestoringSession] = useState(true);
+
+  // Restore active HttpOnly-cookie session across page refreshes without ever storing secrets in localStorage
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<{ user: AuthUser }>('/api/auth/me')
+      .then((res) => {
+        if (cancelled || !res?.user) return;
+        const authedUser = res.user;
+        setUser(authedUser);
+        const savedPrefs: Partial<AccessibilityPrefs> = authedUser.accessibilityPrefs || {};
+        setPrefs({ ...DEFAULT_PREFS, ...savedPrefs, darkMode: savedPrefs.darkMode ?? true });
+        let nextSec = defaultSectionForRole(authedUser.role);
+        try {
+          const savedSec = sessionStorage.getItem('byb_active_section') as AppSection | null;
+          if (savedSec) {
+            const allowed = NAV_GROUPS.some((g) =>
+              g.items.some((i) => i.id === savedSec && i.roles.includes(authedUser.role))
+            );
+            if (allowed) nextSec = savedSec;
+          }
+        } catch {
+          // ignore storage errors
+        }
+        setSection(nextSec);
+        if (authedUser.role === 'student') {
+          loadStudentDashboard();
+        }
+      })
+      .catch(() => {
+        // No active session cookie — render AuthGate cleanly
+      })
+      .finally(() => {
+        if (!cancelled) setRestoringSession(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const handleAuthenticated = (authedUser: AuthUser) => {
     setUser(authedUser);
+    setRestoringSession(false);
     const savedPrefs: Partial<AccessibilityPrefs> = authedUser.accessibilityPrefs || {};
     setPrefs({ ...DEFAULT_PREFS, ...savedPrefs, darkMode: savedPrefs.darkMode ?? true });
-    setSection(defaultSectionForRole(authedUser.role));
+    const initialSec = defaultSectionForRole(authedUser.role);
+    setSection(initialSec);
+    try {
+      sessionStorage.setItem('byb_active_section', initialSec);
+    } catch {
+      // ignore
+    }
     setDashboard(null);
     if (authedUser.role === 'student') {
       loadStudentDashboard();
@@ -213,11 +260,21 @@ export default function App() {
     setUser(null);
     setDashboard(null);
     setDrawerOpen(false);
+    try {
+      sessionStorage.removeItem('byb_active_section');
+    } catch {
+      // ignore
+    }
   };
 
   const navigateTo = (next: AppSection) => {
     setSection(next);
     setDrawerOpen(false);
+    try {
+      sessionStorage.setItem('byb_active_section', next);
+    } catch {
+      // ignore
+    }
     window.scrollTo({ top: 0, behavior: prefs.reducedMotion ? 'auto' : 'smooth' });
   };
 
@@ -242,6 +299,13 @@ export default function App() {
   };
 
   if (!user) {
+    if (restoringSession) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-[#060E20] text-slate-200 text-sm">
+          Restoring your session…
+        </div>
+      );
+    }
     return <AuthGate onAuthenticated={handleAuthenticated} />;
   }
 

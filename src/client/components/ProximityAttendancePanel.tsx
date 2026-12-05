@@ -380,6 +380,7 @@ export const TeacherProximityAttendancePanel: React.FC<{
                 <div className="text-[11px] font-semibold text-slate-500">Registered Teacher BLE Devices ({data.devices.length})</div>
                 {data.devices.map((d) => {
                   const isRevoked = !d.isActive || Boolean(d.revokedAt);
+                  const needsReenroll = !isRevoked && Boolean(d.reenrollmentRequired);
                   return (
                     <div key={d.id} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2 text-[11px]">
                       <div className="flex items-center justify-between gap-2">
@@ -387,10 +388,23 @@ export const TeacherProximityAttendancePanel: React.FC<{
                           <span className="font-semibold text-slate-800 dark:text-slate-200">{d.deviceLabel}</span>
                           <span className="font-mono text-slate-500"> · {d.bleIdentifier}</span>
                         </div>
-                        <span className={`font-mono text-[10px] font-bold shrink-0 ${isRevoked ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
-                          {isRevoked ? 'REVOKED' : 'ACTIVE'}
+                        <span
+                          className={`font-mono text-[10px] font-bold shrink-0 ${
+                            isRevoked
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : needsReenroll
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {isRevoked ? 'REVOKED' : needsReenroll ? 'RE-ENROLL REQUIRED' : 'ACTIVE'}
                         </span>
                       </div>
+                      {needsReenroll && (
+                        <div className="p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[10px] text-amber-800 dark:text-amber-200">
+                          Signing key rotation requires hardware re-enrollment before opening new proximity sessions.
+                        </div>
+                      )}
                       {isRevoked ? (
                         <div className="text-[10px] font-mono text-slate-500">
                           Revoked {d.revokedAt ? d.revokedAt.slice(0, 19).replace('T', ' ') + ' UTC' : ''}
@@ -403,7 +417,7 @@ export const TeacherProximityAttendancePanel: React.FC<{
                               type="text"
                               value={deviceReasonDrafts[d.id] || ''}
                               onChange={(e) => setDeviceReasonDrafts((p) => ({ ...p, [d.id]: e.target.value }))}
-                              placeholder="Reason for revoke/replace..."
+                              placeholder="Reason for revoke/replace/re-enroll..."
                               className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
                             />
                             <input
@@ -430,6 +444,31 @@ export const TeacherProximityAttendancePanel: React.FC<{
                               className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-[10px] font-semibold"
                             >
                               Ping Heartbeat
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const reason = (deviceReasonDrafts[d.id] || 'Scheduled classroom hardware re-enrollment').trim();
+                                if (reason.length < 4) {
+                                  setErr('Enter an auditable reason (min 4 chars) to issue a re-enrollment token.');
+                                  return;
+                                }
+                                setErr(null);
+                                try {
+                                  const issued = await apiFetch<{ reenrollToken: string; expiresAt: string }>(
+                                    `/api/proximity/teacher/devices/${d.id}/reenroll-token`,
+                                    { method: 'POST', body: JSON.stringify({ reason, ttlMinutes: 30 }) }
+                                  );
+                                  setDeviceReasonDrafts((p) => ({ ...p, [d.id]: '' }));
+                                  setMsg(`Single-use re-enrollment token issued (expires ${issued.expiresAt.slice(11, 19)} UTC). Deliver directly to the physical classroom companion app.`);
+                                  await loadOverview();
+                                } catch (e2) {
+                                  setErr(e2 instanceof Error ? e2.message : 'Unable to issue re-enrollment token.');
+                                }
+                              }}
+                              className="px-2 py-1 rounded border border-amber-400 text-amber-800 dark:text-amber-300 text-[10px] font-semibold"
+                            >
+                              Issue Re-Enroll Token
                             </button>
                             <button
                               type="button"

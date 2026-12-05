@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import { db, logAudit, logDevActivity } from './db.ts';
 import {
+  clearSessionCookie,
   hashPassword,
   hashToken,
   issueSessionForUser,
@@ -9,6 +10,7 @@ import {
   requireAuth,
   revokeAllUserSessions,
   revokeSessionByJti,
+  setSessionCookie,
   verifyPassword,
   type AuthedRequest,
 } from './auth.ts';
@@ -124,6 +126,7 @@ export function createTenantAuthRouter(): express.Router {
       resourceId: user.jti ?? user.sub,
       details: { revoked },
     });
+    clearSessionCookie(res);
     res.json({ ok: true, revoked });
   });
 
@@ -139,6 +142,7 @@ export function createTenantAuthRouter(): express.Router {
       resourceId: user.sub,
       details: { revokedCount },
     });
+    clearSessionCookie(res);
     res.json({ ok: true, revokedCount });
   });
 
@@ -169,6 +173,7 @@ export function createTenantAuthRouter(): express.Router {
       resourceId: issued.jti,
       details: { previousJti: user.jti ?? null },
     });
+    setSessionCookie(res, issued.token, issued.expiresAt);
     res.json({
       token: issued.token,
       jti: issued.jti,

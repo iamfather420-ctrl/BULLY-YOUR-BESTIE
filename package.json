@@ -13,7 +13,8 @@
     "test:security": "tsx --test tests/security-integration.test.ts",
     "test:rbac": "tsx --test tests/auth-rbac-tenant.test.ts",
     "test:e2e": "tsx --test tests/e2e-functional.test.ts",
-    "test:rotation": "tsx --test tests/credential-rotation-recovery.test.ts"
+    "test:rotation": "tsx --test tests/credential-rotation-recovery.test.ts",
+    "test:pathfinding": "tsx --test tests/campus-pathfinding.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

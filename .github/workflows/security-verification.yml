@@ -62,4 +62,9 @@ jobs:
         env:
           CI_SECURITY_SUITE: 'true'
 
+      - name: Run Campus Graph Pathfinding & Dynamic Schedule Navigation tests
+        run: bun run test:pathfinding
+        env:
+          CI_SECURITY_SUITE: 'true'
+
 
