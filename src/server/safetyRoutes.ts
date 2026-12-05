@@ -21,7 +21,9 @@ import { BRANCHING_SCENARIOS, FIXES_OR_CORRECTIONS, FLAWS_OR_ERRORS } from '../s
 import {
   BYB_BLE_SERVICE_UUID,
   buildSignedBeaconPacket,
+  completeTeacherDeviceReenrollment,
   getTeacherBleSpec,
+  issueTeacherDeviceReenrollToken,
   recordTeacherDeviceHeartbeat,
   replaceTeacherDevice,
   revokeTeacherDevice,
@@ -1326,10 +1328,10 @@ export function createSafetyAndEngagementRouter(): express.Router {
       return;
     }
     const device = db
-      .prepare('SELECT * FROM teacher_devices WHERE id = ? AND school_id = ? AND is_active = 1 AND revoked_at IS NULL')
+      .prepare('SELECT * FROM teacher_devices WHERE id = ? AND school_id = ? AND is_active = 1 AND revoked_at IS NULL AND COALESCE(reenrollment_required, 0) = 0')
       .get(teacherDeviceId, req.user!.schoolId) as any;
     if (!device || (req.user!.role === 'teacher' && device.teacher_id !== req.user!.sub)) {
-      res.status(400).json({ error: 'An active, non-revoked registered teacher device is required to open a proximity session.' });
+      res.status(400).json({ error: 'An active, non-revoked, enrolled registered teacher device is required to open a proximity session.' });
       return;
     }
 
@@ -1462,6 +1464,40 @@ export function createSafetyAndEngagementRouter(): express.Router {
       actorRole: req.user!.role,
       schoolId: req.user!.schoolId,
       reason,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.status(201).json(out);
+  });
+
+  router.post('/api/proximity/teacher/devices/:id/reenroll-token', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const { reason = 'Security credential rotation requires device re-enrollment', ttlMinutes } = req.body ?? {};
+    const out = issueTeacherDeviceReenrollToken({
+      deviceId: String(req.params.id || ''),
+      actorId: req.user!.sub,
+      actorRole: req.user!.role,
+      schoolId: req.user!.schoolId,
+      reason: String(reason ?? ''),
+      ttlMinutes: typeof ttlMinutes === 'number' ? ttlMinutes : undefined,
+    });
+    if (!out.ok) {
+      res.status(out.status).json({ error: out.error });
+      return;
+    }
+    res.status(201).json(out);
+  });
+
+  router.post('/api/proximity/teacher/devices/reenroll/complete', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+    const { reenrollToken, newDeviceLabel, newBleIdentifier } = req.body ?? {};
+    const out = completeTeacherDeviceReenrollment({
+      reenrollToken: String(reenrollToken ?? ''),
+      newDeviceLabel: typeof newDeviceLabel === 'string' ? newDeviceLabel : undefined,
+      newBleIdentifier: typeof newBleIdentifier === 'string' ? newBleIdentifier : undefined,
+      actorId: req.user!.sub,
+      actorRole: req.user!.role,
+      schoolId: req.user!.schoolId,
     });
     if (!out.ok) {
       res.status(out.status).json({ error: out.error });
@@ -1723,10 +1759,10 @@ export function createSafetyAndEngagementRouter(): express.Router {
     } else if (method === 'teacher_approved_code') {
       // Ensure the teacher device bound to this session has not been revoked
       const dev = db
-        .prepare('SELECT is_active, revoked_at FROM teacher_devices WHERE id = ? AND school_id = ?')
-        .get(sess.teacher_device_id, schoolId) as { is_active: number; revoked_at: string | null } | undefined;
-      if (!dev || !dev.is_active || dev.revoked_at) {
-        res.status(403).json({ error: 'This session reference device has been revoked. Ask your teacher to open a new session.' });
+        .prepare('SELECT is_active, revoked_at, COALESCE(reenrollment_required, 0) as reenrollment_required FROM teacher_devices WHERE id = ? AND school_id = ?')
+        .get(sess.teacher_device_id, schoolId) as { is_active: number; revoked_at: string | null; reenrollment_required: number } | undefined;
+      if (!dev || !dev.is_active || dev.revoked_at || dev.reenrollment_required) {
+        res.status(403).json({ error: 'This session reference device has been revoked or requires security re-enrollment. Ask your teacher to open a new session.' });
         return;
       }
 

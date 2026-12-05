@@ -781,11 +781,11 @@ describe('Workstream 4 — Append-Only Consent & Audit Evidence', () => {
  * SUITE 5 — MIGRATION V6 -> V7 & BACKUP RECOVERY
  * ========================================================================== */
 describe('Workstream 6 — Migration & Backward Compatibility', () => {
-  test('5.1 Fresh DB has migrations 1..8 and all 4 append-only triggers', () => {
+  test('5.1 Fresh DB has migrations 1..9 and all 4 append-only triggers', () => {
     const versions = (db.prepare('SELECT version FROM schema_migrations ORDER BY version ASC').all() as Array<{ version: number }>).map(
       (r) => r.version
     );
-    assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     const triggers = db
       .prepare(
         `SELECT name FROM sqlite_master

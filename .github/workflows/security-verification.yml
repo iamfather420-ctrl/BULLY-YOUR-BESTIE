@@ -57,4 +57,9 @@ jobs:
         env:
           CI_SECURITY_SUITE: 'true'
 
+      - name: Run Credential Rotation, Password Recovery & Device Re-Enrollment tests
+        run: bun run test:rotation
+        env:
+          CI_SECURITY_SUITE: 'true'
+
 

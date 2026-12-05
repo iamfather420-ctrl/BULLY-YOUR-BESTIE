@@ -304,12 +304,16 @@ export function verifySignedBleAttendanceProof(params: {
     .prepare('SELECT * FROM teacher_devices WHERE id = ? AND school_id = ?')
     .get(sessionRow.teacher_device_id, sessionRow.school_id) as any;
 
-  if (!device || !device.is_active || device.revoked_at) {
+  if (!device || !device.is_active || device.revoked_at || device.reenrollment_required) {
     return {
       ok: false,
       status: 403,
-      reasonCode: 'TEACHER_DEVICE_REVOKED_OR_INACTIVE',
-      error: 'The teacher reference device for this session is inactive or has been revoked.',
+      reasonCode: device?.reenrollment_required
+        ? 'TEACHER_DEVICE_REENROLLMENT_REQUIRED'
+        : 'TEACHER_DEVICE_REVOKED_OR_INACTIVE',
+      error: device?.reenrollment_required
+        ? 'The teacher reference device requires security re-enrollment before opening or verifying sessions.'
+        : 'The teacher reference device for this session is inactive or has been revoked.',
     };
   }
 
@@ -551,6 +555,248 @@ export function replaceTeacherDevice(params: {
       deviceFingerprint: fingerprint,
       registeredAt: now,
     },
+    closedSessionsCount,
+  };
+}
+
+/**
+ * Issues a single-use, expiring teacher-device re-enrollment token (stored only as SHA-256 hash)
+ * and marks the target device `reenrollment_required = 1` while closing open sessions.
+ */
+export function issueTeacherDeviceReenrollToken(params: {
+  deviceId: string;
+  actorId: string;
+  actorRole: string;
+  schoolId: string;
+  reason: string;
+  ttlMinutes?: number;
+}):
+  | {
+      ok: true;
+      tokenId: string;
+      deviceId: string;
+      teacherId: string;
+      reenrollToken: string;
+      expiresAt: string;
+      closedSessionsCount: number;
+    }
+  | { ok: false; status: number; error: string } {
+  const dev = db
+    .prepare('SELECT * FROM teacher_devices WHERE id = ? AND school_id = ?')
+    .get(params.deviceId, params.schoolId) as any;
+  if (!dev) {
+    return { ok: false, status: 404, error: 'Registered teacher BLE device not found in your school.' };
+  }
+  if (params.actorRole === 'teacher' && dev.teacher_id !== params.actorId) {
+    return { ok: false, status: 403, error: 'Teachers can only initiate re-enrollment for their own registered devices.' };
+  }
+  if (typeof params.reason !== 'string' || params.reason.trim().length < 4) {
+    return { ok: false, status: 400, error: 'An auditable reason (min 4 characters) is required for device re-enrollment.' };
+  }
+
+  const ttlMinutes = Math.max(5, Math.min(240, Number(params.ttlMinutes ?? 30)));
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + ttlMinutes * 60_000).toISOString();
+  const tokenId = `tdre-${crypto.randomUUID().slice(0, 12)}`;
+  const rawToken = `byb_tdre_${crypto.randomBytes(24).toString('base64url')}`;
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+
+  let closedSessionsCount = 0;
+  const tx = db.transaction(() => {
+    db.prepare(
+      `UPDATE teacher_device_reenroll_tokens
+       SET revoked_at = ?
+       WHERE old_device_id = ? AND used_at IS NULL AND revoked_at IS NULL`
+    ).run(nowIso, dev.id);
+
+    db.prepare(
+      `UPDATE teacher_devices
+       SET is_active = 0, revoked_at = COALESCE(revoked_at, ?), reenrollment_required = 1
+       WHERE id = ?`
+    ).run(nowIso, dev.id);
+
+    const closed = db
+      .prepare("UPDATE proximity_sessions SET status = 'closed', closed_at = ? WHERE teacher_device_id = ? AND status = 'open'")
+      .run(nowIso, dev.id);
+    closedSessionsCount = Number(closed.changes || 0);
+
+    db.prepare(
+      `INSERT INTO teacher_device_reenroll_tokens
+       (id, old_device_id, teacher_id, school_id, token_hash, issued_by, reason, issued_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      tokenId,
+      dev.id,
+      dev.teacher_id,
+      dev.school_id,
+      tokenHash,
+      params.actorId,
+      params.reason.trim().slice(0, 300),
+      nowIso,
+      expiresAt
+    );
+  });
+  tx();
+
+  appendTamperEvidentAudit({
+    actorId: params.actorId,
+    actorRole: params.actorRole,
+    schoolId: params.schoolId,
+    action: 'TEACHER_DEVICE_REENROLL_ISSUED',
+    resourceType: 'teacher_device',
+    resourceId: dev.id,
+    reason: params.reason.trim().slice(0, 300),
+    resultSummary: `Flagged ${dev.id} for re-enrollment; issued expiring token ${tokenId}; closed ${closedSessionsCount} session(s)`,
+  });
+
+  return {
+    ok: true,
+    tokenId,
+    deviceId: dev.id,
+    teacherId: dev.teacher_id,
+    reenrollToken: rawToken,
+    expiresAt,
+    closedSessionsCount,
+  };
+}
+
+/**
+ * Completes a single-use teacher-device re-enrollment using an expiring SHA-256-hashed token.
+ * Atomically provisions a replacement teacher device with a fresh CSPRNG secret_hmac, links
+ * replaced_by_device_id lineage, consumes the token, and returns the one-time provisioningSecret
+ * solely in the authenticated TLS response (never logged).
+ */
+export function completeTeacherDeviceReenrollment(params: {
+  reenrollToken: string;
+  newDeviceLabel?: string;
+  newBleIdentifier?: string;
+  actorId: string;
+  actorRole: string;
+  schoolId: string;
+}):
+  | {
+      ok: true;
+      revokedDeviceId: string;
+      replacementDevice: {
+        id: string;
+        deviceLabel: string;
+        bleIdentifier: string;
+        deviceFingerprint: string;
+        registeredAt: string;
+      };
+      provisioningSecret: string;
+      closedSessionsCount: number;
+    }
+  | { ok: false; status: number; error: string } {
+  const rawToken = typeof params.reenrollToken === 'string' ? params.reenrollToken.trim() : '';
+  if (rawToken.length < 16) {
+    return { ok: false, status: 400, error: 'A valid single-use device re-enrollment token is required.' };
+  }
+
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const tokRow = db
+    .prepare(
+      `SELECT t.*, td.device_label as old_label
+       FROM teacher_device_reenroll_tokens t
+       JOIN teacher_devices td ON td.id = t.old_device_id
+       WHERE t.token_hash = ? AND t.school_id = ?`
+    )
+    .get(tokenHash, params.schoolId) as any;
+
+  if (!tokRow) {
+    return { ok: false, status: 403, error: 'Invalid teacher-device re-enrollment token.' };
+  }
+  if (tokRow.used_at || tokRow.revoked_at) {
+    return { ok: false, status: 403, error: 'This teacher-device re-enrollment token has already been used or revoked.' };
+  }
+  if (Date.parse(tokRow.expires_at) <= Date.now()) {
+    return { ok: false, status: 403, error: 'This teacher-device re-enrollment token has expired. Request a new token from your administrator.' };
+  }
+  if (params.actorRole === 'teacher' && tokRow.teacher_id !== params.actorId) {
+    return { ok: false, status: 403, error: 'Teachers can only complete re-enrollment for their own assigned devices.' };
+  }
+
+  const labelCandidate =
+    typeof params.newDeviceLabel === 'string' && params.newDeviceLabel.trim().length >= 3
+      ? params.newDeviceLabel.trim().slice(0, 80)
+      : `${String(tokRow.old_label || 'Classroom Beacon').slice(0, 62)} (Re-enrolled)`;
+
+  const now = new Date().toISOString();
+  const newId = `tdev-${crypto.randomUUID().slice(0, 10)}`;
+  const cleanBle =
+    typeof params.newBleIdentifier === 'string' && params.newBleIdentifier.trim().length >= 4
+      ? params.newBleIdentifier.trim().slice(0, 48)
+      : `BYB-BLE-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const fingerprint = crypto
+    .createHash('sha256')
+    .update(`${tokRow.teacher_id}|${cleanBle}|${now}`)
+    .digest('hex')
+    .slice(0, 24);
+  const freshSecret = crypto.randomBytes(32).toString('hex');
+
+  let closedSessionsCount = 0;
+  const tx = db.transaction(() => {
+    // Re-check single-use atomically inside transaction
+    const consume = db
+      .prepare(
+        `UPDATE teacher_device_reenroll_tokens
+         SET used_at = ?, replacement_device_id = ?
+         WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL`
+      )
+      .run(now, newId, tokRow.id);
+    if (Number(consume.changes || 0) !== 1) {
+      throw new Error('REENROLL_TOKEN_ALREADY_CONSUMED');
+    }
+
+    db.prepare(
+      `INSERT INTO teacher_devices (id, teacher_id, school_id, device_label, ble_identifier, device_fingerprint, secret_hmac, is_active, registered_at, last_seen_at, reenrollment_required)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`
+    ).run(newId, tokRow.teacher_id, tokRow.school_id, labelCandidate, cleanBle, fingerprint, freshSecret, now, now);
+
+    db.prepare(
+      `UPDATE teacher_devices
+       SET is_active = 0, revoked_at = COALESCE(revoked_at, ?), replaced_by_device_id = ?, reenrollment_required = 0
+       WHERE id = ?`
+    ).run(now, newId, tokRow.old_device_id);
+
+    const closed = db
+      .prepare("UPDATE proximity_sessions SET status = 'closed', closed_at = ? WHERE teacher_device_id = ? AND status = 'open'")
+      .run(now, tokRow.old_device_id);
+    closedSessionsCount = Number(closed.changes || 0);
+  });
+
+  try {
+    tx();
+  } catch (err) {
+    if (err instanceof Error && err.message === 'REENROLL_TOKEN_ALREADY_CONSUMED') {
+      return { ok: false, status: 403, error: 'This teacher-device re-enrollment token has already been used.' };
+    }
+    throw err;
+  }
+
+  appendTamperEvidentAudit({
+    actorId: params.actorId,
+    actorRole: params.actorRole,
+    schoolId: params.schoolId,
+    action: 'TEACHER_DEVICE_REENROLLED',
+    resourceType: 'teacher_device',
+    resourceId: newId,
+    reason: `Completed re-enrollment replacing ${tokRow.old_device_id} via token ${tokRow.id}`,
+    resultSummary: `Provisioned replacement device ${newId} (${cleanBle}); revoked ${tokRow.old_device_id}; closed ${closedSessionsCount} session(s)`,
+  });
+
+  return {
+    ok: true,
+    revokedDeviceId: tokRow.old_device_id,
+    replacementDevice: {
+      id: newId,
+      deviceLabel: labelCandidate,
+      bleIdentifier: cleanBle,
+      deviceFingerprint: fingerprint,
+      registeredAt: now,
+    },
+    provisioningSecret: freshSecret,
     closedSessionsCount,
   };
 }

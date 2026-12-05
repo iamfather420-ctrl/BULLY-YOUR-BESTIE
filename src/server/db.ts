@@ -399,6 +399,61 @@ export function applyMigrationV8(targetDb: Database.Database = db): void {
   }
 }
 
+export function applyMigrationV9(targetDb: Database.Database = db): void {
+  const ensureColumn = (table: string, column: string, definition: string) => {
+    const cols = targetDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      targetDb.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  };
+
+  ensureColumn('users', 'password_reset_required', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('users', 'password_updated_at', 'TEXT');
+  ensureColumn('teacher_devices', 'reenrollment_required', 'INTEGER NOT NULL DEFAULT 0');
+
+  targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id),
+      token_hash TEXT UNIQUE NOT NULL,
+      issued_by TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      issued_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      revoked_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user ON password_reset_tokens(user_id, used_at, revoked_at);
+
+    CREATE TABLE IF NOT EXISTS teacher_device_reenroll_tokens (
+      id TEXT PRIMARY KEY,
+      old_device_id TEXT NOT NULL REFERENCES teacher_devices(id) ON DELETE CASCADE,
+      teacher_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id),
+      token_hash TEXT UNIQUE NOT NULL,
+      issued_by TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      issued_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      revoked_at TEXT,
+      replacement_device_id TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_teacher_device_reenroll_device ON teacher_device_reenroll_tokens(old_device_id, used_at, revoked_at);
+  `);
+
+  const hasMig9 = targetDb.prepare('SELECT 1 FROM schema_migrations WHERE version = 9').get();
+  if (!hasMig9) {
+    targetDb.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (9, ?, ?)').run(
+      'credential_recovery_and_device_reenrollment',
+      new Date().toISOString()
+    );
+  }
+}
+
 export function runMigrations(): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1694,6 +1749,9 @@ export function runMigrations(): void {
 
   // Migration v8: Core Auth Sessions, DB-Backed RBAC, Multi-Tenant School Isolation & Scoped API Keys
   applyMigrationV8(db);
+
+  // Migration v9: Expiring single-use password recovery tokens & teacher BLE device re-enrollment tokens
+  applyMigrationV9(db);
 }
 
 export function logAudit(params: {

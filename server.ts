@@ -14,12 +14,15 @@ import {
 } from './src/server/db.ts';
 import {
   hashPassword,
+  hashToken,
   verifyPassword,
   issueSessionForUser,
+  revokeAllUserSessions,
   requireAuth,
   requireRole,
   type AuthedRequest,
 } from './src/server/auth.ts';
+import { appendTamperEvidentAudit } from './src/server/safetySecurity.ts';
 import {
   requirePermission,
   requirePrivateStudentDataAccess,
@@ -172,11 +175,37 @@ app.post('/api/auth/login', rateLimit(30, 60_000), (req, res) => {
     res.status(400).json({ error: 'Email and password are required.' });
     return;
   }
-  const user = db.prepare('SELECT id, email, password_hash, role, school_id, org_id, is_active FROM users WHERE lower(email) = lower(?)').get(email.trim()) as
-    | { id: string; email: string; password_hash: string; role: 'student' | 'teacher' | 'parent' | 'admin'; school_id: string; org_id: string; is_active: number }
+  const user = db
+    .prepare(
+      'SELECT id, email, password_hash, role, school_id, org_id, is_active, COALESCE(password_reset_required, 0) as password_reset_required FROM users WHERE lower(email) = lower(?)'
+    )
+    .get(email.trim()) as
+    | {
+        id: string;
+        email: string;
+        password_hash: string;
+        role: 'student' | 'teacher' | 'parent' | 'admin';
+        school_id: string;
+        org_id: string;
+        is_active: number;
+        password_reset_required: number;
+      }
     | undefined;
 
-  if (!user || !user.is_active || !verifyPassword(password, user.password_hash)) {
+  if (!user || !user.is_active) {
+    DB_META.authFailures += 1;
+    res.status(401).json({ error: 'Invalid email or password.' });
+    return;
+  }
+  if (user.password_reset_required) {
+    DB_META.authFailures += 1;
+    res.status(403).json({
+      error: 'Password recovery is required before signing in. Please use your single-use recovery token to set a new password.',
+      code: 'PASSWORD_RESET_REQUIRED',
+    });
+    return;
+  }
+  if (!verifyPassword(password, user.password_hash)) {
     DB_META.authFailures += 1;
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
@@ -187,6 +216,191 @@ app.post('/api/auth/login', rateLimit(30, 60_000), (req, res) => {
   );
   logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'LOGIN', resourceType: 'session', resourceId: session.jti });
   res.json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(user.id) });
+});
+
+// Admin-issued expiring, single-use password recovery token (stored strictly as SHA-256 hash)
+app.post('/api/admin/users/:id/password-reset-token', requireAuth, requireRole('admin'), rateLimit(30, 60_000), (req: AuthedRequest, res) => {
+  const targetId = String(req.params.id || '').trim();
+  const { reason = 'Security password recovery issued by school administrator', ttlMinutes = 30, requireResetImmediately = true } = req.body ?? {};
+  if (typeof reason !== 'string' || reason.trim().length < 4) {
+    res.status(400).json({ error: 'An auditable reason (min 4 characters) is required to issue a password recovery token.' });
+    return;
+  }
+
+  const targetUser = db
+    .prepare('SELECT id, email, school_id, is_active FROM users WHERE id = ? AND school_id = ?')
+    .get(targetId, req.user!.schoolId) as
+    | { id: string; email: string; school_id: string; is_active: number }
+    | undefined;
+  if (!targetUser || !targetUser.is_active) {
+    res.status(404).json({ error: 'Active user account not found in your school.' });
+    return;
+  }
+
+  const safeTtl = Math.max(5, Math.min(120, Number(ttlMinutes) || 30));
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + safeTtl * 60_000).toISOString();
+  const tokenId = `prt-${crypto.randomUUID().slice(0, 12)}`;
+  const rawResetToken = `byb_prt_${crypto.randomBytes(24).toString('base64url')}`;
+  const tokenHash = hashToken(rawResetToken);
+
+  let revokedSessions = 0;
+  const tx = db.transaction(() => {
+    db.prepare(
+      `UPDATE password_reset_tokens
+       SET revoked_at = ?
+       WHERE user_id = ? AND used_at IS NULL AND revoked_at IS NULL`
+    ).run(nowIso, targetUser.id);
+
+    db.prepare(
+      `INSERT INTO password_reset_tokens (id, user_id, school_id, token_hash, issued_by, reason, issued_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(tokenId, targetUser.id, targetUser.school_id, tokenHash, req.user!.sub, reason.trim().slice(0, 300), nowIso, expiresAt);
+
+    if (requireResetImmediately) {
+      db.prepare('UPDATE users SET password_reset_required = 1 WHERE id = ?').run(targetUser.id);
+      revokedSessions = revokeAllUserSessions(targetUser.id, 'password_reset_required');
+    }
+  });
+  tx();
+
+  appendTamperEvidentAudit({
+    actorId: req.user!.sub,
+    actorRole: req.user!.role,
+    schoolId: req.user!.schoolId,
+    action: 'PASSWORD_RESET_TOKEN_ISSUED',
+    resourceType: 'user',
+    resourceId: targetUser.id,
+    reason: reason.trim().slice(0, 300),
+    resultSummary: `Issued single-use expiring recovery token ${tokenId} (expires ${expiresAt}); revoked ${revokedSessions} session(s)`,
+  });
+
+  res.status(201).json({
+    ok: true,
+    tokenId,
+    userId: targetUser.id,
+    resetToken: rawResetToken,
+    expiresAt,
+    passwordResetRequired: Boolean(requireResetImmediately),
+    revokedSessions,
+  });
+});
+
+// Single-use expiring password recovery completion (rate-limited, constant-time hashed token lookup)
+app.post('/api/auth/password-reset/complete', rateLimit(15, 60_000), (req, res) => {
+  const { email, resetToken, newPassword } = req.body ?? {};
+  if (typeof email !== 'string' || typeof resetToken !== 'string' || typeof newPassword !== 'string') {
+    res.status(400).json({ error: 'Email, single-use recovery token, and new password are required.' });
+    return;
+  }
+  const cleanEmail = email.trim().toLowerCase();
+  const cleanToken = resetToken.trim();
+  if (cleanToken.length < 16) {
+    res.status(400).json({ error: 'Invalid recovery token format.' });
+    return;
+  }
+  if (newPassword.length < 10 || !/[A-Za-z]/.test(newPassword) || !/[0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(newPassword)) {
+    res.status(400).json({
+      error: 'New password must be at least 10 characters long and include both letters and at least one number or symbol.',
+    });
+    return;
+  }
+
+  const tokenHash = hashToken(cleanToken);
+  const tokRow = db
+    .prepare(
+      `SELECT t.id, t.user_id, t.school_id, t.expires_at, t.used_at, t.revoked_at, u.email, u.role, u.is_active
+       FROM password_reset_tokens t
+       JOIN users u ON u.id = t.user_id
+       WHERE t.token_hash = ?`
+    )
+    .get(tokenHash) as
+    | {
+        id: string;
+        user_id: string;
+        school_id: string;
+        expires_at: string;
+        used_at: string | null;
+        revoked_at: string | null;
+        email: string;
+        role: string;
+        is_active: number;
+      }
+    | undefined;
+
+  if (!tokRow || !tokRow.is_active || tokRow.email.toLowerCase() !== cleanEmail) {
+    DB_META.authFailures += 1;
+    res.status(403).json({ error: 'Invalid or mismatched password recovery token.' });
+    return;
+  }
+  if (tokRow.used_at || tokRow.revoked_at) {
+    DB_META.authFailures += 1;
+    res.status(403).json({ error: 'This password recovery token has already been used or revoked.' });
+    return;
+  }
+  if (Date.parse(tokRow.expires_at) <= Date.now()) {
+    DB_META.authFailures += 1;
+    res.status(403).json({ error: 'This password recovery token has expired. Request a new recovery token from your school administrator.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextHash = hashPassword(newPassword);
+  let revokedSessions = 0;
+
+  try {
+    const tx = db.transaction(() => {
+      const consume = db
+        .prepare(
+          `UPDATE password_reset_tokens
+           SET used_at = ?
+           WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL`
+        )
+        .run(nowIso, tokRow.id);
+      if (Number(consume.changes || 0) !== 1) {
+        throw new Error('RESET_TOKEN_ALREADY_CONSUMED');
+      }
+
+      db.prepare(
+        `UPDATE password_reset_tokens
+         SET revoked_at = ?
+         WHERE user_id = ? AND id <> ? AND used_at IS NULL AND revoked_at IS NULL`
+      ).run(nowIso, tokRow.user_id, tokRow.id);
+
+      db.prepare(
+        `UPDATE users
+         SET password_hash = ?, password_reset_required = 0, password_updated_at = ?
+         WHERE id = ?`
+      ).run(nextHash, nowIso, tokRow.user_id);
+
+      revokedSessions = revokeAllUserSessions(tokRow.user_id, 'password_reset_completed');
+    });
+    tx();
+  } catch (err) {
+    if (err instanceof Error && err.message === 'RESET_TOKEN_ALREADY_CONSUMED') {
+      res.status(403).json({ error: 'This password recovery token has already been used.' });
+      return;
+    }
+    throw err;
+  }
+
+  appendTamperEvidentAudit({
+    actorId: tokRow.user_id,
+    actorRole: tokRow.role,
+    schoolId: tokRow.school_id,
+    action: 'PASSWORD_RESET_COMPLETED',
+    resourceType: 'user',
+    resourceId: tokRow.user_id,
+    reason: `Single-use recovery token ${tokRow.id} consumed`,
+    resultSummary: `Password updated and reset flag cleared; revoked ${revokedSessions} existing session(s)`,
+  });
+
+  res.json({
+    ok: true,
+    message: 'Password updated successfully. You may now sign in with your new password.',
+    revokedSessions,
+  });
 });
 
 // Preview-friendly seeded account selector (disabled automatically in production unless ALLOW_DEMO_LOGIN=true)
