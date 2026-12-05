@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: ['main', 'master']
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   security-verification:
     name: TypeScript Lint, Production Build & Security Integration Tests
@@ -15,28 +22,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 22 (runtime for better-sqlite3 & node:test)
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Setup Bun (canonical package manager for bun.lock)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
 
       - name: TypeScript typecheck (lint)
-        run: npm run lint
+        run: bun run lint
 
       - name: Production Vite build
-        run: npm run build
+        run: bun run build
 
       - name: Run real API & SQLite security integration tests
-        run: npm run test:security
+        run: bun run test:security
         env:
-          # Ephemeral per-run test key generated dynamically by CI (never committed)
+          # Ephemeral per-run test keys generated dynamically by tests (never committed)
           CI_SECURITY_SUITE: 'true'
 
       - name: Run Core Auth, RBAC & Multi-Tenant Isolation tests
-        run: npm run test:rbac
+        run: bun run test:rbac
         env:
           CI_SECURITY_SUITE: 'true'
+

@@ -946,3 +946,72 @@ describe('Workstream 6 — Migration & Backward Compatibility', () => {
     assert.ok(check.backupFile && fs.existsSync(path.join(tempBackupDir, check.backupFile)));
   });
 });
+
+/* ============================================================================
+ * SUITE 6 — HTTP SECURITY HEADERS, PRODUCTION AUTH GUARD & AUDIT ISOLATION
+ * ========================================================================== */
+describe('Workstream 6 — HTTP Security Headers, Production Demo-Login Guard & Governance Tenant Isolation', () => {
+  test('6.1 API responses enforce security headers and no-store cache policy without leaking X-Powered-By', async () => {
+    const res = await fetch(`${baseUrl}/api/health`, {
+      headers: { 'X-Forwarded-Proto': 'https' },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-powered-by'), null, 'X-Powered-By must be disabled');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+    assert.ok(res.headers.get('permissions-policy')?.includes('camera=()'));
+    assert.equal(res.headers.get('x-dns-prefetch-control'), 'off');
+    assert.equal(res.headers.get('x-permitted-cross-domain-policies'), 'none');
+    assert.ok(res.headers.get('strict-transport-security')?.includes('max-age=31536000'));
+    assert.ok(res.headers.get('cache-control')?.includes('no-store'));
+    assert.equal(res.headers.get('pragma'), 'no-cache');
+  });
+
+  test('6.2 /api/auth/demo-login fails closed (403) when NODE_ENV=production and ALLOW_DEMO_LOGIN is not true', async () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevAllow = process.env.ALLOW_DEMO_LOGIN;
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.ALLOW_DEMO_LOGIN;
+      const blocked = await api('POST', '/api/auth/demo-login', { body: { userId: 'admin-owner' } });
+      assert.equal(blocked.status, 403, `Expected 403 in production, got ${blocked.status}: ${blocked.text}`);
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevAllow === undefined) delete process.env.ALLOW_DEMO_LOGIN;
+      else process.env.ALLOW_DEMO_LOGIN = prevAllow;
+    }
+  });
+
+  test('6.3 Safeguarding governance audit logs are strictly scoped to the authenticated admin school', async () => {
+    const now = new Date().toISOString();
+    const willowSchool = db
+      .prepare("SELECT id, org_id FROM schools WHERE id != 'school-horizon' LIMIT 1")
+      .get() as { id: string; org_id: string };
+    assert.ok(willowSchool, 'Expected a second seeded school tenant to exist');
+
+    const willowAdminId = 'admin-willow-sec-test';
+    const willowEmail = 'admin.willow.sec@willowbrook.edu';
+    db.prepare(
+      `INSERT OR IGNORE INTO users (id, org_id, school_id, email, password_hash, display_name, role, is_active, created_at)
+       VALUES (?, ?, ?, ?, ?, 'Willowbrook Principal', 'admin', 1, ?)`
+    ).run(willowAdminId, willowSchool.org_id, willowSchool.id, willowEmail, hashPassword('WillowAdminSec2026!'), now);
+    db.prepare(
+      `INSERT OR IGNORE INTO user_role_assignments (id, user_id, school_id, org_id, role_key, granted_by, is_active, created_at)
+       VALUES (?, ?, ?, ?, 'admin', 'system', 1, ?)`
+    ).run(`ura-${willowAdminId}`, willowAdminId, willowSchool.id, willowSchool.org_id, now);
+
+    const willowToken = await loginEmail(willowEmail, 'WillowAdminSec2026!');
+    const govRes = await api('GET', '/api/admin/safeguarding-governance', { token: willowToken });
+    assert.equal(govRes.status, 200, govRes.text);
+    const foreignLogs = (govRes.json.auditLogs || []).filter(
+      (entry: { schoolId?: string | null }) => entry.schoolId !== willowSchool.id
+    );
+    assert.equal(
+      foreignLogs.length,
+      0,
+      `Expected 0 cross-school audit records for Willowbrook admin, found ${foreignLogs.length}`
+    );
+  });
+});
+

@@ -3005,8 +3005,8 @@ export function createSafetyAndEngagementRouter(): express.Router {
       )
       .all(schoolId) as any[];
     const auditLogs = db
-      .prepare('SELECT * FROM tamper_evident_audit ORDER BY seq DESC LIMIT 60')
-      .all() as any[];
+      .prepare('SELECT * FROM tamper_evident_audit WHERE school_id = ? ORDER BY seq DESC LIMIT 60')
+      .all(schoolId) as any[];
     const auditChainVerification = verifyTamperEvidentAuditChain();
     const encStatus = getLocationEncryptionStatus();
 

@@ -40,11 +40,20 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 
-// Production security headers (iframe-safe; allow self geolocation ONLY when user explicitly grants consent)
-app.use((_req, res, next) => {
+// Production security headers (iframe-safe; allow self geolocation/mic ONLY when user explicitly grants consent)
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'geolocation=(self), camera=()');
+  res.setHeader('Permissions-Policy', 'geolocation=(self), microphone=(self), camera=(), payment=(), usb=()');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  if (req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+  }
   next();
 });
 
@@ -157,8 +166,14 @@ app.post('/api/auth/login', rateLimit(30, 60_000), (req, res) => {
   res.json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(user.id) });
 });
 
-// Preview-friendly seeded account selector (issues genuine signed Bearer tokens for seeded demo roles)
-app.post('/api/auth/demo-login', (req, res) => {
+// Preview-friendly seeded account selector (disabled automatically in production unless ALLOW_DEMO_LOGIN=true)
+app.post('/api/auth/demo-login', rateLimit(40, 60_000), (req, res) => {
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_LOGIN !== 'true') {
+    res.status(403).json({
+      error: 'Preview quick-login is disabled in production. Please sign in with your verified email and password.',
+    });
+    return;
+  }
   const { userId } = req.body ?? {};
   const allowedDemoIds = ['student-maya', 'student-leo', 'student-sam', 'teacher-brooks', 'parent-david', 'admin-owner'];
   if (typeof userId !== 'string' || !allowedDemoIds.includes(userId)) {
