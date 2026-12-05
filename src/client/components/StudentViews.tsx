@@ -97,6 +97,7 @@ export interface StudentDashboardData {
     childFriendlyExplanation: string;
     latestCheckinStatus?: string;
   };
+  weeklyCredits?: number;
 }
 
 export const StudentHomeView: React.FC<{

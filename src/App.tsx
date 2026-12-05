@@ -186,6 +186,9 @@ export default function App() {
     try {
       const data = await apiFetch<StudentDashboardData>('/api/student/dashboard');
       setDashboard(data);
+      if (typeof data.weeklyCredits === 'number') {
+        setUser((prev) => (prev ? { ...prev, weeklyCredits: data.weeklyCredits } : prev));
+      }
     } catch {
       // non-student roles do not call student dashboard
     }
@@ -334,7 +337,7 @@ export default function App() {
       case 'world-builder':
         return <WorldsAndBuilderView mode="world-builder" prefs={prefs} onNavigate={navigateTo} />;
       case 'arcade':
-        return <DigitalArcadeView user={user} />;
+        return <DigitalArcadeView user={user} onRefreshDashboard={loadStudentDashboard} />;
       case 'friends':
         return (
           <FriendsAndBestieView

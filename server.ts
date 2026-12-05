@@ -57,6 +57,29 @@ app.use((req, res, next) => {
   next();
 });
 
+// Block direct HTTP access to runtime databases, backups, environment files, or Git metadata (defense-in-depth before Vite/static middleware)
+app.use((req, res, next) => {
+  const decodedPath = (() => {
+    try {
+      return decodeURIComponent(req.path || '');
+    } catch {
+      return req.path || '';
+    }
+  })();
+  const lower = decodedPath.toLowerCase();
+  if (
+    lower === '/data' ||
+    lower.startsWith('/data/') ||
+    lower.startsWith('/.env') ||
+    lower.startsWith('/.git') ||
+    /\.(sqlite|sqlite3|sqlite-wal|sqlite-shm|db|db-wal|db-shm|bak)$/.test(lower)
+  ) {
+    res.status(403).json({ error: 'Access to server storage and configuration files is prohibited.' });
+    return;
+  }
+  next();
+});
+
 app.use(createTenantAuthRouter());
 app.use(createSafetyAndEngagementRouter());
 
@@ -704,6 +727,10 @@ app.get('/api/student/dashboard', requireAuth, requireRole('student'), (req: Aut
     badgesSummary: evaluateAndSyncStudentBadges(sid).summary,
     todayAffirmationSummary: getStudentTodayAffirmationSummary(sid),
     locationTransparency: getStudentLocationTransparency(sid),
+    weeklyCredits: Number(
+      (db.prepare('SELECT weekly_credits FROM student_profiles WHERE student_id = ?').get(sid) as { weekly_credits?: number } | undefined)
+        ?.weekly_credits ?? 0
+    ),
   });
 });
 
@@ -1901,7 +1928,16 @@ app.post('/api/arcade/score', requireAuth, requireRole('student'), (req: AuthedR
     `INSERT INTO game_sessions (id, student_id, game_key, score, cooperative_partner_id, completed_at) VALUES (?, ?, ?, ?, ?, ?)`
   ).run(id, req.user!.sub, gameKey, Math.round(score), partnerId ?? null, now);
   db.prepare('UPDATE student_profiles SET weekly_credits = weekly_credits + 3 WHERE student_id = ?').run(req.user!.sub);
-  res.status(201).json({ ok: true, id });
+  const badgeResult = evaluateAndSyncStudentBadges(req.user!.sub);
+  const creditsRow = db
+    .prepare('SELECT weekly_credits FROM student_profiles WHERE student_id = ?')
+    .get(req.user!.sub) as { weekly_credits?: number } | undefined;
+  res.status(201).json({
+    ok: true,
+    id,
+    weeklyCredits: Number(creditsRow?.weekly_credits ?? 0),
+    newlyUnlockedBadges: badgeResult.newlyUnlockedTitles,
+  });
 });
 
 // --- FRIENDS, BESTIE ACCOUNTABILITY & WEEKLY CREATIVE UNLOCKS ---
@@ -2033,13 +2069,24 @@ app.post('/api/achievements/unlock', requireAuth, requireRole('student'), (req: 
     res.status(400).json({ error: 'Unlock key is required.' });
     return;
   }
+  const cleanKey = unlockKey.trim().slice(0, 80);
+  const existing = db
+    .prepare('SELECT id FROM achievements WHERE student_id = ? AND creative_unlock_key = ?')
+    .get(req.user!.sub, cleanKey) as { id: string } | undefined;
+  if (existing) {
+    res.status(409).json({ error: 'This weekly creative unlock has already been claimed on your account.' });
+    return;
+  }
   const id = `ach-${crypto.randomUUID().slice(0, 8)}`;
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO achievements (id, student_id, category, title, description, evidence_ref, week_label, creative_unlock_key, earned_at)
      VALUES (?, ?, 'creative_design', ?, ?, 'weekly-creative-choice', 'Current Week', ?, ?)`
-  ).run(id, req.user!.sub, String(title ?? 'Creative Studio Upgrade').slice(0, 100), String(description ?? 'Selected weekly creative unlock.').slice(0, 200), unlockKey, now);
-  res.status(201).json({ ok: true, id });
+  ).run(id, req.user!.sub, String(title ?? 'Creative Studio Upgrade').slice(0, 100), String(description ?? 'Selected weekly creative unlock.').slice(0, 200), cleanKey, now);
+  const creditsRow = db
+    .prepare('SELECT weekly_credits FROM student_profiles WHERE student_id = ?')
+    .get(req.user!.sub) as { weekly_credits?: number } | undefined;
+  res.status(201).json({ ok: true, id, weeklyCredits: Number(creditsRow?.weekly_credits ?? 0) });
 });
 
 // --- NOTIFICATIONS & THREE-WAY SAFE MESSAGING ---

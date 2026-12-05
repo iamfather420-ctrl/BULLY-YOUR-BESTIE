@@ -11,7 +11,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test:security": "tsx --test tests/security-integration.test.ts",
-    "test:rbac": "tsx --test tests/auth-rbac-tenant.test.ts"
+    "test:rbac": "tsx --test tests/auth-rbac-tenant.test.ts",
+    "test:e2e": "tsx --test tests/e2e-functional.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

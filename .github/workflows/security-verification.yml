@@ -52,3 +52,9 @@ jobs:
         env:
           CI_SECURITY_SUITE: 'true'
 
+      - name: Run End-to-End Application Functional Integration tests
+        run: bun run test:e2e
+        env:
+          CI_SECURITY_SUITE: 'true'
+
+

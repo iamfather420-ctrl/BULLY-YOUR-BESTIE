@@ -2009,7 +2009,10 @@ const MathWordRocketGame: React.FC<{ onSaveScore: (score: number) => void }> = (
   );
 };
 
-export const DigitalArcadeView: React.FC<{ user: AuthUser }> = ({ user }) => {
+export const DigitalArcadeView: React.FC<{ user: AuthUser; onRefreshDashboard?: () => void }> = ({
+  user,
+  onRefreshDashboard,
+}) => {
   const [activeGame, setActiveGame] = useState<'kart-dash' | 'pattern-pulse' | 'logic-circuit' | 'rocket-coop'>('kart-dash');
   const [scores, setScores] = useState<Array<{ id: string; game_title: string; score: number; completed_at: string }>>([]);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -2027,12 +2030,17 @@ export const DigitalArcadeView: React.FC<{ user: AuthUser }> = ({ user }) => {
   const recordScore = async (gameKey: 'kart-dash' | 'pattern-pulse' | 'logic-circuit' | 'rocket-coop', score: number) => {
     if (user.role !== 'student') return;
     try {
-      await apiFetch('/api/arcade/score', {
+      const res = await apiFetch<{ ok: boolean; newlyUnlockedBadges?: string[] }>('/api/arcade/score', {
         method: 'POST',
         body: JSON.stringify({ gameKey, score }),
       });
-      setSavedNotice(`Saved ${score} pts + 3 creative credits to your profile.`);
+      const badgeNote =
+        res.newlyUnlockedBadges && res.newlyUnlockedBadges.length > 0
+          ? ` Badge unlocked: ${res.newlyUnlockedBadges.join(', ')}!`
+          : '';
+      setSavedNotice(`Saved ${score} pts + 3 creative credits to your profile.${badgeNote}`);
       loadArcade();
+      onRefreshDashboard?.();
     } catch (err) {
       setSavedNotice(err instanceof Error ? err.message : 'Unable to save arcade score.');
     }

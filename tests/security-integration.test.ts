@@ -1013,5 +1013,22 @@ describe('Workstream 6 — HTTP Security Headers, Production Demo-Login Guard & 
       `Expected 0 cross-school audit records for Willowbrook admin, found ${foreignLogs.length}`
     );
   });
+
+  test('6.4 Direct HTTP requests to /data, SQLite files, backups, or .env fail closed with 403', async () => {
+    for (const p of [
+      '/data/bully_your_bestie.sqlite',
+      '/data/backups/byb-backup.sqlite',
+      '/%64ata/bully_your_bestie.sqlite',
+      '/.env',
+      '/.git/HEAD',
+      '/anything.sqlite-wal',
+    ]) {
+      const res = await fetch(`${baseUrl}${p}`);
+      const body = await res.text();
+      assert.equal(res.status, 403, `Expected 403 for ${p}, got ${res.status}`);
+      assert.equal(body.startsWith('SQLite format 3'), false, `SQLite bytes must never be served for ${p}`);
+    }
+  });
 });
+
 
