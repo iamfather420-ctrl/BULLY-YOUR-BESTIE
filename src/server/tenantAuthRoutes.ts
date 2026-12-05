@@ -345,8 +345,8 @@ export function createTenantAuthRouter(): express.Router {
         logDevActivity('TENANT_PROVISIONED', `Provisioned isolated school tenant ${cleanSchool} (${schoolId}).`, req.user!.email, schoolId);
 
         res.status(201).json({ tenant: buildTenantPolicySummary(schoolId) });
-      } catch (err) {
-        res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to provision school tenant.' });
+      } catch {
+        res.status(500).json({ error: 'Unable to provision school tenant right now. Please try again.' });
       }
     }
   );

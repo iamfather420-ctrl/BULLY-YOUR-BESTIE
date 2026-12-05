@@ -13,3 +13,8 @@ data/
 *.db*
 *.bak
 *.backup
+*recovery-envelope*.json
+*.pem
+*.key
+*.p12
+*.pfx

@@ -49,6 +49,7 @@ export const InteractiveCampusMap: React.FC<{
   const [routeFromId, setRouteFromId] = useState<string>('');
   const [routeToId, setRouteToId] = useState<string>('');
   const [customBlockedEdges, setCustomBlockedEdges] = useState<string[]>([]);
+  const [accessibleOnly, setAccessibleOnly] = useState<boolean>(false);
   const [activeRoute, setActiveRoute] = useState<CampusRouteResult | null>(null);
   const [routingBusy, setRoutingBusy] = useState(false);
 
@@ -71,6 +72,7 @@ export const InteractiveCampusMap: React.FC<{
       const blocked = blockedEdgesOverride ?? customBlockedEdges;
       const params = new URLSearchParams();
       if (blocked.length > 0) params.set('blockedEdges', blocked.join(','));
+      if (accessibleOnly) params.set('accessibleOnly', 'true');
       const qs = params.toString() ? `?${params.toString()}` : '';
       const data = await apiFetch<CampusMapData>(`/api/academy/map${qs}`);
       setMapData(data);
@@ -97,7 +99,7 @@ export const InteractiveCampusMap: React.FC<{
     }
   }, [activePeriodId]);
 
-  // Fetch recalculated graph route whenever origin, destination, or blocked walkways change
+  // Fetch recalculated graph route whenever origin, destination, blocked walkways, or accessibility mode change
   useEffect(() => {
     if (!mapData || !routeFromId || !routeToId) return;
     let cancelled = false;
@@ -108,6 +110,9 @@ export const InteractiveCampusMap: React.FC<{
     });
     if (customBlockedEdges.length > 0) {
       params.set('blockedEdges', customBlockedEdges.join(','));
+    }
+    if (accessibleOnly) {
+      params.set('accessibleOnly', 'true');
     }
     apiFetch<{ route: CampusRouteResult; blockedEdgeIds: string[]; blockedNodeIds: string[] }>(
       `/api/academy/route?${params.toString()}`
@@ -138,7 +143,7 @@ export const InteractiveCampusMap: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [routeFromId, routeToId, customBlockedEdges.join(',')]);
+  }, [routeFromId, routeToId, customBlockedEdges.join(','), accessibleOnly]);
 
   const navigableNodes = useMemo(() => {
     if (!mapData) return [];
@@ -372,6 +377,18 @@ export const InteractiveCampusMap: React.FC<{
             >
               <Navigation className="w-3.5 h-3.5" /> Next Class Route
             </button>
+            <button
+              type="button"
+              aria-pressed={accessibleOnly}
+              onClick={() => setAccessibleOnly((v) => !v)}
+              className={`px-3 py-2 rounded-lg text-xs font-semibold border transition inline-flex items-center gap-1.5 ${
+                accessibleOnly
+                  ? 'bg-emerald-600 text-white border-emerald-600'
+                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Footprints className="w-3.5 h-3.5" /> {accessibleOnly ? 'Step-Free Route: ON' : 'Step-Free Route'}
+            </button>
             <span className="text-[11px] text-slate-500">
               Tip: Click any walkway on the map to toggle a closure and test live detouring.
             </span>
@@ -520,7 +537,12 @@ export const InteractiveCampusMap: React.FC<{
                     className="cursor-pointer"
                   >
                     <title>
-                      {edge.walkwayName} ({edge.distanceMeters}m) — {edge.blocked ? `CLOSED: ${edge.blockReason || 'Maintenance'}. Click to reopen.` : 'Open walkway. Click to close and test rerouting.'}
+                      {edge.walkwayName} ({edge.distanceMeters}m) —{' '}
+                      {edge.blocked
+                        ? `CLOSED: ${edge.blockReason || 'Maintenance'}. Click to reopen.`
+                        : !edge.accessible
+                        ? `${edge.accessibilityNote || 'Stepped outdoor walkway'}. Click to close and test rerouting.`
+                        : 'Open step-free walkway. Click to close and test rerouting.'}
                     </title>
                     {/* Wide invisible hit target for easy clicking */}
                     <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="transparent" strokeWidth="14" />
@@ -535,14 +557,16 @@ export const InteractiveCampusMap: React.FC<{
                           ? '#EF4444'
                           : isOnRoute
                           ? '#10B981'
+                          : !edge.accessible && accessibleOnly
+                          ? '#F59E0B'
                           : edge.walkwayType === 'colonnade'
                           ? '#94A3B8'
                           : '#CBD5E1'
                       }
                       strokeWidth={edge.blocked ? 3.5 : isOnRoute ? 6 : edge.walkwayType === 'courtyard_ring' ? 4 : 3}
-                      strokeDasharray={edge.blocked ? '5 4' : undefined}
+                      strokeDasharray={edge.blocked ? '5 4' : !edge.accessible && accessibleOnly ? '3 5' : undefined}
                       strokeLinecap="round"
-                      opacity={edge.blocked ? 0.9 : isOnRoute ? 0.95 : 0.72}
+                      opacity={edge.blocked ? 0.9 : isOnRoute ? 0.95 : !edge.accessible && accessibleOnly ? 0.5 : 0.72}
                     />
                     {/* Blocked walkway barrier icon */}
                     {edge.blocked && (
@@ -745,14 +769,28 @@ export const InteractiveCampusMap: React.FC<{
             {activeRoute ? (
               activeRoute.reachable ? (
                 <div className="space-y-2.5">
-                  <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 flex items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-emerald-900 dark:text-emerald-200 inline-flex items-center gap-1.5">
-                      <Footprints className="w-3.5 h-3.5" /> {activeRoute.totalDistanceMeters}m · ~{formatWalkTime(activeRoute.estimatedWalkSeconds)}
-                    </span>
-                    {activeRoute.detourActive && (
-                      <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 font-semibold text-[11px]">
-                        Detour Active
+                  <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-semibold text-emerald-900 dark:text-emerald-200 inline-flex items-center gap-1.5">
+                        <Footprints className="w-3.5 h-3.5" /> {activeRoute.totalDistanceMeters}m · ~{formatWalkTime(activeRoute.estimatedWalkSeconds)}
                       </span>
+                      <div className="flex items-center gap-1.5">
+                        {activeRoute.accessibleOnly && (
+                          <span className="px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold text-[11px]">
+                            Step-Free Route
+                          </span>
+                        )}
+                        {activeRoute.detourActive && (
+                          <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 font-semibold text-[11px]">
+                            Detour Active
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {activeRoute.accessibilitySummary && (
+                      <p className="text-[11px] text-emerald-800 dark:text-emerald-300">
+                        {activeRoute.accessibilitySummary}
+                      </p>
                     )}
                   </div>
                   <ol className="space-y-1.5 max-h-48 overflow-auto pr-1">

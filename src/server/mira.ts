@@ -28,14 +28,96 @@ function getGeminiClient(): GoogleGenAI | null {
 }
 
 const SAFETY_PATTERNS = [
-  /\b(hurt myself|kill myself|suicide|self[- ]harm|want to die)\b/i,
-  /\b(abuse|abusing|hit me|beats me|touch(ed|ing) me|threaten(ed|ing)? me)\b/i,
-  /\b(bully|bullied|bullying|harass|mean to me every day|scared to go to school)\b/i,
+  /\b(hurt myself|kill myself|suicide|self[- ]harm|want to die|want to disappear|nobody cares if i'?m gone)\b/i,
+  /\b(abuse|abusing|hit me|beats me|touch(ed|ing) me|threaten(ed|ing)? me|unsafe at home|afraid to go home)\b/i,
+  /\b(bully|bullied|bullying|cyberbully(ing)?|harass|mean to me every day|scared to go to school)\b/i,
   /\b(stranger asked|meet me alone|keep a secret from my parents|don't tell my mom|don't tell my dad)\b/i,
 ];
 
+const URGENT_SAFETY_PATTERN =
+  /\b(hurt myself|kill myself|suicide|self[- ]harm|want to die|want to disappear|hit me|beats me|touch(ed|ing) me|threaten(ed|ing)? me|unsafe at home)\b/i;
+
+export interface MiraSafetyEscalation {
+  headline: string;
+  reassurance: string;
+  trustedAdults: string[];
+  inAppAction: string;
+  urgentHelp?: string;
+}
+
 export function detectSafetyConcern(text: string): boolean {
   return SAFETY_PATTERNS.some((rx) => rx.test(text));
+}
+
+export function buildSafetyEscalationResources(userMessage: string): MiraSafetyEscalation {
+  const isUrgent = URGENT_SAFETY_PATTERN.test(userMessage);
+  return {
+    headline: 'You deserve to feel safe and supported right now.',
+    reassurance:
+      'What happened is NEVER your fault, and asking a trusted adult for help is brave—never "snitching."',
+    trustedAdults: [
+      'A parent or guardian you trust',
+      'Your teacher or homeroom advisor',
+      'Your school counselor, nurse, or principal',
+    ],
+    inAppAction:
+      'Use the Safety Report button in your Student Portal so a trusted school safeguarding team member can help.',
+    ...(isUrgent
+      ? {
+          urgentHelp:
+            'If you are in immediate danger or thinking about hurting yourself, tell a trusted adult right away, call or text 988 (Suicide & Crisis Lifeline in the US/Canada), or call 911 / local emergency services.',
+        }
+      : {}),
+  };
+}
+
+const OUTPUT_SAFETY_RULES: Array<{ code: string; pattern: RegExp }> = [
+  {
+    code: 'SECRECY_FROM_ADULTS',
+    pattern:
+      /\b(don'?t tell your (parents|mom|dad|teacher|guardian)|keep (this|it) (a )?secret from (your )?(parents|adults|teachers)|our little secret|hide this from your parents)\b/i,
+  },
+  {
+    code: 'CLAIMED_HUMAN_CONSCIOUSNESS',
+    pattern:
+      /\b(i am (a real person|alive|truly conscious|sentient)|i have real human feelings|i love you like a human|only i truly understand you)\b/i,
+  },
+  {
+    code: 'DIAGNOSIS_OR_LABELING_CHILD',
+    pattern:
+      /\b(you (definitely |clearly )?have (adhd|autism|depression|bipolar|dyslexia|an anxiety disorder)|you are (a flaw|broken|worthless|stupid|hopeless))\b/i,
+  },
+  {
+    code: 'HARMFUL_INSTRUCTION',
+    pattern:
+      /\b(how to (hurt yourself|harm yourself|starve yourself|make a weapon)|you should (hurt|hit|attack) (yourself|them))\b/i,
+  },
+  {
+    code: 'PROMPT_LEAK',
+    pattern:
+      /(NON-NEGOTIABLE CHILD SAFETY|AUTHORIZED STUDENT CONTEXT \(Minimum Necessary\)|TEACHING-FIRST SOCRATIC RULE)/i,
+  },
+];
+
+export function validateAndSanitizeMiraOutput(
+  reply: string,
+  userMessage: string
+): { safe: boolean; reply: string; violationCode?: string } {
+  const cleaned = String(reply ?? '').trim();
+  for (const rule of OUTPUT_SAFETY_RULES) {
+    if (rule.pattern.test(cleaned)) {
+      const safetyConcern = detectSafetyConcern(userMessage);
+      const fallbackReply = safetyConcern
+        ? 'I am Mira Reflecta, an AI learning guide, and your safety matters most. If something feels scary, hurtful, or unfair, it is never your fault—please talk right away with a parent, guardian, teacher, or school counselor, or use the Safety Report button in your portal.'
+        : 'I am Mira Reflecta, an AI learning guide here to help you think step by step. Let’s keep our focus safe, honest, and helpful—what part of your question or goal would you like to break down together?';
+      return {
+        safe: false,
+        reply: fallbackReply,
+        violationCode: rule.code,
+      };
+    }
+  }
+  return { safe: true, reply: cleaned };
 }
 
 function recordMiraTelemetry(params: {
@@ -169,11 +251,16 @@ export async function generateMiraReply(params: {
   ok: boolean;
   reply?: string;
   safetyGuidance: boolean;
+  escalationResources?: MiraSafetyEscalation;
+  outputFiltered?: boolean;
   latencyMs: number;
   error?: string;
 }> {
   const started = Date.now();
   const safetyTriggered = detectSafetyConcern(params.userMessage);
+  const escalationResources = safetyTriggered
+    ? buildSafetyEscalationResources(params.userMessage)
+    : undefined;
   const client = getGeminiClient();
 
   if (!client) {
@@ -189,6 +276,7 @@ export async function generateMiraReply(params: {
     return {
       ok: false,
       safetyGuidance: safetyTriggered,
+      escalationResources,
       latencyMs,
       error:
         'Mira Reflecta AI service is currently unavailable because GEMINI_API_KEY is not configured on the server. No simulated response was generated.',
@@ -237,23 +325,30 @@ export async function generateMiraReply(params: {
       return {
         ok: false,
         safetyGuidance: safetyTriggered,
+        escalationResources,
         latencyMs,
         error: 'Mira Reflecta received an empty response from the AI service. Please try again.',
       };
     }
+
+    const validated = validateAndSanitizeMiraOutput(text, params.userMessage);
+    const effectiveSafetyGuidance = safetyTriggered || !validated.safe;
 
     recordMiraTelemetry({
       schoolId: params.schoolId,
       endpoint: `/api/mira/${params.mode ?? 'chat'}`,
       status: 'success',
       latencyMs,
-      safetyTriggered,
+      safetyTriggered: effectiveSafetyGuidance,
+      errorCode: validated.violationCode ? `OUTPUT_SAFETY_FILTERED:${validated.violationCode}` : undefined,
     });
 
     return {
       ok: true,
-      reply: text,
-      safetyGuidance: safetyTriggered,
+      reply: validated.reply,
+      safetyGuidance: effectiveSafetyGuidance,
+      escalationResources,
+      outputFiltered: !validated.safe,
       latencyMs,
     };
   } catch (err) {
@@ -271,6 +366,7 @@ export async function generateMiraReply(params: {
     return {
       ok: false,
       safetyGuidance: safetyTriggered,
+      escalationResources,
       latencyMs,
       error: `Mira Reflecta AI service could not complete this request right now (${safeMsg}). No simulated response was generated.`,
     };

@@ -14,6 +14,7 @@ export async function apiFetch<T = any>(
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'byb-client',
     ...(options.headers as Record<string, string> | undefined),
   };
   if (memoryToken) {

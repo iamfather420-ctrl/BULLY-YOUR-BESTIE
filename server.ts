@@ -62,7 +62,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// Block direct HTTP access to runtime databases, backups, environment files, or Git metadata (defense-in-depth before Vite/static middleware)
+// Block direct HTTP access to runtime databases, backups, environment files, recovery envelopes, keys, or Git metadata
 app.use((req, res, next) => {
   const decodedPath = (() => {
     try {
@@ -73,11 +73,13 @@ app.use((req, res, next) => {
   })();
   const lower = decodedPath.toLowerCase();
   if (
+    lower.includes('..') ||
     lower === '/data' ||
     lower.startsWith('/data/') ||
     lower.startsWith('/.env') ||
     lower.startsWith('/.git') ||
-    /\.(sqlite|sqlite3|sqlite-wal|sqlite-shm|db|db-wal|db-shm|bak)$/.test(lower)
+    lower.includes('recovery-envelope') ||
+    /\.(sqlite|sqlite3|sqlite-wal|sqlite-shm|db|db-wal|db-shm|bak|backup|pem|key|p12|pfx)$/.test(lower)
   ) {
     res.status(403).json({ error: 'Access to server storage and configuration files is prohibited.' });
     return;
@@ -85,15 +87,93 @@ app.use((req, res, next) => {
   next();
 });
 
+// CSRF defense-in-depth for mutating /api/* requests (protects HttpOnly cookie sessions alongside SameSite=Lax)
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api/')) {
+    next();
+    return;
+  }
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    next();
+    return;
+  }
+
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+
+  // 1. Validate Origin (or Referer when Origin is omitted) strictly matches request Host
+  const sourceHeader = originHeader || refererHeader;
+  if (sourceHeader && hostHeader) {
+    let sourceHost = '';
+    try {
+      sourceHost = new URL(sourceHeader).host.toLowerCase();
+    } catch {
+      sourceHost = '';
+    }
+    if (!sourceHost || sourceHost !== hostHeader) {
+      appendTamperEvidentAudit({
+        actorId: null,
+        actorRole: null,
+        schoolId: null,
+        action: 'CSRF_ORIGIN_BLOCKED',
+        resourceType: 'csrf',
+        resourceId: req.path,
+        reason: `Cross-origin state-changing request rejected on ${method} ${req.path}`,
+        resultSummary: `host=${hostHeader}`,
+      });
+      res.status(403).json({
+        error: 'Cross-site request blocked for account safety.',
+        code: 'CSRF_VALIDATION_FAILED',
+      });
+      return;
+    }
+  }
+
+  // 2. When authenticated via HttpOnly session cookie (without explicit Bearer/API key), require custom X-Requested-With header
+  const rawCookie = String(req.headers.cookie || '');
+  const hasSessionCookie = rawCookie.split(';').some((p) => p.trim().startsWith('byb_session='));
+  const hasBearer = typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ');
+  const hasApiKey = Boolean(req.headers['x-api-key']);
+  const xrw = String(req.headers['x-requested-with'] || '').trim().toLowerCase();
+
+  if (hasSessionCookie && !hasBearer && !hasApiKey && xrw !== 'byb-client') {
+    appendTamperEvidentAudit({
+      actorId: null,
+      actorRole: null,
+      schoolId: null,
+      action: 'CSRF_HEADER_BLOCKED',
+      resourceType: 'csrf',
+      resourceId: req.path,
+      reason: `Cookie-authenticated ${method} ${req.path} missing X-Requested-With header`,
+      resultSummary: 'Blocked potential cross-site form submission',
+    });
+    res.status(403).json({
+      error: 'Missing required client safety header for cookie-authenticated request.',
+      code: 'CSRF_VALIDATION_FAILED',
+    });
+    return;
+  }
+
+  next();
+});
+
 app.use(createTenantAuthRouter());
 app.use(createSafetyAndEngagementRouter());
 
-// Lightweight in-memory rate limiter for auth & AI endpoints
+// Bounded in-memory rate limiter for auth, AI, messaging & safety endpoints
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 function rateLimit(maxReqs: number, windowMs: number) {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const key = `${req.path}:${req.ip || 'local'}`;
     const now = Date.now();
+    if (rateBuckets.size > 500) {
+      for (const [k, v] of rateBuckets.entries()) {
+        if (now > v.resetAt) rateBuckets.delete(k);
+      }
+    }
+    const actorPart = (req as AuthedRequest).user?.sub || req.ip || 'local';
+    const key = `${req.path}:${actorPart}`;
     const bucket = rateBuckets.get(key);
     if (!bucket || now > bucket.resetAt) {
       rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
@@ -102,7 +182,9 @@ function rateLimit(maxReqs: number, windowMs: number) {
     }
     bucket.count += 1;
     if (bucket.count > maxReqs) {
-      res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
+      const retrySec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      res.status(429).json({ error: 'Too many requests right now. Please pause for a moment and try again.' });
       return;
     }
     next();
@@ -164,9 +246,9 @@ app.get('/api/health', (_req, res) => {
       mira: getMiraAvailabilityStatus(),
       timestamp: new Date().toISOString(),
     });
-  } catch (err) {
+  } catch {
     DB_META.queryErrors += 1;
-    res.status(503).json({ ok: false, database: 'error', error: err instanceof Error ? err.message : String(err) });
+    res.status(503).json({ ok: false, database: 'error', error: 'Service temporarily unavailable.' });
   }
 });
 
@@ -579,9 +661,9 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
     logAudit({ actorId: id, actorRole: safeRole, schoolId: targetSchoolId, action: 'REGISTER', resourceType: 'user', resourceId: id });
     setSessionCookie(res, session.token, session.expiresAt);
     res.status(201).json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(id) });
-  } catch (err) {
+  } catch {
     DB_META.queryErrors += 1;
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Registration failed.' });
+    res.status(500).json({ error: 'Registration could not be completed right now. Please try again.' });
   }
 });
 
@@ -1400,10 +1482,21 @@ function parseCsvParam(raw: unknown): string[] {
     .slice(0, 40);
 }
 
+function isSafeCampusNodeId(value: string): boolean {
+  return /^[a-zA-Z0-9._:-]{1,80}$/.test(value);
+}
+
 function buildStudentCampusMapState(
   sid: string,
   schoolId: string,
-  opts?: { fromId?: string; toId?: string; blockedEdges?: string[]; blockedNodes?: string[]; nowTime?: string }
+  opts?: {
+    fromId?: string;
+    toId?: string;
+    blockedEdges?: string[];
+    blockedNodes?: string[];
+    nowTime?: string;
+    accessibleOnly?: boolean;
+  }
 ) {
   const todayStr = new Date().toISOString().slice(0, 10);
   const userRow = db
@@ -1600,7 +1693,9 @@ function buildStudentCampusMapState(
   const routeFrom = opts?.fromId || currentPeriodId;
   const routeTo = opts?.toId || nextPeriodId;
   const activeRoute =
-    routeFrom && routeTo ? findCampusRoute(graph, routeFrom, routeTo) : null;
+    routeFrom && routeTo
+      ? findCampusRoute(graph, routeFrom, routeTo, { accessibleOnly: Boolean(opts?.accessibleOnly) })
+      : null;
 
   return {
     schoolName: userRow?.school_name || 'My Academy',
@@ -1620,9 +1715,14 @@ function buildStudentCampusMapState(
 app.get('/api/academy/map', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
   const fromId = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : undefined;
   const toId = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim() : undefined;
+  if ((fromId && !isSafeCampusNodeId(fromId)) || (toId && !isSafeCampusNodeId(toId))) {
+    res.status(400).json({ error: 'Invalid campus node identifier.' });
+    return;
+  }
   const nowTime = typeof req.query.nowTime === 'string' && req.query.nowTime.trim() ? req.query.nowTime.trim() : undefined;
   const blockedEdges = parseCsvParam(req.query.blockedEdges);
   const blockedNodes = parseCsvParam(req.query.blockedNodes);
+  const accessibleOnly = req.query.accessibleOnly === 'true' || req.query.accessibleOnly === '1';
 
   const payload = buildStudentCampusMapState(req.user!.sub, req.user!.schoolId, {
     fromId,
@@ -1630,6 +1730,7 @@ app.get('/api/academy/map', requireAuth, requireRole('student'), (req: AuthedReq
     blockedEdges,
     blockedNodes,
     nowTime,
+    accessibleOnly,
   });
   res.json(payload);
 });
@@ -1641,9 +1742,14 @@ app.get('/api/academy/route', requireAuth, requireRole('student'), (req: AuthedR
     res.status(400).json({ error: 'Both "from" and "to" campus node IDs are required.' });
     return;
   }
+  if (!isSafeCampusNodeId(fromId) || !isSafeCampusNodeId(toId)) {
+    res.status(400).json({ error: 'Invalid campus node identifier format.' });
+    return;
+  }
   const blockedEdges = parseCsvParam(req.query.blockedEdges);
   const blockedNodes = parseCsvParam(req.query.blockedNodes);
   const nowTime = typeof req.query.nowTime === 'string' && req.query.nowTime.trim() ? req.query.nowTime.trim() : undefined;
+  const accessibleOnly = req.query.accessibleOnly === 'true' || req.query.accessibleOnly === '1';
 
   const mapState = buildStudentCampusMapState(req.user!.sub, req.user!.schoolId, {
     fromId,
@@ -1651,6 +1757,7 @@ app.get('/api/academy/route', requireAuth, requireRole('student'), (req: AuthedR
     blockedEdges,
     blockedNodes,
     nowTime,
+    accessibleOnly,
   });
   res.json({
     route: mapState.activeRoute,
@@ -1808,7 +1915,7 @@ app.get('/api/mira/state', requireAuth, requireTenantContext(), requirePrivateSt
   });
 });
 
-app.post('/api/mira/chat', requireAuth, requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:mira'), async (req: AuthedRequest, res) => {
+app.post('/api/mira/chat', requireAuth, rateLimit(30, 60_000), requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:mira'), async (req: AuthedRequest, res) => {
   const sid = req.user!.sub;
   const { message, subject = 'General', conversationId, mode = 'tutor' } = req.body ?? {};
   if (typeof message !== 'string' || !message.trim()) {
@@ -1904,6 +2011,7 @@ app.post('/api/mira/chat', requireAuth, requireTenantContext(), requirePrivateSt
     res.status(503).json({
       error: result.error,
       safetyGuidance: result.safetyGuidance,
+      escalationResources: result.escalationResources ?? null,
       unavailable: true,
     });
     return;
@@ -1935,6 +2043,8 @@ app.post('/api/mira/chat', requireAuth, requireTenantContext(), requirePrivateSt
     conversationId: cid,
     reply: result.reply,
     safetyGuidance: result.safetyGuidance,
+    escalationResources: result.escalationResources ?? null,
+    outputFiltered: Boolean(result.outputFiltered),
     latencyMs: result.latencyMs,
     messages: nextHistory,
   });
@@ -2517,6 +2627,47 @@ function getAuthorizedContactsFor(userId: string, role: string, schoolId: string
   return [];
 }
 
+function moderateChildMessage(rawBody: string, senderRole: string): {
+  status: 'approved' | 'flagged' | 'blocked';
+  reason?: string;
+  guidance?: string;
+} {
+  const text = rawBody.trim();
+  // Block grooming, secrecy from parents, off-platform meetups, or severe threats
+  if (
+    /\b(don'?t tell (your )?(mom|dad|parents?|teacher)|keep (this|it) a secret from|meet me alone|come to my house alone|send me (a )?(pic|photo) of yourself)\b/i.test(text) ||
+    /\b(i will (kill|hurt|beat) you|go kill yourself)\b/i.test(text)
+  ) {
+    return {
+      status: 'blocked',
+      reason: 'Blocked unsafe secrecy, off-platform meetup, or severe threat language.',
+      guidance:
+        'This message was blocked to keep everyone safe. Never keep secrets from trusted adults or agree to meet alone. If someone makes you feel unsafe, talk to a parent, teacher, or use the Safety Report button.',
+    };
+  }
+  // Protect children from accidentally sharing private contact info / PII in student messages
+  if (
+    senderRole === 'student' &&
+    (/\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b/.test(text) ||
+      /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(text) ||
+      /\b\d{2,5}\s+[A-Za-z]{2,}\s+(street|st\.?|avenue|ave\.?|road|rd\.?|lane|ln\.?|drive|dr\.?|boulevard|blvd\.?)\b/i.test(text))
+  ) {
+    return {
+      status: 'blocked',
+      reason: 'Blocked personal contact information (phone, email, or street address) in student message.',
+      guidance:
+        'For your safety, please do not share phone numbers, email addresses, or home addresses in messages. Keep your personal information private!',
+    };
+  }
+  if (/\b(stupid|idiot|hate you|loser|shut up|kill|threat)\b/i.test(text)) {
+    return {
+      status: 'flagged',
+      reason: 'Automated moderation flag on message language.',
+    };
+  }
+  return { status: 'approved' };
+}
+
 app.get('/api/messages', requireAuth, (req: AuthedRequest, res) => {
   const uid = req.user!.sub;
   const contacts = getAuthorizedContactsFor(uid, req.user!.role, req.user!.schoolId);
@@ -2526,7 +2677,7 @@ app.get('/api/messages', requireAuth, (req: AuthedRequest, res) => {
        FROM messages m
        JOIN users su ON su.id = m.sender_id
        JOIN users ru ON ru.id = m.recipient_id
-       WHERE (m.sender_id = ? OR m.recipient_id = ?) AND m.school_id = ?
+       WHERE (m.sender_id = ? OR m.recipient_id = ?) AND m.school_id = ? AND m.moderation_status != 'blocked'
        ORDER BY m.created_at DESC LIMIT 60`
     )
     .all(uid, uid, req.user!.schoolId);
@@ -2551,7 +2702,7 @@ app.get('/api/messages', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
-app.post('/api/messages', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/messages', requireAuth, rateLimit(40, 60_000), (req: AuthedRequest, res) => {
   const uid = req.user!.sub;
   const { recipientId, body } = req.body ?? {};
   if (typeof recipientId !== 'string' || typeof body !== 'string' || !body.trim()) {
@@ -2567,23 +2718,56 @@ app.post('/api/messages', requireAuth, (req: AuthedRequest, res) => {
   const id = `msg-${crypto.randomUUID().slice(0, 8)}`;
   const now = new Date().toISOString();
   const threadKey = [uid, recipientId].sort().join('__');
-  const flagged = /\b(stupid|idiot|hate you|loser|shut up|kill|threat)\b/i.test(body);
-  db.prepare(
-    `INSERT INTO messages (id, school_id, sender_id, recipient_id, thread_key, body, moderation_status, is_read, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
-  ).run(id, req.user!.schoolId, uid, recipientId, threadKey, body.trim().slice(0, 1000), flagged ? 'flagged' : 'approved', now);
+  const moderation = moderateChildMessage(body, req.user!.role);
 
-  if (flagged) {
+  if (moderation.status === 'blocked') {
     db.prepare(
       `INSERT INTO safety_reports (id, reporter_id, school_id, category, description, target_user_id, evidence_json, status, created_at, updated_at)
        VALUES (?, ?, ?, 'inappropriate_message', ?, ?, ?, 'RECEIVED', ?, ?)`
-    ).run(`sr-${crypto.randomUUID().slice(0, 8)}`, uid, req.user!.schoolId, 'Automated moderation flag on message language.', uid, JSON.stringify({ messageId: id }), now, now);
+    ).run(
+      `sr-${crypto.randomUUID().slice(0, 8)}`,
+      uid,
+      req.user!.schoolId,
+      moderation.reason || 'Blocked unsafe message prior to delivery.',
+      uid,
+      JSON.stringify({ blockedBeforeDelivery: true, recipientId }),
+      now,
+      now
+    );
+    logAudit({
+      actorId: uid,
+      actorRole: req.user!.role,
+      schoolId: req.user!.schoolId,
+      action: 'CHILD_SAFETY_MESSAGE_BLOCKED',
+      resourceType: 'message',
+      resourceId: id,
+      details: { reason: moderation.reason },
+    });
+    res.status(422).json({
+      error: moderation.guidance,
+      blocked: true,
+      moderationStatus: 'blocked',
+      safetyGuidance: moderation.guidance,
+    });
+    return;
   }
-  res.status(201).json({ ok: true, id, moderationStatus: flagged ? 'flagged' : 'approved' });
+
+  db.prepare(
+    `INSERT INTO messages (id, school_id, sender_id, recipient_id, thread_key, body, moderation_status, is_read, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
+  ).run(id, req.user!.schoolId, uid, recipientId, threadKey, body.trim().slice(0, 1000), moderation.status, now);
+
+  if (moderation.status === 'flagged') {
+    db.prepare(
+      `INSERT INTO safety_reports (id, reporter_id, school_id, category, description, target_user_id, evidence_json, status, created_at, updated_at)
+       VALUES (?, ?, ?, 'inappropriate_message', ?, ?, ?, 'RECEIVED', ?, ?)`
+    ).run(`sr-${crypto.randomUUID().slice(0, 8)}`, uid, req.user!.schoolId, moderation.reason || 'Automated moderation flag on message language.', uid, JSON.stringify({ messageId: id }), now, now);
+  }
+  res.status(201).json({ ok: true, id, moderationStatus: moderation.status });
 });
 
 // --- SAFEGUARDING & PRIVACY (EXPORT / DELETE) ---
-app.post('/api/safety/report', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/safety/report', requireAuth, rateLimit(20, 60_000), (req: AuthedRequest, res) => {
   const { category = 'bullying', description, targetUserId } = req.body ?? {};
   if (typeof description !== 'string' || description.trim().length < 5) {
     res.status(400).json({ error: 'Please share a brief description so a trusted adult can help.' });
@@ -3166,7 +3350,7 @@ app.post('/api/admin/tests/run', requireAuth, requireRole('admin'), (req: Authed
 app.post('/api/admin/db/backup', requireAuth, requireRole('admin'), (_req, res) => {
   const created = createDatabaseBackup();
   if (!created.ok) {
-    res.status(500).json(created);
+    res.status(500).json({ ok: false, error: 'Database backup could not be completed. Check server storage availability.' });
     return;
   }
   const verified = verifyDatabaseBackup();

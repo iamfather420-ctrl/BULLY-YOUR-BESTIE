@@ -655,6 +655,7 @@ export interface CampusMapEdge {
   walkwayType: 'quad_path' | 'courtyard_ring' | 'colonnade' | 'wing_access';
   distanceMeters: number;
   accessible: boolean;
+  accessibilityNote?: string | null;
   blocked: boolean;
   blockReason?: string | null;
 }
@@ -682,6 +683,8 @@ export interface CampusRouteResult {
   totalDistanceMeters: number;
   estimatedWalkSeconds: number;
   detourActive: boolean;
+  accessibleOnly: boolean;
+  accessibilitySummary?: string;
   unreachableReason?: string | null;
 }
 

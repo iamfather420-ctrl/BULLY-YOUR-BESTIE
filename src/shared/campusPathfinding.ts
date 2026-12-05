@@ -132,7 +132,8 @@ export function buildCampusGraph(input: CampusGraphInput): CampusGraph {
     fromId: string,
     toId: string,
     walkwayName: string,
-    walkwayType: CampusMapEdge['walkwayType']
+    walkwayType: CampusMapEdge['walkwayType'],
+    accessibilityOpts?: { accessible?: boolean; accessibilityNote?: string | null }
   ) => {
     if (fromId === toId) return;
     const a = nodeById.get(fromId);
@@ -156,7 +157,8 @@ export function buildCampusGraph(input: CampusGraphInput): CampusGraph {
       walkwayName,
       walkwayType,
       distanceMeters: euclideanMeters(a, b),
-      accessible: true,
+      accessible: accessibilityOpts?.accessible ?? true,
+      accessibilityNote: accessibilityOpts?.accessibilityNote ?? null,
       blocked,
       blockReason,
     });
@@ -174,13 +176,19 @@ export function buildCampusGraph(input: CampusGraphInput): CampusGraph {
   addEdge('walk-east', 'walk-south', 'Southeast Courtyard Path', 'courtyard_ring');
   addEdge('walk-south', 'walk-west', 'Southwest Courtyard Path', 'courtyard_ring');
 
-  // 3. Outer campus landmark walkways
+  // 3. Outer campus landmark walkways (outdoor terrace/perimeter stone steps marked accessible: false)
   addEdge('zone-gardens', 'walk-west', 'West Garden Walkway', 'wing_access');
-  addEdge('zone-gardens', 'walk-south', 'Botanical Terrace Path', 'wing_access');
+  addEdge('zone-gardens', 'walk-south', 'Botanical Terrace Path', 'wing_access', {
+    accessible: false,
+    accessibilityNote: 'Outdoor stone steps — switch to Step-Free Route to use covered ramps',
+  });
   addEdge('zone-library', 'walk-east', 'East Library Promenade', 'wing_access');
   addEdge('zone-library', 'walk-south', 'Reading Courtyard Path', 'wing_access');
   addEdge('zone-pavilion', 'walk-south', 'Pavilion Central Walk', 'wing_access');
-  addEdge('zone-gardens', 'zone-pavilion', 'South Garden Perimeter Path', 'wing_access');
+  addEdge('zone-gardens', 'zone-pavilion', 'South Garden Perimeter Path', 'wing_access', {
+    accessible: false,
+    accessibilityNote: 'Stepped garden trail — switch to Step-Free Route to use covered courtyard walkways',
+  });
   addEdge('zone-library', 'zone-pavilion', 'South Library Perimeter Path', 'wing_access');
 
   // 4. Agenda classroom connections:
@@ -225,16 +233,22 @@ export function buildCampusGraph(input: CampusGraphInput): CampusGraph {
 }
 
 /**
- * Computes the shortest accessible route between two campus nodes using A* search
+ * Computes the shortest route between two campus nodes using A* search
  * (with admissible Euclidean distance heuristic over real walkway graph edges).
- * Respects blocked walkways and closed nodes; returns reachable: false honestly when no path exists.
+ * Respects blocked walkways, closed nodes, and optional step-free accessibleOnly routing.
+ * Returns reachable: false honestly when no valid path exists.
  */
 export function findCampusRoute(
   graph: CampusGraph,
   fromNodeId: string,
   toNodeId: string,
-  options?: { extraBlockedEdgeIds?: string[]; extraBlockedNodeIds?: string[] }
+  options?: {
+    extraBlockedEdgeIds?: string[];
+    extraBlockedNodeIds?: string[];
+    accessibleOnly?: boolean;
+  }
 ): CampusRouteResult {
+  const accessibleOnly = Boolean(options?.accessibleOnly);
   const nodeById = new Map<string, CampusMapNode>();
   for (const n of graph.nodes) nodeById.set(n.id, n);
 
@@ -255,6 +269,7 @@ export function findCampusRoute(
       totalDistanceMeters: 0,
       estimatedWalkSeconds: 0,
       detourActive: false,
+      accessibleOnly,
       unreachableReason: !startNode
         ? 'Starting campus location was not found on today’s map.'
         : 'Destination campus location was not found on today’s map.',
@@ -284,6 +299,7 @@ export function findCampusRoute(
       totalDistanceMeters: 0,
       estimatedWalkSeconds: 0,
       detourActive: false,
+      accessibleOnly,
       unreachableReason:
         goalNode.blockReason || `${goalNode.title} is currently closed or cancelled on today’s schedule.`,
     };
@@ -313,14 +329,22 @@ export function findCampusRoute(
       totalDistanceMeters: 0,
       estimatedWalkSeconds: 0,
       detourActive: false,
+      accessibleOnly,
+      accessibilitySummary: accessibleOnly ? 'Step-free route verified (already at destination).' : undefined,
       unreachableReason: null,
     };
   }
 
-  const runAStar = (ignoreBlocked: boolean): { pathNodeIds: string[]; pathEdgeIds: string[]; totalDistanceMeters: number } | null => {
+  const runAStar = (
+    ignoreBlocked: boolean,
+    enforceAccessible: boolean
+  ): { pathNodeIds: string[]; pathEdgeIds: string[]; totalDistanceMeters: number } | null => {
     const adjacency = new Map<string, Array<{ neighborId: string; edge: CampusMapEdge }>>();
     for (const edge of graph.edges) {
-      const isBlocked = !ignoreBlocked && (edge.blocked || blockedEdges.has(edge.id) || blockedNodes.has(edge.from) || blockedNodes.has(edge.to));
+      if (enforceAccessible && !edge.accessible) continue;
+      const isBlocked =
+        !ignoreBlocked &&
+        (edge.blocked || blockedEdges.has(edge.id) || blockedNodes.has(edge.from) || blockedNodes.has(edge.to));
       if (isBlocked) continue;
       if (!adjacency.has(edge.from)) adjacency.set(edge.from, []);
       if (!adjacency.has(edge.to)) adjacency.set(edge.to, []);
@@ -379,7 +403,7 @@ export function findCampusRoute(
     return null;
   };
 
-  const found = runAStar(false);
+  const found = runAStar(false, accessibleOnly);
   if (!found) {
     return {
       fromNodeId,
@@ -394,12 +418,15 @@ export function findCampusRoute(
       totalDistanceMeters: 0,
       estimatedWalkSeconds: 0,
       detourActive: false,
-      unreachableReason: `No open campus walkway connects ${startNode.title} to ${goalNode.title} because connecting paths are currently blocked.`,
+      accessibleOnly,
+      unreachableReason: accessibleOnly
+        ? `No open step-free accessible walkway currently connects ${startNode.title} to ${goalNode.title}.`
+        : `No open campus walkway connects ${startNode.title} to ${goalNode.title} because connecting paths are currently blocked.`,
     };
   }
 
-  // Check if active closures forced a detour compared to the unblocked baseline
-  const baseline = blockedEdges.size > 0 || blockedNodes.size > 0 ? runAStar(true) : null;
+  // Check if active closures or step-free filtering forced a detour compared to the unblocked baseline
+  const baseline = blockedEdges.size > 0 || blockedNodes.size > 0 || accessibleOnly ? runAStar(true, false) : null;
   const detourActive = Boolean(
     baseline &&
       (found.totalDistanceMeters > baseline.totalDistanceMeters ||
@@ -435,6 +462,13 @@ export function findCampusRoute(
     };
   });
 
+  const usesSteppedTrail = found.pathEdgeIds.some((id) => edgeById.get(id)?.accessible === false);
+  const accessibilitySummary = accessibleOnly
+    ? 'Step-free accessible route active — avoids all outdoor stone steps.'
+    : usesSteppedTrail
+    ? 'Includes an outdoor stepped trail. Toggle Step-Free Route for covered ramps.'
+    : 'All walkways on this route are step-free.';
+
   return {
     fromNodeId,
     toNodeId,
@@ -448,6 +482,8 @@ export function findCampusRoute(
     totalDistanceMeters: found.totalDistanceMeters,
     estimatedWalkSeconds: Math.max(15, Math.round(found.totalDistanceMeters / WALK_SPEED_MPS)),
     detourActive,
+    accessibleOnly,
+    accessibilitySummary,
     unreachableReason: null,
   };
 }
