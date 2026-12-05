@@ -8,9 +8,8 @@ coverage/
 !.env.example
 data/
 *.sqlite
-*.sqlite-wal
-*.sqlite-shm
+*.sqlite*
 *.db
-*.db-wal
-*.db-shm
-
+*.db*
+*.bak
+*.backup
