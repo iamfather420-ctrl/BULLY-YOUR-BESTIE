@@ -22,6 +22,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Reject committed database and SQLite sidecar artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          matches="$(git ls-files | grep -Eiq '(^|/)([^/]*\.(sqlite|sqlite3|db)([-.](wal|shm))?|[^/]*\.(sqlite|sqlite3|db)\.(bak|backup|old)|[^/]*\.(db|sqlite|sqlite3)\.(gz|zip))$' && git ls-files | grep -Ei '(^|/)([^/]*\.(sqlite|sqlite3|db)([-.](wal|shm))?|[^/]*\.(sqlite|sqlite3|db)\.(bak|backup|old)|[^/]*\.(db|sqlite|sqlite3)\.(gz|zip))$' || true)"
+          if [[ -n "$matches" ]]; then
+            echo "::error::Database artifacts must never be committed:"
+            printf '%s\n' "$matches"
+            exit 1
+          fi
+          echo "No tracked SQLite/database files, WAL/SHM sidecars, or database backup archives found."
+
       - name: Setup Node.js 22 (runtime for better-sqlite3 & node:test)
         uses: actions/setup-node@v4
         with:
@@ -44,7 +56,6 @@ jobs:
       - name: Run real API & SQLite security integration tests
         run: bun run test:security
         env:
-          # Ephemeral per-run test keys generated dynamically by tests (never committed)
           CI_SECURITY_SUITE: 'true'
 
       - name: Run Core Auth, RBAC & Multi-Tenant Isolation tests
@@ -66,5 +77,3 @@ jobs:
         run: bun run test:pathfinding
         env:
           CI_SECURITY_SUITE: 'true'
-
-
