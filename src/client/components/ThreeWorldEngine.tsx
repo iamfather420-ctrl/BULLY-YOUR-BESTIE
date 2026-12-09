@@ -2,8 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { ChevronDown, ChevronUp, Compass, DoorOpen, Eye, RotateCw } from 'lucide-react';
-import type { AvatarConfig, GraphicsQuality, PlacedObject, TimetableEntry } from '../../shared/types';
+import { ChevronDown, ChevronUp, Compass, DoorOpen, Eye, RotateCw, Sparkles } from 'lucide-react';
+import type { AvatarConfig, GraphicsQuality, PlacedObject, RoomVisitorPresence, TimetableEntry } from '../../shared/types';
 import { ACADEMY_LOCATIONS } from '../../shared/curriculum';
 
 function detectSoftwareGl(): boolean {
@@ -261,17 +261,28 @@ function createWhiteboardTexture(
   return tex;
 }
 
-function createSkyDome(topHex: string, horizonHex: string): THREE.Mesh {
+function createSkyDome(topHex: string, horizonHex: string, starry = false): THREE.Mesh {
   const c = document.createElement('canvas');
-  c.width = 64;
+  c.width = 256;
   c.height = 256;
   const ctx = c.getContext('2d')!;
   const grad = ctx.createLinearGradient(0, 0, 0, 256);
   grad.addColorStop(0, topHex);
   grad.addColorStop(0.58, horizonHex);
-  grad.addColorStop(1, '#F8FAFC');
+  grad.addColorStop(1, starry ? '#0F172A' : '#F8FAFC');
   ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 64, 256);
+  ctx.fillRect(0, 0, 256, 256);
+  if (starry) {
+    for (let i = 0; i < 140; i++) {
+      const sx = (i * 73) % 256;
+      const sy = (i * 41) % 145;
+      const r = i % 5 === 0 ? 1.8 : 0.9;
+      ctx.fillStyle = i % 3 === 0 ? '#BAE6FD' : '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -280,6 +291,139 @@ function createSkyDome(topHex: string, horizonHex: string): THREE.Mesh {
     new THREE.MeshBasicMaterial({ map: tex, side: THREE.BackSide, fog: false })
   );
   return dome;
+}
+
+function createPortalVortexTexture(primaryHex: string, innerHex: string): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  const grad = ctx.createRadialGradient(128, 128, 10, 128, 128, 126);
+  grad.addColorStop(0, '#FFFFFF');
+  grad.addColorStop(0.28, innerHex);
+  grad.addColorStop(0.72, primaryHex);
+  grad.addColorStop(1, '#0F172A');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 256);
+
+  // Aperture-style swirling energy rings
+  for (let i = 0; i < 7; i++) {
+    ctx.strokeStyle = i % 2 === 0 ? 'rgba(255,255,255,0.65)' : 'rgba(255,255,255,0.28)';
+    ctx.lineWidth = 4 - i * 0.35;
+    ctx.beginPath();
+    ctx.arc(128, 128, 22 + i * 15, i * 0.7, i * 0.7 + Math.PI * 1.45);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createStoneBlockTexture(baseHex: string): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = baseHex;
+  ctx.fillRect(0, 0, 256, 256);
+  // Crisp beveled Minecraft/Fortnite architectural stone grid
+  ctx.strokeStyle = 'rgba(15,23,42,0.24)';
+  ctx.lineWidth = 4;
+  for (let y = 0; y < 256; y += 64) {
+    const off = (y / 64) % 2 === 0 ? 0 : 64;
+    for (let x = -64; x < 256; x += 128) {
+      ctx.fillStyle = (x + y) % 128 === 0 ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)';
+      ctx.fillRect(x + off + 3, y + 3, 122, 58);
+      ctx.strokeRect(x + off, y, 128, 64);
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+
+function createNameplateSprite(label: string, accentHex = '#0EA5E9'): THREE.Sprite {
+  const c = document.createElement('canvas');
+  c.width = 320;
+  c.height = 72;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+  ctx.fillRect(6, 6, 308, 60);
+  ctx.strokeStyle = accentHex;
+  ctx.lineWidth = 4;
+  ctx.strokeRect(6, 6, 308, 60);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = '700 24px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(label.slice(0, 22), 160, 44);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(1.9, 0.44, 1);
+  return sprite;
+}
+
+function buildPortalArchway(
+  variant: 'blue' | 'orange',
+  label: string,
+  portalDest?: string
+): THREE.Group {
+  const g = new THREE.Group();
+  const primary = variant === 'blue' ? '#0EA5E9' : '#F97316';
+  const inner = variant === 'blue' ? '#BAE6FD' : '#FDE68A';
+  const frameMat = new THREE.MeshStandardMaterial({
+    color: '#1E293B',
+    roughness: 0.28,
+    metalness: 0.78,
+  });
+  const glowRingMat = new THREE.MeshStandardMaterial({
+    color: primary,
+    emissive: primary,
+    emissiveIntensity: 1.05,
+    roughness: 0.18,
+    metalness: 0.3,
+  });
+
+  // Base aperture plinth
+  const plinth = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.22, 0.76), frameMat);
+  plinth.position.y = 0.11;
+  plinth.castShadow = true;
+  g.add(plinth);
+
+  // Outer sculpted portal torus stretched into iconic Portal oval
+  const outerRing = new THREE.Mesh(new THREE.TorusGeometry(0.95, 0.13, 14, 36), frameMat);
+  outerRing.scale.set(0.86, 1.32, 0.85);
+  outerRing.position.y = 1.48;
+  outerRing.castShadow = true;
+  g.add(outerRing);
+
+  const neonRing = new THREE.Mesh(new THREE.TorusGeometry(0.84, 0.065, 12, 36), glowRingMat);
+  neonRing.scale.set(0.86, 1.32, 0.85);
+  neonRing.position.y = 1.48;
+  g.add(neonRing);
+
+  // Swirling portal vortex core
+  const vortexTex = createPortalVortexTexture(primary, inner);
+  const vortex = new THREE.Mesh(
+    new THREE.CircleGeometry(0.8, 28),
+    new THREE.MeshBasicMaterial({ map: vortexTex, side: THREE.DoubleSide })
+  );
+  vortex.scale.set(0.84, 1.28, 1);
+  vortex.position.y = 1.48;
+  g.add(vortex);
+
+  // Floating legible portal destination nameplate
+  const badge = createNameplateSprite(label, primary);
+  badge.position.set(0, 3.05, 0);
+  g.add(badge);
+
+  if (portalDest) {
+    g.userData.portalDest = portalDest;
+  }
+  return g;
 }
 
 /* ============================================================================
@@ -693,6 +837,220 @@ function buildCompositeFurniture(obj: PlacedObject): THREE.Group {
       g.add(pole, board, rim);
       break;
     }
+    case 'stone_block': {
+      const stoneTex = createStoneBlockTexture(obj.color || '#94A3B8');
+      const block = new THREE.Mesh(
+        new THREE.BoxGeometry(1.5, 1.5, 1.5),
+        new THREE.MeshStandardMaterial({ map: stoneTex, roughness: 0.78, metalness: 0.08 })
+      );
+      block.position.y = 0.75;
+      block.castShadow = true;
+      block.receiveShadow = true;
+      const cap = new THREE.Mesh(
+        new THREE.BoxGeometry(1.58, 0.12, 1.58),
+        new THREE.MeshStandardMaterial({ color: '#CBD5E1', roughness: 0.65 })
+      );
+      cap.position.y = 1.48;
+      g.add(block, cap);
+      break;
+    }
+    case 'wood_wall': {
+      const plankTex = createWoodTexture(obj.color || '#B45309', '#451A03', 2, 2);
+      const wall = new THREE.Mesh(
+        new THREE.BoxGeometry(2.2, 2.3, 0.24),
+        new THREE.MeshStandardMaterial({ map: plankTex, roughness: 0.72, metalness: 0.05 })
+      );
+      wall.position.y = 1.15;
+      wall.castShadow = true;
+      wall.receiveShadow = true;
+      for (const px of [-1.05, 1.05]) {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.18, 2.38, 0.3), woodMat);
+        post.position.set(px, 1.19, 0);
+        g.add(post);
+      }
+      const brace = new THREE.Mesh(new THREE.BoxGeometry(2.15, 0.14, 0.28), lightWoodMat);
+      brace.position.set(0, 1.15, 0);
+      brace.rotation.z = 0.48;
+      g.add(wall, brace);
+      break;
+    }
+    case 'glass_wall': {
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(2.2, 2.3, 0.2), metalMat);
+      frame.position.y = 1.15;
+      const glass = new THREE.Mesh(
+        new THREE.BoxGeometry(1.96, 2.04, 0.24),
+        new THREE.MeshStandardMaterial({
+          color: '#BAE6FD',
+          emissive: obj.color || '#38BDF8',
+          emissiveIntensity: 0.28,
+          roughness: 0.12,
+          metalness: 0.55,
+          transparent: true,
+          opacity: 0.78,
+        })
+      );
+      glass.position.y = 1.15;
+      const mullion = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.08, 0.26), metalMat);
+      mullion.position.y = 1.15;
+      g.add(frame, glass, mullion);
+      break;
+    }
+    case 'roof_gable': {
+      const roofMat = new THREE.MeshStandardMaterial({ color: obj.color || '#DC2626', roughness: 0.55, metalness: 0.12 });
+      const leftSlope = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.14, 1.65), roofMat);
+      leftSlope.position.set(0, 0.58, -0.58);
+      leftSlope.rotation.x = -0.56;
+      leftSlope.castShadow = true;
+      const rightSlope = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.14, 1.65), roofMat);
+      rightSlope.position.set(0, 0.58, 0.58);
+      rightSlope.rotation.x = 0.56;
+      rightSlope.castShadow = true;
+      const ridge = new THREE.Mesh(new THREE.BoxGeometry(2.66, 0.18, 0.2), woodMat);
+      ridge.position.y = 1.02;
+      g.add(leftSlope, rightSlope, ridge);
+      break;
+    }
+    case 'stair_ramp': {
+      const rampMat = new THREE.MeshStandardMaterial({ color: obj.color || '#D97706', roughness: 0.62 });
+      for (let s = 0; s < 6; s++) {
+        const step = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.26, 0.42), rampMat);
+        step.position.set(0, 0.13 + s * 0.25, 1.0 - s * 0.38);
+        step.castShadow = true;
+        step.receiveShadow = true;
+        g.add(step);
+      }
+      for (const rx of [-0.95, 0.95]) {
+        const rail = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.12, 2.65), metalMat);
+        rail.position.set(rx, 1.12, 0.05);
+        rail.rotation.x = 0.56;
+        g.add(rail);
+      }
+      break;
+    }
+    case 'bridge_deck': {
+      const plankTex = createWoodTexture(obj.color || '#C28E5C', '#5A3A1E', 3, 1);
+      const deck = new THREE.Mesh(
+        new THREE.BoxGeometry(3.2, 0.22, 1.6),
+        new THREE.MeshStandardMaterial({ map: plankTex, roughness: 0.72 })
+      );
+      deck.position.y = 0.14;
+      deck.castShadow = true;
+      deck.receiveShadow = true;
+      g.add(deck);
+      for (const px of [-1.45, 0, 1.45]) {
+        for (const pz of [-0.74, 0.74]) {
+          const post = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.06, 0.95, 8), woodMat);
+          post.position.set(px, 0.62, pz);
+          g.add(post);
+        }
+      }
+      for (const pz of [-0.74, 0.74]) {
+        const rail = new THREE.Mesh(new THREE.BoxGeometry(3.1, 0.08, 0.08), lightWoodMat);
+        rail.position.set(0, 1.02, pz);
+        g.add(rail);
+      }
+      break;
+    }
+    case 'portal_blue': {
+      const arch = buildPortalArchway('blue', obj.label || 'Blue Portal');
+      g.add(arch);
+      break;
+    }
+    case 'portal_orange': {
+      const arch = buildPortalArchway('orange', obj.label || 'Orange Portal');
+      g.add(arch);
+      break;
+    }
+    case 'glow_lantern': {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, 1.9, 10), metalMat);
+      post.position.y = 0.95;
+      const orb = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.26, 0),
+        new THREE.MeshStandardMaterial({
+          color: obj.color || '#FDE047',
+          emissive: obj.color || '#F59E0B',
+          emissiveIntensity: 1.1,
+          roughness: 0.18,
+        })
+      );
+      orb.position.y = 2.08;
+      g.add(post, orb);
+      break;
+    }
+    case 'house_wing': {
+      const wallTex = createFacadeTexture('#F8F4EC', obj.color || '#2563EB');
+      const wing = new THREE.Mesh(
+        new THREE.BoxGeometry(3.4, 2.35, 2.7),
+        new THREE.MeshStandardMaterial({ map: wallTex, roughness: 0.76 })
+      );
+      wing.position.y = 1.18;
+      wing.castShadow = true;
+      wing.receiveShadow = true;
+      const roof = new THREE.Mesh(
+        new THREE.ConeGeometry(2.65, 1.25, 4),
+        new THREE.MeshStandardMaterial({ color: obj.color || '#B45309', roughness: 0.52 })
+      );
+      roof.position.y = 2.95;
+      roof.rotation.y = Math.PI / 4;
+      roof.castShadow = true;
+      const door = new THREE.Mesh(new THREE.BoxGeometry(0.75, 1.45, 0.12), woodMat);
+      door.position.set(0, 0.72, 1.35);
+      const winMat = new THREE.MeshStandardMaterial({
+        color: '#E0F2FE',
+        emissive: '#FDE68A',
+        emissiveIntensity: 0.45,
+        roughness: 0.15,
+      });
+      for (const wx of [-1.05, 1.05]) {
+        const win = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.68, 0.12), winMat);
+        win.position.set(wx, 1.35, 1.35);
+        g.add(win);
+      }
+      g.add(wing, roof, door);
+      break;
+    }
+    case 'jump_pad': {
+      const padBase = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.1, 0.18, 24), metalMat);
+      padBase.position.y = 0.09;
+      const glowDisc = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.74, 0.74, 0.06, 24),
+        new THREE.MeshStandardMaterial({
+          color: '#38BDF8',
+          emissive: obj.color || '#0EA5E9',
+          emissiveIntensity: 0.95,
+          roughness: 0.2,
+        })
+      );
+      glowDisc.position.y = 0.2;
+      const outerRing = new THREE.Mesh(
+        new THREE.TorusGeometry(0.84, 0.05, 10, 24),
+        new THREE.MeshStandardMaterial({ color: '#F97316', emissive: '#F97316', emissiveIntensity: 0.6 })
+      );
+      outerRing.rotation.x = Math.PI / 2;
+      outerRing.position.y = 0.22;
+      g.add(padBase, glowDisc, outerRing);
+      break;
+    }
+    case 'trophy_pedestal': {
+      const col = new THREE.Mesh(new THREE.BoxGeometry(0.78, 1.05, 0.78), fabricMat);
+      col.position.y = 0.525;
+      col.castShadow = true;
+      const goldMat = new THREE.MeshStandardMaterial({
+        color: '#FACC15',
+        emissive: '#CA8A04',
+        emissiveIntensity: 0.35,
+        roughness: 0.2,
+        metalness: 0.88,
+      });
+      const cupBase = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.24, 0.12, 14), goldMat);
+      cupBase.position.y = 1.12;
+      const cupStem = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 0.22, 12), goldMat);
+      cupStem.position.y = 1.28;
+      const cupBowl = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.11, 0.32, 16), goldMat);
+      cupBowl.position.y = 1.52;
+      g.add(col, cupBase, cupStem, cupBowl);
+      break;
+    }
     default: {
       const base = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.72, 0.72), mainMat);
       base.position.y = 0.36;
@@ -701,6 +1059,9 @@ function buildCompositeFurniture(obj: PlacedObject): THREE.Group {
       cushion.position.set(0, 0.84, -0.05);
       g.add(base, cushion);
     }
+  }
+  if (obj.scale && obj.scale !== 1) {
+    g.scale.setScalar(obj.scale);
   }
   return g;
 }
@@ -746,6 +1107,13 @@ export interface ThreeWorldEngineProps {
   objects?: PlacedObject[];
   selectedObjectId?: string | null;
   onSelectObject?: (id: string | null) => void;
+  // Portals, Live Visiting Friends & Bedroom-to-World Expansion
+  onPortalActivate?: (destination: string) => void;
+  visitors?: RoomVisitorPresence[];
+  hostAvatar?: { displayName: string; outfitColor: string; skinTone: string; hairColor: string } | null;
+  achievementCount?: number;
+  connectedBedroom?: { wallColor: string; floorStyle: string; ownerName?: string } | null;
+  warpTrigger?: number;
   // Scenario
   scenarioTheme?: string;
   scenarioCharacters?: Array<{ name: string; role: string; color: string; x: number; z: number }>;
@@ -775,6 +1143,12 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
   objects = [],
   selectedObjectId = null,
   onSelectObject,
+  onPortalActivate,
+  visitors = [],
+  hostAvatar = null,
+  achievementCount = 0,
+  connectedBedroom = null,
+  warpTrigger = 0,
   scenarioTheme = 'classroom',
   scenarioCharacters = [],
   scenarioPose = 'neutral',
@@ -785,6 +1159,7 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
   const [webglError, setWebglError] = useState(false);
   const [cameraPreset, setCameraPreset] = useState<'iso' | 'front' | 'top'>('iso');
   const [avatarPos, setAvatarPos] = useState<{ x: number; z: number }>({ x: 0, z: 3 });
+  const [portalNotice, setPortalNotice] = useState<string | null>(null);
 
   const cameraPresetRef = useRef(cameraPreset);
   cameraPresetRef.current = cameraPreset;
@@ -794,6 +1169,8 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
   onSelectLocRef.current = onSelectLocation;
   const onSelectPeriodRef = useRef(onSelectPeriod);
   onSelectPeriodRef.current = onSelectPeriod;
+  const onPortalActivateRef = useRef(onPortalActivate);
+  onPortalActivateRef.current = onPortalActivate;
 
   useEffect(() => {
     if (prefer2D) return;
@@ -1067,6 +1444,13 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       crownTopInst.computeBoundingSphere();
       scene.add(trunkInst, crownLowInst, crownTopInst);
 
+      // Glowing After-School Home & Friends Portal on the front courtyard plaza
+      const homePortal = buildPortalArchway('blue', 'After-School Room Portal', 'digital-bedroom');
+      homePortal.position.set(0, 0.14, 7.6);
+      homePortal.rotation.y = Math.PI;
+      scene.add(homePortal);
+      clickables.push(homePortal);
+
       // Student's customized avatar standing/walking along their real agenda!
       playerAvatar = buildCompositeAvatar(
         avatarConfig?.outfitColor || '#1D4ED8',
@@ -1273,6 +1657,10 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       winGlass.position.set(0.2, 2.15, -4.01);
       scene.add(winFrame, winGlass);
 
+      if (lightingMode === 'stargaze') {
+        scene.add(createSkyDome('#0B1120', '#1E293B', true));
+      }
+
       // Layered woven rug
       const rug = new THREE.Mesh(
         new THREE.CircleGeometry(1.9, 32),
@@ -1281,6 +1669,72 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       rug.rotation.x = -Math.PI / 2;
       rug.position.set(0, 0.02, 0.65);
       scene.add(rug);
+
+      // Built-In Illuminated Achievement Trophy Shelf on Back Wall (visible to visiting friends!)
+      const shelfWood = new THREE.MeshStandardMaterial({ color: '#78350F', roughness: 0.6 });
+      const shelfBoard = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.1, 0.42), shelfWood);
+      shelfBoard.position.set(-2.75, 2.0, -3.96);
+      scene.add(shelfBoard);
+      const trophyCount = Math.max(1, Math.min(achievementCount || 3, 6));
+      const goldMat = new THREE.MeshStandardMaterial({
+        color: '#FACC15',
+        emissive: '#CA8A04',
+        emissiveIntensity: 0.4,
+        roughness: 0.18,
+        metalness: 0.88,
+      });
+      for (let t = 0; t < trophyCount; t++) {
+        const tx = -3.62 + t * 0.35;
+        const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.06, 0.24, 12), goldMat);
+        cup.position.set(tx, 2.18, -3.94);
+        scene.add(cup);
+      }
+
+      // Dual Interactive Wall Portals: School Campus (Blue) & Expand House/World (Orange)
+      const schoolPortal = buildPortalArchway('blue', 'School Campus Portal', 'virtual-academy');
+      schoolPortal.position.set(-4.35, 0, 2.25);
+      schoolPortal.rotation.y = Math.PI / 2;
+      schoolPortal.scale.setScalar(0.76);
+      scene.add(schoolPortal);
+      clickables.push(schoolPortal);
+
+      const worldPortal = buildPortalArchway('orange', 'Expand House & World', 'world-builder');
+      worldPortal.position.set(3.25, 0, -3.85);
+      worldPortal.scale.setScalar(0.76);
+      scene.add(worldPortal);
+      clickables.push(worldPortal);
+
+      // Host Avatar + Live Visiting Friend Avatars hanging out together after school!
+      const hostAppearance = hostAvatar || {
+        displayName: 'Room Host',
+        outfitColor: avatarConfig?.outfitColor || '#1D4ED8',
+        skinTone: avatarConfig?.skinTone || '#DDA885',
+        hairColor: avatarConfig?.hairColor || '#2E231D',
+      };
+      const hostAv = buildCompositeAvatar(
+        hostAppearance.outfitColor,
+        'open',
+        hostAppearance.skinTone,
+        hostAppearance.hairColor
+      );
+      hostAv.position.set(-0.75, 0, 0.75);
+      hostAv.rotation.y = 0.45;
+      const hostLabel = createNameplateSprite(hostAppearance.displayName, '#1D4ED8');
+      hostLabel.position.set(0, 2.1, 0);
+      hostAv.add(hostLabel);
+      scene.add(hostAv);
+
+      const extraVisitors = visitors.filter((v) => v.displayName !== hostAppearance.displayName).slice(0, 4);
+      extraVisitors.forEach((vis, idx) => {
+        const vAv = buildCompositeAvatar(vis.outfitColor, 'collaborative', vis.skinTone, vis.hairColor);
+        const angle = -0.35 + idx * 0.75;
+        vAv.position.set(0.85 + Math.cos(angle) * 0.65, 0, 0.65 + Math.sin(angle) * 1.1);
+        vAv.lookAt(-0.75, 0, 0.75);
+        const vLabel = createNameplateSprite(vis.displayName, '#F97316');
+        vLabel.position.set(0, 2.1, 0);
+        vAv.add(vLabel);
+        scene.add(vAv);
+      });
 
       for (const obj of objects) {
         const mesh = buildCompositeFurniture(obj);
@@ -1300,18 +1754,70 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
         clickables.push(mesh);
       }
     } else if (mode === 'world') {
-      scene.add(createSkyDome(palette.accent, palette.sky));
+      scene.add(createSkyDome(palette.accent, palette.sky, lightingMode === 'stargaze'));
       const ground = new THREE.Mesh(
-        new THREE.CircleGeometry(26, 48),
+        new THREE.CircleGeometry(30, 56),
         new THREE.MeshStandardMaterial({ map: createTurfTexture(palette.ground), roughness: 0.88 })
       );
       ground.rotation.x = -Math.PI / 2;
       ground.receiveShadow = true;
       scene.add(ground);
 
-      const grid = new THREE.GridHelper(16, 16, palette.accent, '#94A3B8');
+      const grid = new THREE.GridHelper(20, 20, palette.accent, '#94A3B8');
       grid.position.y = 0.02;
       scene.add(grid);
+
+      // Starter Bedroom Core Pavilion at center (0, 0, 0) — expand your House & World outward!
+      const coreGroup = new THREE.Group();
+      const coreFloorTex = createWoodTexture('#C59A6B', '#5A3A1E', 2, 2);
+      const coreDeck = new THREE.Mesh(
+        new THREE.BoxGeometry(3.8, 0.2, 3.4),
+        new THREE.MeshStandardMaterial({ map: coreFloorTex, roughness: 0.68 })
+      );
+      coreDeck.position.y = 0.1;
+      coreDeck.receiveShadow = true;
+      const coreWalls = new THREE.Mesh(
+        new THREE.BoxGeometry(3.2, 2.15, 2.7),
+        new THREE.MeshStandardMaterial({
+          map: createFacadeTexture(connectedBedroom?.wallColor || '#F4EFE6', palette.accent),
+          roughness: 0.78,
+        })
+      );
+      coreWalls.position.y = 1.25;
+      coreWalls.castShadow = true;
+      coreWalls.receiveShadow = true;
+      const coreRoof = new THREE.Mesh(
+        new THREE.ConeGeometry(2.65, 1.15, 4),
+        new THREE.MeshStandardMaterial({ color: palette.accent || '#1D4ED8', roughness: 0.48 })
+      );
+      coreRoof.position.y = 2.9;
+      coreRoof.rotation.y = Math.PI / 4;
+      coreRoof.castShadow = true;
+      const coreDoor = new THREE.Mesh(
+        new THREE.BoxGeometry(0.76, 1.45, 0.12),
+        new THREE.MeshStandardMaterial({ color: '#78350F', roughness: 0.65 })
+      );
+      coreDoor.position.set(0, 0.9, 1.36);
+      const coreBadge = createNameplateSprite(
+        connectedBedroom?.ownerName ? `${connectedBedroom.ownerName}'s Bedroom Core` : 'Starter Bedroom Core',
+        '#1D4ED8'
+      );
+      coreBadge.position.set(0, 3.85, 0);
+      coreGroup.add(coreDeck, coreWalls, coreRoof, coreDoor, coreBadge);
+      coreGroup.userData.portalDest = 'digital-bedroom';
+      scene.add(coreGroup);
+      clickables.push(coreGroup);
+
+      // Walkable student avatar inside the Creative World (supports WASD + Blue<->Orange Portal Warp!)
+      playerAvatar = buildCompositeAvatar(
+        avatarConfig?.outfitColor || '#1D4ED8',
+        'open',
+        avatarConfig?.skinTone || '#DDA885',
+        avatarConfig?.hairColor || '#2E231D'
+      );
+      playerAvatar.position.set(avatarPos.x, 0, Math.max(2.6, avatarPos.z));
+      targetAvatarPos.set(avatarPos.x, 0, Math.max(2.6, avatarPos.z));
+      scene.add(playerAvatar);
 
       for (const obj of objects) {
         const mesh = buildCompositeFurniture(obj);
@@ -1329,6 +1835,18 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
         }
         scene.add(mesh);
         clickables.push(mesh);
+      }
+
+      // If warpTrigger incremented and both Blue & Orange portals exist, warp avatar cleanly!
+      if (warpTrigger > 0) {
+        const bluePortal = objects.find((o) => o.type === 'portal_blue');
+        const orangePortal = objects.find((o) => o.type === 'portal_orange');
+        if (bluePortal && orangePortal && playerAvatar) {
+          const distBlue = Math.hypot(avatarPos.x - bluePortal.x, avatarPos.z - bluePortal.z);
+          const dest = distBlue < 3.5 ? orangePortal : bluePortal;
+          playerAvatar.position.set(dest.x, dest.y, dest.z + 1.3);
+          targetAvatarPos.set(dest.x, dest.y, dest.z + 1.3);
+        }
       }
     } else if (mode === 'scenario') {
       scene.add(createSkyDome('#93C5FD', '#E0F2FE'));
@@ -1452,10 +1970,18 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       const hits = raycaster.intersectObjects(clickables, true);
       if (hits.length > 0) {
         let cur: THREE.Object3D | null = hits[0].object;
-        while (cur && !cur.userData.periodId && !cur.userData.locationId && !cur.userData.objectId) {
+        while (
+          cur &&
+          !cur.userData.periodId &&
+          !cur.userData.locationId &&
+          !cur.userData.objectId &&
+          !cur.userData.portalDest
+        ) {
           cur = cur.parent;
         }
-        if (cur?.userData.periodId) {
+        if (cur?.userData.portalDest) {
+          onPortalActivateRef.current?.(cur.userData.portalDest);
+        } else if (cur?.userData.periodId) {
           onSelectPeriodRef.current?.(cur.userData.periodId);
           onSelectLocRef.current?.(cur.userData.periodId);
         } else if (cur?.userData.objectId) {
@@ -1466,18 +1992,38 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (mode !== 'academy' || !playerAvatar) return;
+      if ((mode !== 'academy' && mode !== 'world') || !playerAvatar) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
-      const step = 2.2;
+      const step = mode === 'world' ? 1.4 : 2.2;
       let moved = false;
       if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') { targetAvatarPos.z -= step; moved = true; }
       if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') { targetAvatarPos.z += step; moved = true; }
       if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') { targetAvatarPos.x -= step; moved = true; }
       if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') { targetAvatarPos.x += step; moved = true; }
       if (moved) {
-        targetAvatarPos.x = THREE.MathUtils.clamp(targetAvatarPos.x, -26, 26);
-        targetAvatarPos.z = THREE.MathUtils.clamp(targetAvatarPos.z, -24, 24);
-        setAvatarPos({ x: Math.round(targetAvatarPos.x), z: Math.round(targetAvatarPos.z) });
+        const limit = mode === 'world' ? 11 : 26;
+        targetAvatarPos.x = THREE.MathUtils.clamp(targetAvatarPos.x, -limit, limit);
+        targetAvatarPos.z = THREE.MathUtils.clamp(targetAvatarPos.z, -limit, limit);
+
+        // Live Blue <-> Orange Portal Teleportation inside Creative Worlds!
+        if (mode === 'world') {
+          const blueP = objects.find((o) => o.type === 'portal_blue');
+          const orangeP = objects.find((o) => o.type === 'portal_orange');
+          if (blueP && orangeP) {
+            if (Math.hypot(targetAvatarPos.x - blueP.x, targetAvatarPos.z - blueP.z) < 1.35) {
+              targetAvatarPos.set(orangeP.x, orangeP.y, orangeP.z + 1.5);
+              playerAvatar.position.set(orangeP.x, orangeP.y, orangeP.z + 1.5);
+              setPortalNotice('Warped through Blue Portal -> Orange Portal!');
+              window.setTimeout(() => setPortalNotice(null), 2600);
+            } else if (Math.hypot(targetAvatarPos.x - orangeP.x, targetAvatarPos.z - orangeP.z) < 1.35) {
+              targetAvatarPos.set(blueP.x, blueP.y, blueP.z + 1.5);
+              playerAvatar.position.set(blueP.x, blueP.y, blueP.z + 1.5);
+              setPortalNotice('Warped through Orange Portal -> Blue Portal!');
+              window.setTimeout(() => setPortalNotice(null), 2600);
+            }
+          }
+        }
+        setAvatarPos({ x: Math.round(targetAvatarPos.x * 10) / 10, z: Math.round(targetAvatarPos.z * 10) / 10 });
         requestRender();
       }
     };
@@ -1545,6 +2091,13 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
     palette.sky,
     palette.accent,
     JSON.stringify(objects),
+    JSON.stringify(visitors),
+    hostAvatar?.displayName,
+    hostAvatar?.outfitColor,
+    achievementCount,
+    connectedBedroom?.wallColor,
+    connectedBedroom?.ownerName,
+    warpTrigger,
     selectedObjectId,
     selectedLocationId,
     scenarioTheme,
@@ -1632,8 +2185,15 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
 
       {titleBadge && (
-        <div className="absolute top-3 left-3 z-10 px-3 py-1.5 rounded-lg bg-slate-900/88 text-white text-xs font-medium pointer-events-none">
+        <div className="absolute top-3 left-3 z-10 px-3 py-1.5 rounded-lg bg-slate-900/90 text-white text-xs font-medium pointer-events-none">
           {titleBadge}
+        </div>
+      )}
+
+      {portalNotice && (
+        <div className="absolute top-3 right-3 z-10 px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold flex items-center gap-1.5 pointer-events-none shadow-lg">
+          <Sparkles className="w-3.5 h-3.5" />
+          <span>{portalNotice}</span>
         </div>
       )}
 
@@ -1652,9 +2212,13 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
             <span className="flex items-center gap-1 text-slate-300 pr-1">
               {mode === 'classroom' ? <DoorOpen className="w-3.5 h-3.5" /> : <Compass className="w-3.5 h-3.5" />}
               {mode === 'academy'
-                ? 'Click Any Classroom Building · WASD Walk'
+                ? 'Click Any Classroom or Home Portal · WASD Walk'
                 : mode === 'classroom'
                 ? 'Inside Your Classroom · Drag to Look Around'
+                : mode === 'bedroom'
+                ? 'Click Blue/Orange Wall Portals or Furniture · Drag to Orbit'
+                : mode === 'world'
+                ? 'WASD Walk & Warp Blue/Orange Portals · Click Bedroom Core to Enter'
                 : 'Drag to Orbit · Scroll to Zoom'}
             </span>
             <div className="flex items-center gap-1">

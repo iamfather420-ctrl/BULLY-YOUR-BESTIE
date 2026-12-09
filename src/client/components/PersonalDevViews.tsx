@@ -69,7 +69,7 @@ export const FlawsOrErrorsView: React.FC<{
         <p className="text-xs text-slate-500">
           Personal Development · 8 Common Thinking & Behavior Patterns (Never Permanent Labels)
         </p>
-        <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">FLAWS OR ERRORS</h1>
+        <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">FUMBLES AND FLAWS</h1>
       </div>
 
       {/* 8 Module Selector Bar */}
@@ -191,7 +191,7 @@ export const FlawsOrErrorsView: React.FC<{
 
           {/* Connected Fixes or Corrections */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-            <div className="text-xs font-semibold text-slate-500">Relevant FIXES OR CORRECTIONS (Multiple Options Help)</div>
+            <div className="text-xs font-semibold text-slate-500">Relevant WINS AND VICTORIES (Multiple Options Help)</div>
             <div className="space-y-2">
               {linkedFixes.map((fx) => (
                 <button
@@ -284,7 +284,7 @@ export const FixesOrCorrectionsView: React.FC<{
     <div className="space-y-6">
       <div>
         <p className="text-xs text-slate-500">Personal Development · 9 Practical Skills for Everyday Confidence & Friendship</p>
-        <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">FIXES OR CORRECTIONS</h1>
+        <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">WINS AND VICTORIES</h1>
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
@@ -312,7 +312,7 @@ export const FixesOrCorrectionsView: React.FC<{
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-5">
           <div>
-            <div className="text-xs font-mono text-emerald-700 dark:text-emerald-400">FIX OR CORRECTION 0{mod.number}</div>
+            <div className="text-xs font-mono text-emerald-700 dark:text-emerald-400">WIN &amp; VICTORY 0{mod.number}</div>
             <h2 className="font-display text-2xl font-bold text-slate-900 dark:text-white mt-1">{mod.title}</h2>
             <p className="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">{mod.detailedExplanation}</p>
           </div>
@@ -381,7 +381,7 @@ export const FixesOrCorrectionsView: React.FC<{
           </div>
 
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-3">
-            <div className="text-xs font-semibold text-slate-500">Helps Counter These FLAWS OR ERRORS</div>
+            <div className="text-xs font-semibold text-slate-500">Helps Counter These FUMBLES AND FLAWS</div>
             {connectedFlaws.map((fl) => (
               <button
                 key={fl.id}
@@ -866,7 +866,7 @@ export const GrowthJourneyView: React.FC<{
               [
                 {
                   sec: 'flaws-or-errors' as AppSection,
-                  title: 'Self Awareness · FLAWS OR ERRORS',
+                  title: 'Self Awareness · FUMBLES AND FLAWS',
                   sub: 'Spot habits & choices that hold you back',
                   bg: 'from-lime-500 to-emerald-600',
                 },
@@ -878,8 +878,8 @@ export const GrowthJourneyView: React.FC<{
                 },
                 {
                   sec: 'fixes-or-corrections' as AppSection,
-                  title: 'Emotional Control · FIXES OR CORRECTIONS',
-                  sub: '20 real tools to repair & stay calm',
+                  title: 'Emotional Control · WINS AND VICTORIES',
+                  sub: '9 real tools to repair & stay calm',
                   bg: 'from-violet-500 to-purple-700',
                 },
                 {
@@ -1449,7 +1449,7 @@ export const GrowthJourneyView: React.FC<{
             <select value={during.fixApplied} onChange={(e) => setDuring({ ...during, fixApplied: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-sky-400/30 bg-white dark:bg-[#0E2456] text-sm">
               {FIXES_OR_CORRECTIONS.map((fx) => (
                 <option key={fx.id} value={fx.title}>
-                  Fix or Correction: {fx.title}
+                  Win &amp; Victory: {fx.title}
                 </option>
               ))}
             </select>

@@ -275,9 +275,10 @@ export function runFullAcceptanceTestSuite(actor: string): {
     return { status: f?.status === 'approved' && f.guardian_approved === 1 ? 'PASS' : 'FAIL', actual: `status=${f?.status}, guardian_approved=${f?.guardian_approved}`, evidence: 'SQLite friends table.' };
   });
 
-  record('ACC-22', 'acceptance', 'Arcade', 'Mini-games catalog and score recording work without gambling.', '4 skill/educational games exist with zero loot-box/betting tables.', () => {
+  record('ACC-22', 'acceptance', 'Arcade', 'Mini-games catalog and score recording work without gambling.', '6+ skill/educational terminal games and school-approved Google Play apps exist with zero loot-box/betting tables.', () => {
     const g = db.prepare('SELECT COUNT(*) as c FROM games').get() as { c: number };
-    return { status: g.c === 4 ? 'PASS' : 'FAIL', actual: `${g.c} playable non-gambling games registered.`, evidence: 'SQLite games table.' };
+    const playApps = db.prepare('SELECT COUNT(*) as c FROM arcade_play_apps WHERE approved_by IS NOT NULL').get() as { c: number };
+    return { status: g.c >= 6 && playApps.c >= 6 ? 'PASS' : 'FAIL', actual: `${g.c} playable non-gambling terminal games and ${playApps.c} school-approved Google Play apps registered.`, evidence: 'SQLite games & arcade_play_apps tables.' };
   });
 
   record('ACC-23', 'acceptance', 'Achievements', 'Achievements do not punish setbacks or remove earned worlds.', 'No deduction/penalty logic exists; earned unlocks stay permanent.', () => {
@@ -371,12 +372,12 @@ export function runFullAcceptanceTestSuite(actor: string): {
     return { status: rejected ? 'PASS' : 'FAIL', actual: `Invalid foreign key insert rejected=${rejected}.`, evidence: 'SQLite PRAGMA foreign_keys = ON.' };
   });
 
-  record('ACC-37', 'acceptance', 'Curriculum', 'Personal development uses ONLY "FLAWS OR ERRORS" (8) and "FIXES OR CORRECTIONS" (9).', 'Exact 8 Flaws or Errors and 9 Fixes or Corrections seeded.', () => {
+  record('ACC-37', 'acceptance', 'Curriculum', 'Personal development uses ONLY "FUMBLES AND FLAWS" (8) and "WINS AND VICTORIES" (9).', 'Exact 8 Fumbles and Flaws and 9 Wins and Victories seeded.', () => {
     const fCount = (db.prepare('SELECT COUNT(*) as c FROM flaws_or_errors_modules').get() as { c: number }).c;
     const fxCount = (db.prepare('SELECT COUNT(*) as c FROM fixes_or_corrections_modules').get() as { c: number }).c;
     const scCount = (db.prepare('SELECT COUNT(*) as c FROM scenario_definitions').get() as { c: number }).c;
     const ok = fCount === 8 && fxCount === 9 && scCount === 5 && FLAWS_OR_ERRORS.length === 8 && FIXES_OR_CORRECTIONS.length === 9 && BRANCHING_SCENARIOS.length === 5;
-    return { status: ok ? 'PASS' : 'FAIL', actual: `Flaws=${fCount}, Fixes=${fxCount}, Scenarios=${scCount}.`, evidence: 'SQLite curriculum tables.' };
+    return { status: ok ? 'PASS' : 'FAIL', actual: `Fumbles & Flaws=${fCount}, Wins & Victories=${fxCount}, Scenarios=${scCount}.`, evidence: 'SQLite curriculum tables.' };
   });
 
   record('ACC-38', 'acceptance', 'Navigation', 'All 25 primary application areas are mapped and wired in AppSection.', 'All 25 sections registered in shared/types.ts and accessible via UI navigation.', () => {

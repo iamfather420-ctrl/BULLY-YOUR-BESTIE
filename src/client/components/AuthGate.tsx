@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShieldCheck, Sparkles, UserCheck, Users, GraduationCap, Lock, Plus, Trash2, PawPrint, Mail, User } from 'lucide-react';
+import { ShieldCheck, Sparkles, UserCheck, Users, GraduationCap, Lock, Plus, Trash2, PawPrint, Mail, User, Library } from 'lucide-react';
 import { apiFetch, setAuthToken } from '../api';
 import type { AuthUser } from '../../shared/types';
 import { CORE_PHILOSOPHY } from '../../shared/curriculum';
@@ -8,10 +8,11 @@ const APP_ICON_IMG = '/src/assets/images/bully_bestie_icon_1795892817722.jpg';
 const MASCOT_HERO_IMG = '/src/assets/images/bulldog_mascot_hero_1795892818721.jpg';
 
 const PREVIEW_ACCOUNTS = [
-  { id: 'student-maya', name: 'Maya Lin', role: 'Student · Grade 5', detail: 'Horizon Crest Middle School · Editable Agenda & Vision Compass', icon: Sparkles },
+  { id: 'student-maya', name: 'Maya Lin', role: 'Student · Grade 5', detail: "Horizon Crest Middle School · Mira's Learning Library & Vision Compass", icon: Sparkles },
   { id: 'student-leo', name: 'Leo Vance', role: 'Student · Grade 5', detail: 'Horizon Crest Middle School · Rotating Schedule & Approved Bestie', icon: Users },
   { id: 'student-sam', name: 'Sam Rivera', role: 'Student · Isolated School', detail: 'Willowbrook Academy (Multi-School Tenant Isolation)', icon: ShieldCheck },
   { id: 'teacher-brooks', name: 'Ms. Elena Brooks', role: 'Teacher Portal', detail: 'Classes, Assignments, Grading & Schedule Overrides', icon: GraduationCap },
+  { id: 'librarian-claire', name: 'Ms. Claire Bennett', role: 'School Librarian', detail: "Mira's Learning Library · Books, Phonics & Reading Lists", icon: Library },
   { id: 'parent-david', name: 'David Lin', role: 'Parent & Guardian Portal', detail: 'Guardian of Maya Lin · Safe Family Controls', icon: UserCheck },
   { id: 'admin-owner', name: 'Platform Owner', role: 'Administrator & Control Center', detail: 'Section 29 Project Monitoring, Tests & Approvals', icon: Lock },
 ];
@@ -161,11 +162,11 @@ export const AuthGate: React.FC<{ onAuthenticated: (user: AuthUser) => void }> =
             </span>
           </div>
           <div className="hidden md:flex items-center gap-6 text-sm text-sky-200/80">
-            <span className="whitespace-nowrap">Learn · Support · Grow</span>
+            <span className="whitespace-nowrap">Literacy &amp; Learning</span>
             <span aria-hidden="true">·</span>
-            <span className="whitespace-nowrap">3D Exact Classrooms</span>
+            <span className="whitespace-nowrap">Social &amp; Emotional Growth</span>
             <span aria-hidden="true">·</span>
-            <span className="whitespace-nowrap">No More Living in Loops</span>
+            <span className="whitespace-nowrap">School Community</span>
           </div>
           <button
             type="button"
@@ -202,16 +203,16 @@ export const AuthGate: React.FC<{ onAuthenticated: (user: AuthUser) => void }> =
 
           <div className="p-6 space-y-5 flex-1 flex flex-col justify-between">
             <p className="text-sm sm:text-base text-blue-100/90 leading-relaxed">
-              Enter your actual school agenda, walk from class to class inside 3D classrooms built around your real schedule, learn with <strong className="text-white">Mira Reflecta</strong>, and break out of unhelpful loops so every day leads straight toward your <strong className="text-white">Vision and Goals</strong>.
+              Build confident readers in <strong className="text-white">Mira&apos;s Learning Library</strong> across every reading stage without stigma, walk between 3D classrooms matched to your real schedule, and grow with <strong className="text-white">Mira Reflecta</strong> toward your <strong className="text-white">Vision and Goals</strong>.
             </p>
 
             <div className="p-4 rounded-2xl bg-[#10295E]/90 border border-sky-400/30 text-xs sm:text-sm space-y-1.5">
               <div className="font-display font-bold text-sky-300 flex items-center gap-2">
-                <PawPrint className="w-4 h-4" />
-                <span>No More Living in Loops</span>
+                <Library className="w-4 h-4" />
+                <span>Three Connected School Pillars</span>
               </div>
               <p className="text-blue-100/90 leading-relaxed">
-                Spot repeating habits or distractions that steer you away from what you are trying to achieve, replace them with real forward steps, and grow with <strong className="text-white">FLAWS OR ERRORS</strong> and <strong className="text-white">FIXES OR CORRECTIONS</strong>.
+                <strong className="text-white">Literacy &amp; Learning</strong> (Listen &amp; Read, Sound It Out, Read With Mira), <strong className="text-white">Social &amp; Emotional Development</strong> (No More Living in Loops, Fumbles and Flaws, Wins and Victories), and <strong className="text-white">School Community</strong> (3D Campus, Librarians, Teachers &amp; Guardians).
               </p>
             </div>
 

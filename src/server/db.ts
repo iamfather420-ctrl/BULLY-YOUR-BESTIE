@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { hashPassword } from './auth.ts';
+import { applyMigrationV10 } from './librarySeed.ts';
+import { applyMigrationV11 } from './hangoutSeed.ts';
 import { FLAWS_OR_ERRORS, FIXES_OR_CORRECTIONS, BRANCHING_SCENARIOS } from '../shared/curriculum.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -1752,6 +1754,12 @@ export function runMigrations(): void {
 
   // Migration v9: Expiring single-use password recovery tokens & teacher BLE device re-enrollment tokens
   applyMigrationV9(db);
+
+  // Migration v10: Mira's Learning Library (stigma-free literacy, phonics, comprehension & librarian studio)
+  applyMigrationV10(db);
+
+  // Migration v11: After-School Friend Room Hangout, Portal World Expansion & Virtual Arcade Terminal Play Hub
+  applyMigrationV11(db);
 }
 
 export function logAudit(params: {
@@ -2149,7 +2157,7 @@ export function seedInitialData(): void {
   );
   db.prepare(
     `INSERT INTO growth_records (id, student_id, category, title, evidence_type, evidence_id, timeframe_tag, documented_at)
-     VALUES (?, ?, 'Fixes or Corrections', 'Practiced OPEN CHANNELS in Science Lab', 'reflection', 'ref-1', '30-day', ?)`
+     VALUES (?, ?, 'Wins and Victories', 'Practiced OPEN CHANNELS in Science Lab', 'reflection', 'ref-1', '30-day', ?)`
   ).run('gr-1', 'student-maya', now);
 
   // Approved Friendship & Bestie Shared Goal
@@ -2267,8 +2275,8 @@ export function seedInitialData(): void {
     ['feat-student-home', 'Student Dashboard & Profile', 'Phase 3 — Student App', 'Personalized home with agenda, classes, assignments, announcements, goals, achievements, friend updates, quick 3D links.', 'None', 'SQLite + Express API'],
     ['feat-mira', 'Mira Reflecta AI Companion', 'Phase 4 — Mira Reflecta', 'Teaching-first Socratic tutoring via server-side @google/genai, appearance/voice customization, controlled learning memory, fail-closed error handling.', 'Requires valid GEMINI_API_KEY secret for live AI responses', 'Express /api/mira/* + SQLite'],
     ['feat-adaptive', 'Adaptive Learning Profile', 'Phase 4 — Mira Reflecta', 'Per-subject format, reading level, pacing, TTS/STT toggles, authorized memory CRUD.', 'External translation provider not configured', 'SQLite learning_preferences'],
-    ['feat-flaws', 'Eight Flaws or Errors Modules', 'Phase 5 — Personal Dev', 'All 8 modules with realistic 3D scenes, animated avatars, interactive choices, consequence previews, Mira prompts, retries, Learn One Do One.', 'None', 'SQLite + Three.js Scenario3D'],
-    ['feat-fixes', 'Nine Fixes or Corrections Modules', 'Phase 5 — Personal Dev', 'All 9 modules with explanations, visual examples, interactive practice, multi-to-multi links to Flaws or Errors, documented learning records.', 'None', 'SQLite + Express'],
+    ['feat-flaws', 'Eight Fumbles and Flaws Modules', 'Phase 5 — Personal Dev', 'All 8 modules with realistic 3D scenes, animated avatars, interactive choices, consequence previews, Mira prompts, retries, Learn One Do One.', 'None', 'SQLite + Three.js Scenario3D'],
+    ['feat-fixes', 'Nine Wins and Victories Modules', 'Phase 5 — Personal Dev', 'All 9 modules with explanations, visual examples, interactive practice, multi-to-multi links to Fumbles and Flaws, documented learning records.', 'None', 'SQLite + Express'],
     ['feat-scenarios', 'Interactive Scenario Simulator', 'Phase 5 — Personal Dev', 'Branching scenario engine across School, Friendship, Responsibility, Conflict, Confidence with dynamic character responses and 3D reactions.', 'None', 'SQLite scenario_decisions'],
     ['feat-growth', 'Before/During/After Growth Journey', 'Phase 5 — Personal Dev', 'Private Before/During/After reflections, daily/weekly entries, 30/60/90-day evidence-based timeline, Learn One Do One tracker.', 'None', 'SQLite personal_reflections'],
     ['feat-academy', 'Virtual School Academy (3D)', 'Phase 6 — Digital World', 'Navigable 3D fictional campus with 14 locations, composite architectural models, avatar movement, object interaction, 2D accessible fallback.', 'None', 'Three.js Academy3D + Fictional coords'],
@@ -2455,3 +2463,18 @@ if (!hadOrgBeforeSeed) {
   runMigrations();
 }
 ensureCoreArchitectureControlCenterRecord();
+
+// Idempotently keep seeded display labels aligned with "Fumbles and Flaws" & "Wins and Victories"
+try {
+  db.prepare(`UPDATE growth_records SET category = 'Wins and Victories' WHERE category = 'Fixes or Corrections'`).run();
+  db.prepare(`UPDATE growth_records SET category = 'Fumbles and Flaws' WHERE category = 'Flaws or Errors'`).run();
+  db.prepare(`UPDATE feature_inventory SET feature_name = 'Eight Fumbles and Flaws Modules' WHERE id = 'feat-flaws'`).run();
+  db.prepare(
+    `UPDATE feature_inventory SET feature_name = 'Nine Wins and Victories Modules', description = REPLACE(description, 'Flaws or Errors', 'Fumbles and Flaws') WHERE id = 'feat-fixes'`
+  ).run();
+  db.prepare(
+    `UPDATE library_books SET summary = REPLACE(REPLACE(summary, 'Flaws or Errors', 'Fumbles and Flaws'), 'Fixes or Corrections', 'Wins and Victories') WHERE summary LIKE '%Flaws or Errors%' OR summary LIKE '%Fixes or Corrections%'`
+  ).run();
+} catch {
+  // non-fatal if tables are not yet populated
+}

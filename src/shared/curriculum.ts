@@ -746,7 +746,7 @@ export const BRANCHING_SCENARIOS: BranchingScenario[] = [
         },
         miraPrompt: 'A rocky start never ruins the rest of the day! Try replaying another branch to compare outcomes.',
         isEnding: true,
-        endingTakeaway: 'You can always pause and choose a Fix or Correction mid-moment—every reset counts as real growth.',
+        endingTakeaway: 'You can always pause and choose a Win and Victory mid-moment—every reset counts as real growth.',
         relevantFlawIds: ['fear-of-losing-face', 'reckless-attitude'],
         relevantFixIds: ['personal-accountability', 'courage-over-fear', 'self-respect'],
       },

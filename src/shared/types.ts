@@ -7,6 +7,7 @@ export type AppSection =
   | 'assignments'
   | 'homework'
   | 'mira'
+  | 'mira-library'
   | 'learning-journey'
   | 'flaws-or-errors'
   | 'fixes-or-corrections'
@@ -53,6 +54,8 @@ export interface AuthUser {
   grade?: string;
   ageGroup?: string;
   weeklyCredits?: number;
+  isLibrarian?: boolean;
+  librarianTitle?: string | null;
   accessibilityPrefs?: AccessibilityPrefs;
 }
 
@@ -400,13 +403,26 @@ export interface PlacedObject {
     | 'hoop'
     | 'lab_table'
     | 'sofa'
-    | 'lamp';
+    | 'lamp'
+    | 'stone_block'
+    | 'wood_wall'
+    | 'glass_wall'
+    | 'roof_gable'
+    | 'stair_ramp'
+    | 'bridge_deck'
+    | 'portal_blue'
+    | 'portal_orange'
+    | 'glow_lantern'
+    | 'house_wing'
+    | 'jump_pad'
+    | 'trophy_pedestal';
   label: string;
   x: number;
   y: number;
   z: number;
   rotationY: number;
   color: string;
+  scale?: number;
 }
 
 export interface VirtualWorld {
@@ -780,7 +796,8 @@ export type SmartSearchResultType =
   | 'scenario'
   | 'world'
   | 'announcement'
-  | 'friend';
+  | 'friend'
+  | 'library_book';
 
 export interface SmartSearchResult {
   id: string;
@@ -1160,3 +1177,154 @@ export interface TenantUserSummary {
   activeSessions: number;
   assignedRoles: UserRole[];
 }
+
+// --- MIRA'S LEARNING LIBRARY & STIGMA-FREE LITERACY ---
+export type ReadingStage = 'early' | 'developing' | 'confident' | 'older';
+
+export interface LibraryBookPage {
+  pageNum: number;
+  heading?: string;
+  text: string;
+  focusWords?: string[];
+  readingTip?: string;
+}
+
+export interface LibraryPhonicsWord {
+  word: string;
+  syllables: string[];
+  phonemes: string[];
+  hint: string;
+  isSightWord?: boolean;
+}
+
+export interface LibraryComprehensionQuestion {
+  id: string;
+  prompt: string;
+  choices: string[];
+  correctIndex: number;
+  gentleHint: string;
+  celebrationNote: string;
+}
+
+export interface LibraryBook {
+  id: string;
+  schoolId: string;
+  title: string;
+  subtitle: string;
+  author: string;
+  readingStage: ReadingStage;
+  skillFocus: string;
+  category: string;
+  estimatedMinutes: number;
+  coverImageKey: 'early' | 'developing' | 'confident' | 'older' | 'hero';
+  summary: string;
+  pages: LibraryBookPage[];
+  phonicsWords: LibraryPhonicsWord[];
+  comprehension: LibraryComprehensionQuestion[];
+  isPublished: boolean;
+  curatedBy?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LibraryReadingList {
+  id: string;
+  schoolId: string;
+  title: string;
+  description: string;
+  readingStage: ReadingStage | 'all';
+  bookIds: string[];
+  activityPrompt: string;
+  curatedBy?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StudentReadingProgress {
+  bookId: string;
+  pagesRead: number;
+  totalPages: number;
+  wordsPracticed: string[];
+  comprehensionScore?: number | null;
+  comprehensionTotal?: number | null;
+  completedAt?: string | null;
+  lastReadAt: string;
+}
+
+// --- AFTER-SCHOOL FRIEND ROOM VISITING & LIVE HANGOUT ---
+export interface RoomVisitorPresence {
+  studentId: string;
+  displayName: string;
+  outfitColor: string;
+  skinTone: string;
+  hairColor: string;
+  statusNote: string;
+  joinedAt: string;
+  lastSeenAt: string;
+}
+
+export interface RoomHangoutEvent {
+  id: string;
+  roomOwnerId: string;
+  actorId: string;
+  actorName: string;
+  actionType: 'arrived' | 'wave' | 'high_five' | 'admire_trophy' | 'study_jam' | 'portal_visit' | 'guestbook_note';
+  message: string;
+  createdAt: string;
+}
+
+export interface RoomGuestbookNote {
+  id: string;
+  roomOwnerId: string;
+  authorId: string;
+  authorName: string;
+  note: string;
+  sticker: string;
+  createdAt: string;
+}
+
+export interface FriendRoomShowcase {
+  ownerAchievements: Array<{
+    id: string;
+    title: string;
+    description: string;
+    category: string;
+    earnedAt: string;
+  }>;
+  ownerBadges: Array<{
+    key: string;
+    title: string;
+    tier: string;
+  }>;
+  ownerAvatar: {
+    outfitColor: string;
+    skinTone: string;
+    hairColor: string;
+  };
+  ownerWorldSummary: {
+    worldCount: number;
+    primaryWorldId: string | null;
+    primaryWorldName: string | null;
+    blockCount: number;
+    hasPortals: boolean;
+  };
+}
+
+// --- VIRTUAL ARCADE TERMINAL & SCHOOL-APPROVED GOOGLE PLAY HUB ---
+export interface ArcadePlayApp {
+  id: string;
+  schoolId: string;
+  title: string;
+  developer: string;
+  category: string;
+  ageRating: string;
+  description: string;
+  playUrl: string;
+  packageId: string;
+  terminalGameKey: 'portal-hopper' | 'voxel-fort' | 'kart-dash' | 'logic-circuit' | 'rocket-coop' | 'pattern-pulse';
+  accentColor: string;
+  approvedBy: string | null;
+  createdAt: string;
+}
+
+

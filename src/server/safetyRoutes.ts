@@ -977,15 +977,20 @@ export function createSafetyAndEngagementRouter(): express.Router {
         });
       }
 
-      // Curriculum: FLAWS OR ERRORS, FIXES OR CORRECTIONS, Scenarios
+      // Curriculum: FUMBLES AND FLAWS, WINS AND VICTORIES, Scenarios
       for (const fl of FLAWS_OR_ERRORS) {
-        if (fl.title.toLowerCase().includes(qLower) || fl.summary.toLowerCase().includes(qLower) || qLower.includes('flaw')) {
+        if (
+          fl.title.toLowerCase().includes(qLower) ||
+          fl.summary.toLowerCase().includes(qLower) ||
+          qLower.includes('flaw') ||
+          qLower.includes('fumble')
+        ) {
           pushMatch({
             id: `flaw-${fl.id}`,
             type: 'curriculum_flaw',
             title: `${fl.number}. ${fl.title}`,
             subtitle: fl.summary,
-            categoryLabel: 'FLAWS OR ERRORS',
+            categoryLabel: 'FUMBLES AND FLAWS',
             targetSection: 'flaws-or-errors',
           });
         }
@@ -995,6 +1000,8 @@ export function createSafetyAndEngagementRouter(): express.Router {
           fx.title.toLowerCase().includes(qLower) ||
           fx.summary.toLowerCase().includes(qLower) ||
           fx.detailedExplanation.toLowerCase().includes(qLower) ||
+          qLower.includes('win') ||
+          qLower.includes('victor') ||
           qLower.includes('fix')
         ) {
           pushMatch({
@@ -1002,7 +1009,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
             type: 'curriculum_fix',
             title: `${fx.number}. ${fx.title}`,
             subtitle: fx.summary.slice(0, 100),
-            categoryLabel: 'FIXES OR CORRECTIONS',
+            categoryLabel: 'WINS AND VICTORIES',
             targetSection: 'fixes-or-corrections',
             meta: { fixId: fx.id },
           });
@@ -1141,6 +1148,28 @@ export function createSafetyAndEngagementRouter(): express.Router {
           targetSection: 'admin-portal',
         });
       }
+    }
+
+    // School-scoped Mira's Learning Library books (stigma-free open access across all stages)
+    const libBooks = db
+      .prepare(
+        `SELECT id, title, subtitle, reading_stage, skill_focus
+         FROM library_books
+         WHERE school_id = ? AND is_published = 1
+           AND (title LIKE ? OR subtitle LIKE ? OR skill_focus LIKE ? OR category LIKE ? OR summary LIKE ?)
+         LIMIT 6`
+      )
+      .all(schoolId, like, like, like, like, like) as any[];
+    for (const lb of libBooks) {
+      pushMatch({
+        id: `lib-${lb.id}`,
+        type: 'library_book',
+        title: lb.title,
+        subtitle: `${lb.skill_focus} · ${lb.subtitle || lb.reading_stage}`,
+        categoryLabel: "Mira's Learning Library",
+        targetSection: 'mira-library',
+        meta: { bookId: lb.id },
+      });
     }
 
     results.sort((a, b) => b.score - a.score);

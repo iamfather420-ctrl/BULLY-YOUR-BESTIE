@@ -40,6 +40,13 @@ import {
   getStudentLocationTransparency,
   getStudentTodayAffirmationSummary,
 } from './src/server/safetyRoutes.ts';
+import { createLibraryRouter, getLibraryCuratorStatus } from './src/server/libraryRoutes.ts';
+import {
+  buildFriendRoomShowcase,
+  canVisitStudentRoom,
+  createHangoutAndArcadeRouter,
+} from './src/server/hangoutRoutes.ts';
+import { createTtsRouter } from './src/server/ttsRoutes.ts';
 
 const app = express();
 app.disable('x-powered-by');
@@ -161,6 +168,9 @@ app.use((req, res, next) => {
 
 app.use(createTenantAuthRouter());
 app.use(createSafetyAndEngagementRouter());
+app.use(createLibraryRouter());
+app.use(createHangoutAndArcadeRouter());
+app.use(createTtsRouter());
 
 // Bounded in-memory rate limiter for auth, AI, messaging & safety endpoints
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -220,6 +230,7 @@ function getUserPayload(userId: string) {
       }
     | undefined;
   if (!row) return null;
+  const curator = getLibraryCuratorStatus(row.id, row.school_id, row.role);
   return {
     id: row.id,
     email: row.email,
@@ -232,6 +243,8 @@ function getUserPayload(userId: string) {
     grade: row.grade,
     ageGroup: row.age_group,
     weeklyCredits: row.weekly_credits ?? 0,
+    isLibrarian: row.id === 'librarian-claire' || curator.curatorTitle === 'School Librarian',
+    librarianTitle: curator.canCurate ? curator.curatorTitle : null,
     accessibilityPrefs: row.accessibility_prefs_json ? JSON.parse(row.accessibility_prefs_json) : undefined,
   };
 }
@@ -497,7 +510,15 @@ app.post('/api/auth/demo-login', rateLimit(40, 60_000), (req, res) => {
     return;
   }
   const { userId } = req.body ?? {};
-  const allowedDemoIds = ['student-maya', 'student-leo', 'student-sam', 'teacher-brooks', 'parent-david', 'admin-owner'];
+  const allowedDemoIds = [
+    'student-maya',
+    'student-leo',
+    'student-sam',
+    'teacher-brooks',
+    'librarian-claire',
+    'parent-david',
+    'admin-owner',
+  ];
   if (typeof userId !== 'string' || !allowedDemoIds.includes(userId)) {
     res.status(400).json({ error: 'Invalid preview account selection.' });
     return;
@@ -2221,19 +2242,10 @@ app.get('/api/bedroom/:ownerId?', requireAuth, requireRole('student'), (req: Aut
   const viewerId = req.user!.sub;
   const targetId = req.params.ownerId && req.params.ownerId !== 'me' ? req.params.ownerId : viewerId;
 
-  if (targetId !== viewerId) {
-    const friend = db
-      .prepare(
-        `SELECT f.status, fp.allow_room_visit
-         FROM friends f JOIN friend_permissions fp ON fp.student_id = f.student_id AND fp.friend_student_id = f.friend_student_id
-         WHERE f.student_id = ? AND f.friend_student_id = ?`
-      )
-      .get(targetId, viewerId) as { status: string; allow_room_visit: number } | undefined;
-    const roomPrivacy = db.prepare('SELECT privacy_mode FROM digital_bedrooms WHERE student_id = ?').get(targetId) as { privacy_mode: string } | undefined;
-    if (!friend || friend.status !== 'approved' || !friend.allow_room_visit || roomPrivacy?.privacy_mode === 'private') {
-      res.status(403).json({ error: 'This Digital Bedroom is private or requires approved friend permission.' });
-      return;
-    }
+  const access = canVisitStudentRoom(viewerId, req.user!.schoolId, targetId);
+  if (!access.allowed) {
+    res.status(403).json({ error: access.reason || 'This Digital Bedroom is private or requires approved friend permission.' });
+    return;
   }
 
   const row = db
@@ -2243,7 +2255,7 @@ app.get('/api/bedroom/:ownerId?', requireAuth, requireRole('student'), (req: Aut
     res.status(404).json({ error: 'Digital bedroom not found.' });
     return;
   }
-  // Never expose private journals or Mira conversations to visitors!
+  // Never expose private journals, grades, or Mira conversations to visitors!
   res.json({
     studentId: row.student_id,
     ownerName: row.display_name,
@@ -2254,6 +2266,7 @@ app.get('/api/bedroom/:ownerId?', requireAuth, requireRole('student'), (req: Aut
     privacyMode: row.privacy_mode,
     furniture: JSON.parse(row.furniture_json || '[]'),
     collectibles: JSON.parse(row.collectibles_json || '[]'),
+    showcase: buildFriendRoomShowcase(targetId),
     updatedAt: row.updated_at,
   });
 });
@@ -2348,7 +2361,7 @@ app.post('/api/worlds', requireAuth, requireRole('student'), (req: AuthedRequest
     String(theme ?? 'sunlit'),
     JSON.stringify(palette ?? { ground: '#D7E3C6', sky: '#DCEEFB', accent: '#1D4ED8' }),
     String(privacyMode ?? 'approved_friends'),
-    JSON.stringify(Array.isArray(objects) ? objects.slice(0, 40) : []),
+    JSON.stringify(Array.isArray(objects) ? objects.slice(0, 120) : []),
     now
   );
 
@@ -3518,13 +3531,16 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
 });
 
 // --- SERVER STARTUP (VITE MIDDLEWARE IN DEV, STATIC DIST IN PROD) ---
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(process.cwd(), 'dist/index.html'));
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -3544,5 +3560,8 @@ async function startServer() {
 export { app };
 
 if (!process.env.BYB_DISABLE_AUTO_LISTEN) {
-  startServer();
+  startServer().catch((err) => {
+    console.error('Failed to start BULLY YOUR BESTIE server:', err);
+    process.exit(1);
+  });
 }

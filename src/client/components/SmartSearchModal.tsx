@@ -61,9 +61,9 @@ function saveRecentQuery(q: string) {
 function matchesFilter(r: SmartSearchResult, filter: SearchFilterKey): boolean {
   if (filter === 'all') return true;
   if (filter === 'pages') return r.type === 'section';
-  if (filter === 'school') return ['timetable', 'class', 'assignment', 'announcement'].includes(r.type);
+  if (filter === 'school') return ['timetable', 'class', 'assignment', 'announcement', 'library_book'].includes(r.type);
   if (filter === 'growth') return ['smart_goal', 'loop_breaker', 'affirmation', 'friend'].includes(r.type);
-  if (filter === 'curriculum') return ['curriculum_flaw', 'curriculum_fix', 'scenario'].includes(r.type);
+  if (filter === 'curriculum') return ['curriculum_flaw', 'curriculum_fix', 'scenario', 'library_book'].includes(r.type);
   if (filter === 'rewards') return ['badge', 'world'].includes(r.type);
   return true;
 }
@@ -73,6 +73,7 @@ function iconForType(type: SmartSearchResult['type']) {
     case 'timetable':
       return Calendar;
     case 'class':
+    case 'library_book':
       return BookOpen;
     case 'assignment':
       return FileText;
@@ -211,12 +212,12 @@ export const SmartSearchModal: React.FC<{
 
   const quickSuggestions =
     user.role === 'student'
-      ? ['Fractions', 'EAST-204', 'SMART', 'Badge', 'Open Channels', 'Affirmation']
+      ? ['Lantern', 'Library', 'Fractions', 'EAST-204', 'SMART', 'Badge', 'Affirmation']
       : user.role === 'teacher'
-      ? ['Mathematics', 'Bridge', 'Showcase', 'Attendance']
+      ? ['Library', 'Mathematics', 'Bridge', 'Showcase', 'Attendance']
       : user.role === 'parent'
-      ? ['Schedule', 'Fractions', 'Showcase']
-      : ['Feature', 'Approval', 'Badges', 'Search'];
+      ? ['Library', 'Schedule', 'Fractions', 'Showcase']
+      : ['Library', 'Feature', 'Approval', 'Badges'];
 
   return (
     <div
@@ -239,7 +240,7 @@ export const SmartSearchModal: React.FC<{
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search classes, rooms, SMART goals, badges, affirmations, Flaws or Fixes..."
+            placeholder="Search library books, classes, rooms, SMART goals, badges, or Fixes..."
             aria-label="Smart search query"
             className="flex-1 bg-transparent text-sm sm:text-base text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none min-h-[40px]"
           />

@@ -198,6 +198,8 @@ describe('Suite 3 — Incident Rotation, Exposed Hash Matching, Password Recover
     );
 
     // 2. Create an exposed snapshot containing current hashes BEFORE adding an unexposed user
+    const snapshotUserCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+    assert.ok(snapshotUserCount >= 6);
     await db.backup(tempExposedDbPath);
 
     // 3. Add a fresh account whose password hash was NEVER in the exposed snapshot
@@ -242,14 +244,14 @@ describe('Suite 3 — Incident Rotation, Exposed Hash Matching, Password Recover
     assert.equal(result.backupVerified, true);
     assert.equal(result.activeSessionsRemaining, 0);
     assert.ok(result.sessionsRevoked >= 2);
-    assert.equal(result.matchedExposedAccountCount, 6, 'Only the 6 exposed snapshot accounts should match');
-    assert.equal(result.accountsBlockedForRecovery, 6);
-    assert.equal(result.passwordRecoveryTokensIssued, 6);
+    assert.equal(result.matchedExposedAccountCount, snapshotUserCount, 'Only the exposed snapshot accounts should match');
+    assert.equal(result.accountsBlockedForRecovery, snapshotUserCount);
+    assert.equal(result.passwordRecoveryTokensIssued, snapshotUserCount);
     assert.ok(result.teacherDevicesFlaggedForReenrollment >= 1);
     assert.ok(result.closedProximitySessions >= 1);
     assert.ok(result.deviceReenrollTokensIssued >= 1);
     assert.equal(result.recoveryEnvelopeWritten, true);
-    assert.equal(result.preservedUsers, 7);
+    assert.equal(result.preservedUsers, snapshotUserCount + 1);
     assert.ok(result.preservedEncryptedLocationRecords >= 1);
     assert.deepEqual(result.preIntegrity, ['ok']);
     assert.deepEqual(result.postIntegrity, ['ok']);

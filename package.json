@@ -16,6 +16,8 @@
     "test:rotation": "tsx --test tests/credential-rotation-recovery.test.ts",
     "test:pathfinding": "tsx --test tests/campus-pathfinding.test.ts",
     "test:hardening": "tsx --test tests/security-hardening.test.ts",
+    "test:library": "tsx --test tests/mira-library.test.ts",
+    "test:hangout": "tsx --test tests/hangout-world-arcade.test.ts",
     "check:hygiene": "tsx scripts/check-repo-hygiene.ts"
   },
   "dependencies": {

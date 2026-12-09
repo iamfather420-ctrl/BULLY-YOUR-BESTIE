@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../api';
+import { speakNaturalVoice, stopNaturalVoice } from '../naturalVoice';
 import { AFFIRMATION_CATEGORY_LABELS } from '../../shared/gamification';
 import type {
   AffirmationCategory,
@@ -47,6 +48,7 @@ export const DailyAffirmationCard: React.FC<{
 
   useEffect(() => {
     loadAffirmations();
+    return () => stopNaturalVoice();
   }, []);
 
   const todayAff: DailyAffirmation | null = payload?.todayAffirmation ?? summary?.todayAffirmation ?? null;
@@ -55,21 +57,23 @@ export const DailyAffirmationCard: React.FC<{
   const totalClaimed = payload ? payload.totalClaimed : summary?.totalClaimed ?? 0;
 
   const speakAffirmation = (aff: DailyAffirmation) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      setFeedback('Read-aloud is unavailable in this browser.');
+    if (speakingId === aff.id) {
+      stopNaturalVoice();
+      setSpeakingId(null);
       return;
     }
-    try {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(aff.text);
-      utterance.rate = 0.95;
-      utterance.onend = () => setSpeakingId(null);
-      utterance.onerror = () => setSpeakingId(null);
-      setSpeakingId(aff.id);
-      window.speechSynthesis.speak(utterance);
-    } catch {
-      setSpeakingId(null);
-    }
+    setFeedback(null);
+    setSpeakingId(aff.id);
+    void speakNaturalVoice({
+      text: aff.text,
+      context: 'affirmation',
+      rate: 0.96,
+      onEnd: () => setSpeakingId((curr) => (curr === aff.id ? null : curr)),
+      onError: (msg) => {
+        setSpeakingId(null);
+        setFeedback(msg);
+      },
+    });
   };
 
   const handleClaim = async () => {

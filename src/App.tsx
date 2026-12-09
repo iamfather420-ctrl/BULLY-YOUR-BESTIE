@@ -12,6 +12,7 @@ import {
   HeartHandshake,
   Home,
   LayoutGrid,
+  Library,
   LogOut,
   Menu,
   MessageSquare,
@@ -60,6 +61,7 @@ import {
   TeacherPortalView,
 } from './client/components/PortalsAndControlCenter';
 import { SmartSearchModal, type SearchableNavItem } from './client/components/SmartSearchModal';
+import { MiraLibraryView } from './client/components/MiraLibraryView';
 import type { AccessibilityPrefs, AppSection, AuthUser, SmartSearchResult } from './shared/types';
 
 const APP_ICON_IMG = '/src/assets/images/bully_bestie_icon_1795892817722.jpg';
@@ -97,9 +99,10 @@ const NAV_GROUPS: Array<{ group: string; items: NavItem[] }> = [
     group: 'Mira & Growth',
     items: [
       { id: 'mira', label: 'Mira Reflecta', icon: Sparkles, roles: ['student'] },
+      { id: 'mira-library', label: "Mira's Learning Library", icon: Library, roles: ['student', 'teacher', 'parent', 'admin'] },
       { id: 'learning-journey', label: 'My Learning Journey', icon: GraduationCap, roles: ['student'] },
-      { id: 'flaws-or-errors', label: 'Flaws or Errors', icon: ShieldAlert, roles: ['student'] },
-      { id: 'fixes-or-corrections', label: 'Fixes or Corrections', icon: ShieldCheck, roles: ['student'] },
+      { id: 'flaws-or-errors', label: 'Fumbles and Flaws', icon: ShieldAlert, roles: ['student'] },
+      { id: 'fixes-or-corrections', label: 'Wins and Victories', icon: ShieldCheck, roles: ['student'] },
       { id: 'scenarios', label: 'Scenario Simulator', icon: Compass, roles: ['student'] },
       { id: 'growth-journey', label: 'My Growth Journey', icon: TrendingUp, roles: ['student'] },
       { id: 'bestie-accountability', label: 'Bestie Accountability', icon: HeartHandshake, roles: ['student'] },
@@ -135,10 +138,11 @@ const NAV_GROUPS: Array<{ group: string; items: NavItem[] }> = [
   },
 ];
 
-function defaultSectionForRole(role: AuthUser['role']): AppSection {
-  if (role === 'teacher') return 'teacher-portal';
-  if (role === 'parent') return 'parent-portal';
-  if (role === 'admin') return 'admin-portal';
+function defaultSectionForUser(user: AuthUser): AppSection {
+  if (user.isLibrarian) return 'mira-library';
+  if (user.role === 'teacher') return 'teacher-portal';
+  if (user.role === 'parent') return 'parent-portal';
+  if (user.role === 'admin') return 'admin-portal';
   return 'student-home';
 }
 
@@ -206,7 +210,7 @@ export default function App() {
         setUser(authedUser);
         const savedPrefs: Partial<AccessibilityPrefs> = authedUser.accessibilityPrefs || {};
         setPrefs({ ...DEFAULT_PREFS, ...savedPrefs, darkMode: savedPrefs.darkMode ?? true });
-        let nextSec = defaultSectionForRole(authedUser.role);
+        let nextSec = defaultSectionForUser(authedUser);
         try {
           const savedSec = sessionStorage.getItem('byb_active_section') as AppSection | null;
           if (savedSec) {
@@ -239,7 +243,7 @@ export default function App() {
     setRestoringSession(false);
     const savedPrefs: Partial<AccessibilityPrefs> = authedUser.accessibilityPrefs || {};
     setPrefs({ ...DEFAULT_PREFS, ...savedPrefs, darkMode: savedPrefs.darkMode ?? true });
-    const initialSec = defaultSectionForRole(authedUser.role);
+    const initialSec = defaultSectionForUser(authedUser);
     setSection(initialSec);
     try {
       sessionStorage.setItem('byb_active_section', initialSec);
@@ -359,6 +363,8 @@ export default function App() {
             onOpenSafetyReport={() => setSafetyModalOpen(true)}
           />
         );
+      case 'mira-library':
+        return <MiraLibraryView user={user} onRefreshDashboard={loadStudentDashboard} />;
       case 'learning-journey':
         return <LearningJourneyView onRefreshDashboard={loadStudentDashboard} />;
       case 'flaws-or-errors':
@@ -395,11 +401,11 @@ export default function App() {
           />
         );
       case 'digital-bedroom':
-        return <DigitalBedroomView user={user} prefs={prefs} />;
+        return <DigitalBedroomView user={user} prefs={prefs} onNavigate={navigateTo} dashboard={dashboard} />;
       case 'my-world':
-        return <WorldsAndBuilderView mode="my-world" prefs={prefs} onNavigate={navigateTo} />;
+        return <WorldsAndBuilderView mode="my-world" prefs={prefs} onNavigate={navigateTo} user={user} dashboard={dashboard} />;
       case 'world-builder':
-        return <WorldsAndBuilderView mode="world-builder" prefs={prefs} onNavigate={navigateTo} />;
+        return <WorldsAndBuilderView mode="world-builder" prefs={prefs} onNavigate={navigateTo} user={user} dashboard={dashboard} />;
       case 'arcade':
         return <DigitalArcadeView user={user} onRefreshDashboard={loadStudentDashboard} />;
       case 'friends':
@@ -514,7 +520,7 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => navigateTo(defaultSectionForRole(user.role))}
+            onClick={() => navigateTo(defaultSectionForUser(user))}
             className="flex items-center gap-2.5 text-left min-w-0"
           >
             <img
@@ -528,7 +534,7 @@ export default function App() {
                 BULLY YOUR BESTIE
               </div>
               <div className="text-[11px] text-slate-500 dark:text-sky-200/80 truncate hidden sm:block">
-                {user.schoolName} · {user.displayName} ({user.role})
+                {user.schoolName} · {user.displayName} ({user.isLibrarian ? user.librarianTitle || 'School Librarian' : user.role})
               </div>
             </div>
           </button>

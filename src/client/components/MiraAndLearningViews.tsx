@@ -11,6 +11,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { apiFetch } from '../api';
+import { speakNaturalVoice, stopNaturalVoice, VOICE_STYLE_OPTIONS } from '../naturalVoice';
 import type { AvatarConfig, LearningMemoryItem, LearningPreference, MiraChatMessage } from '../../shared/types';
 
 const MIRA_IMG = '/src/assets/images/mira_companion_portrait_1795887518542.jpg';
@@ -36,6 +37,9 @@ export const MiraReflectaView: React.FC<{
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [safetyAlert, setSafetyAlert] = useState(false);
   const [companionName, setCompanionName] = useState('Mira Reflecta');
+  const [miraVoice, setMiraVoice] = useState<AvatarConfig['miraVoice']>('clear-warm');
+  const [speakingMsgIdx, setSpeakingMsgIdx] = useState<number | null>(null);
+  const [loadingVoiceIdx, setLoadingVoiceIdx] = useState<number | null>(null);
   const [listening, setListening] = useState(false);
 
   const loadState = async () => {
@@ -43,6 +47,7 @@ export const MiraReflectaView: React.FC<{
       const res = await apiFetch<any>('/api/mira/state');
       setAvailability(res.availability);
       if (res.companion?.miraName) setCompanionName(res.companion.miraName);
+      if (res.companion?.miraVoice) setMiraVoice(res.companion.miraVoice);
       if (res.conversations?.[0] && messages.length === 0) {
         setConversationId(res.conversations[0].id);
         setMessages(res.conversations[0].messages || []);
@@ -54,6 +59,7 @@ export const MiraReflectaView: React.FC<{
 
   useEffect(() => {
     loadState();
+    return () => stopNaturalVoice();
   }, []);
 
   useEffect(() => {
@@ -64,12 +70,35 @@ export const MiraReflectaView: React.FC<{
     }
   }, [initialPrompt]);
 
-  const speakText = (text: string) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.rate = 0.96;
-    window.speechSynthesis.speak(utter);
+  const speakText = (text: string, msgIdx: number) => {
+    if (speakingMsgIdx === msgIdx || loadingVoiceIdx === msgIdx) {
+      stopNaturalVoice();
+      setSpeakingMsgIdx(null);
+      setLoadingVoiceIdx(null);
+      return;
+    }
+    setErrorBanner(null);
+    setLoadingVoiceIdx(msgIdx);
+    void speakNaturalVoice({
+      text,
+      voiceStyle: miraVoice,
+      context: 'mira',
+      rate: 0.98,
+      onLoading: () => setLoadingVoiceIdx(msgIdx),
+      onStart: () => {
+        setLoadingVoiceIdx(null);
+        setSpeakingMsgIdx(msgIdx);
+      },
+      onEnd: () => {
+        setLoadingVoiceIdx((c) => (c === msgIdx ? null : c));
+        setSpeakingMsgIdx((c) => (c === msgIdx ? null : c));
+      },
+      onError: (msg) => {
+        setLoadingVoiceIdx(null);
+        setSpeakingMsgIdx(null);
+        setErrorBanner(msg);
+      },
+    });
   };
 
   const startVoiceInput = () => {
@@ -237,12 +266,16 @@ export const MiraReflectaView: React.FC<{
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => speakText(m.content)}
-                        className="text-xs text-slate-500 hover:text-[#1D4ED8] inline-flex items-center gap-1"
-                        title="Read aloud"
+                        onClick={() => speakText(m.content, idx)}
+                        className={`text-xs inline-flex items-center gap-1 ${
+                          speakingMsgIdx === idx
+                            ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                            : 'text-slate-500 hover:text-[#1D4ED8]'
+                        }`}
+                        title="Listen with Mira's natural voice"
                       >
                         <Volume2 className="w-3.5 h-3.5" />
-                        Listen
+                        {loadingVoiceIdx === idx ? 'Preparing…' : speakingMsgIdx === idx ? 'Stop' : 'Listen'}
                       </button>
                       <button
                         type="button"
@@ -632,16 +665,37 @@ export const LearningJourneyView: React.FC<{ onRefreshDashboard: () => void }> =
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-500 mb-1">Voice Style</label>
-                  <select
-                    value={avatar.miraVoice}
-                    onChange={(e) => setAvatar({ ...avatar, miraVoice: e.target.value as any })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
-                  >
-                    <option value="clear-warm">Clear & Warm</option>
-                    <option value="bright-steady">Bright & Steady</option>
-                    <option value="calm-gentle">Calm & Gentle</option>
-                  </select>
+                  <label className="block text-xs text-slate-500 mb-1">Natural Voice Style</label>
+                  <div className="flex gap-2">
+                    <select
+                      value={avatar.miraVoice}
+                      onChange={(e) => setAvatar({ ...avatar, miraVoice: e.target.value as any })}
+                      className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
+                    >
+                      {VOICE_STYLE_OPTIONS.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const preset = VOICE_STYLE_OPTIONS.find((v) => v.id === avatar.miraVoice) || VOICE_STYLE_OPTIONS[0];
+                        void speakNaturalVoice({
+                          text: preset.sampleLine,
+                          voiceStyle: preset.id,
+                          context: 'mira',
+                          rate: 0.98,
+                        });
+                      }}
+                      className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-[#1D4ED8] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                      title="Preview this natural voice"
+                    >
+                      <Volume2 className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                      Preview
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

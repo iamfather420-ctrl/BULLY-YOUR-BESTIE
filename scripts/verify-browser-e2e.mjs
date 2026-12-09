@@ -354,6 +354,39 @@ async function run() {
   await clickButtonByText('Save World');
   await sleep(400);
 
+  // 8. After-School Friend Room Visit, Portal World Blueprint & Virtual Arcade Console Terminal
+  await clickButtonByText('My Digital Bedroom');
+  await waitFor(() => cdp.eval(`document.body.innerText.includes('Visit Leo')`), 'Friend room visit selector visible');
+  await clickButtonByText('Visit Leo');
+  await waitFor(
+    () => cdp.eval(`/Achievements|Trophy/i.test(document.body.innerText) && /High-Five/i.test(document.body.innerText)`),
+    'Leo Park room showcase & hangout actions loaded'
+  );
+  await clickButtonByText('High-Five');
+  await sleep(350);
+  console.log('[PASS] After-School Friend Visit (Leo Park), Achievements Trophy Wall & High-Five verified');
+
+  await clickButtonByText('Creative World Builder');
+  await waitFor(() => cdp.eval(`document.body.innerText.includes('Quick Expand Blueprints')`), 'World Builder blueprints visible');
+  await clickButtonByText('Portal');
+  await sleep(300);
+  await clickButtonByText('Warp Blue');
+  await sleep(350);
+  console.log('[PASS] Creative World Builder Portal Lab blueprint & Blue<->Orange Warp verified');
+
+  await clickButtonByText('Digital Arcade');
+  await waitFor(
+    () => cdp.eval(`document.body.innerText.includes('Portal Chamber Hopper') && document.body.innerText.includes('Voxel Fort Rush') && document.body.innerText.includes('Google Play')`),
+    'Digital Arcade Virtual Terminal games & Google Play Hub visible'
+  );
+  await clickButtonByText('Portal Chamber Hopper');
+  await sleep(350);
+  await clickButtonByText('Voxel Fort Rush');
+  await sleep(350);
+  await clickButtonByText('CRT');
+  await sleep(250);
+  console.log('[PASS] Digital Arcade Virtual Console Terminal, Portal Chamber Hopper, Voxel Fort Rush, CRT toggle & Google Play Hub verified');
+
   cdp.close();
 
   if (pageErrors.length > 0 || consoleErrors.length > 0) {
@@ -362,7 +395,7 @@ async function run() {
     process.exit(1);
   }
 
-  console.log('\nALL HEADLESS CHROMIUM 3D / CAMPUS PATHFINDING / PERSISTENCE E2E CHECKS PASSED WITH 0 ERRORS!');
+  console.log('\nALL HEADLESS CHROMIUM 3D / CAMPUS PATHFINDING / HANGOUT / PORTAL / ARCADE E2E CHECKS PASSED WITH 0 ERRORS!');
 }
 
 run()

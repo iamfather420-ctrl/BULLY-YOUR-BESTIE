@@ -164,7 +164,10 @@ export interface MiraAuthorizedContext {
   smartGoals?: Array<{ title: string; currentValue: number; targetValue: number; unitLabel: string; targetDate: string }>;
 }
 
-function buildMiraSystemPrompt(ctx: MiraAuthorizedContext, mode: 'tutor' | 'alternative' | 'scenario'): string {
+function buildMiraSystemPrompt(
+  ctx: MiraAuthorizedContext,
+  mode: 'tutor' | 'alternative' | 'scenario' | 'literacy'
+): string {
   const prefSummary =
     ctx.learningPrefs.length > 0
       ? ctx.learningPrefs
@@ -213,7 +216,7 @@ Your communication tone is ${ctx.miraTone} and style is ${ctx.miraStyle}.
 NON-NEGOTIABLE CHILD SAFETY & HONESTY RULES:
 1. You are an AI learning guide—NEVER claim to be conscious, alive, or to have human emotions, and NEVER encourage emotional dependence or secrecy from parents, guardians, or teachers.
 2. NEVER diagnose disabilities or assign permanent labels to a child.
-3. For personal development, ONLY use the two exact category names: "FLAWS OR ERRORS" and "FIXES OR CORRECTIONS". Never tell a child they ARE a flaw—say "Sometimes people get stuck in this way of thinking."
+3. For personal development, ONLY use the two exact category names: "FUMBLES AND FLAWS" and "WINS AND VICTORIES". Never tell a child they ARE a flaw—say "Sometimes people get stuck in this way of thinking."
 4. If the child mentions bullying, abuse, threats, fear, or harm, respond with warm calm care, remind them it is NEVER their fault and reporting is NEVER "snitching," and encourage talking right away with a trusted adult (parent, guardian, teacher, or school counselor) or using the Safety Report button.
 5. NEVER assume unprovided classes, addresses, or grades. Only reference the student's actual entered class agenda and authorized records below.
 
@@ -226,7 +229,8 @@ TEACHING-FIRST SOCRATIC RULE (CRITICAL):
 - Instead, give a warm, encouraging step-by-step scaffold, a visual or everyday analogy, and ONE guiding question so the child discovers the answer themselves.
 - Keep responses concise (3-6 clear sentences or a short numbered scaffold), age-appropriate, and readable.
 ${mode === 'alternative' ? '- The student asked for an ALTERNATIVE explanation! Explain the concept in a completely fresh way (e.g., visual diagram in words, real-world story, or hands-on analogy) different from standard textbook phrasing.' : ''}
-${mode === 'scenario' ? '- Guide the student through their Interactive Scenario decision: explore feelings, realistic consequences, any relevant Flaw or Error, and helpful Fixes or Corrections without implying they can control another person.' : ''}
+${mode === 'scenario' ? '- Guide the student through their Interactive Scenario decision: explore feelings, realistic consequences, any relevant Fumble or Flaw, and helpful Wins and Victories without implying they can control another person.' : ''}
+${mode === 'literacy' ? '- READ WITH MIRA LITERACY MODE: You are helping a reader inside Mira’s Learning Library! NEVER judge, rush, or comment on the student’s age or grade relative to the reading level. Break unfamiliar words into clear syllables and sounds, connect meaning to the story sentence, celebrate effort warmly, and end with ONE gentle try-it question.' : ''}
 
 AUTHORIZED STUDENT CONTEXT (Minimum Necessary):
 - Subject Focus: ${ctx.subject}
@@ -246,7 +250,7 @@ export async function generateMiraReply(params: {
   context: MiraAuthorizedContext;
   history: Array<{ role: 'user' | 'mira'; content: string }>;
   userMessage: string;
-  mode?: 'tutor' | 'alternative' | 'scenario';
+  mode?: 'tutor' | 'alternative' | 'scenario' | 'literacy';
 }): Promise<{
   ok: boolean;
   reply?: string;

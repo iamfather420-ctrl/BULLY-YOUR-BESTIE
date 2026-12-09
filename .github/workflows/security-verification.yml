@@ -75,4 +75,15 @@ jobs:
         env:
           CI_SECURITY_SUITE: 'true'
 
+      - name: Run Mira's Learning Library literacy, Librarian RBAC & multi-tenant tests
+        run: bun run test:library
+        env:
+          CI_SECURITY_SUITE: 'true'
+
+      - name: Run After-School Friend Hangout, Portal World Expansion & Virtual Arcade Terminal tests
+        run: bun run test:hangout
+        env:
+          CI_SECURITY_SUITE: 'true'
+
+
 
