@@ -802,7 +802,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       results.push({ ...item, score });
     };
 
-    if (role === 'student') {
+    if (role === 'student' || role === 'guest') {
       // Timetable / exact classrooms
       const ttRows = db
         .prepare(
@@ -1046,7 +1046,8 @@ export function createSafetyAndEngagementRouter(): express.Router {
           targetSection: 'student-home',
         });
       }
-    } else if (role === 'teacher') {
+    } else if (role === 'teacher' || role === 'school') {
+      const targetPortal = role === 'school' ? 'school-portal' : 'teacher-portal';
       const clsRows = db
         .prepare('SELECT id, name, subject, room_code FROM classrooms WHERE school_id = ? AND (name LIKE ? OR subject LIKE ? OR room_code LIKE ?) LIMIT 8')
         .all(schoolId, like, like, like) as any[];
@@ -1057,7 +1058,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
           title: c.name,
           subtitle: `${c.subject} · Room ${c.room_code}`,
           categoryLabel: 'School Classroom',
-          targetSection: 'teacher-portal',
+          targetSection: targetPortal,
         });
       }
       const asgRows = db
@@ -1070,7 +1071,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
           title: a.title,
           subtitle: `${a.subject} · Due ${a.due_date}`,
           categoryLabel: 'Assignment',
-          targetSection: 'teacher-portal',
+          targetSection: targetPortal,
         });
       }
       const annRows = db
@@ -1083,7 +1084,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
           title: an.title,
           subtitle: an.body.slice(0, 90),
           categoryLabel: 'Announcement',
-          targetSection: 'teacher-portal',
+          targetSection: targetPortal,
         });
       }
     } else if (role === 'parent') {
@@ -1182,10 +1183,10 @@ export function createSafetyAndEngagementRouter(): express.Router {
   /* ============================================================================
    * 5. TEACHER PROXIMITY ATTENDANCE (BLE + TEACHER-APPROVED FALLBACK, NO GPS)
    * ========================================================================== */
-  router.get('/api/proximity/teacher/overview', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.get('/api/proximity/teacher/overview', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const uid = req.user!.sub;
     const schoolId = req.user!.schoolId;
-    const isAdmin = req.user!.role === 'admin';
+    const isAdmin = req.user!.role === 'admin' || req.user!.role === 'school';
 
     const config = db.prepare('SELECT * FROM school_proximity_config WHERE school_id = ?').get(schoolId) as any;
     const devices = db
@@ -1307,7 +1308,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     });
   });
 
-  router.post('/api/proximity/teacher/devices', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/proximity/teacher/devices', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const { deviceLabel, bleIdentifier } = req.body ?? {};
     if (typeof deviceLabel !== 'string' || deviceLabel.trim().length < 3) {
       res.status(400).json({ error: 'Device label (min 3 characters) is required.' });
@@ -1344,7 +1345,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.status(201).json({ ok: true, id, bleIdentifier: cleanBle, deviceFingerprint: fingerprint });
   });
 
-  router.post('/api/proximity/sessions', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/proximity/sessions', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const { classroomId, teacherDeviceId, scheduleTitle, rssiThreshold, verificationWindowMins } = req.body ?? {};
     const cls = db
       .prepare('SELECT * FROM classrooms WHERE id = ? AND school_id = ?')
@@ -1446,7 +1447,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.json(getTeacherBleSpec(req.user!.schoolId));
   });
 
-  router.post('/api/proximity/teacher/devices/:id/heartbeat', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/proximity/teacher/devices/:id/heartbeat', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const out = recordTeacherDeviceHeartbeat({
       deviceId: String(req.params.id || ''),
       actorId: req.user!.sub,
@@ -1460,7 +1461,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.json(out);
   });
 
-  router.post('/api/proximity/teacher/devices/:id/revoke', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/proximity/teacher/devices/:id/revoke', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const { reason = 'Revoked by authorized teacher/admin' } = req.body ?? {};
     if (typeof reason !== 'string' || reason.trim().length < 4) {
       res.status(400).json({ error: 'An auditable reason (min 4 characters) is required to revoke a teacher device.' });
@@ -1480,7 +1481,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.json(out);
   });
 
-  router.post('/api/proximity/teacher/devices/:id/replace', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/proximity/teacher/devices/:id/replace', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const { newDeviceLabel, newBleIdentifier, reason = 'Device replaced by authorized teacher/admin' } = req.body ?? {};
     if (typeof reason !== 'string' || reason.trim().length < 4) {
       res.status(400).json({ error: 'An auditable reason (min 4 characters) is required to replace a teacher device.' });
@@ -1502,7 +1503,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.status(201).json(out);
   });
 
-  router.post('/api/proximity/teacher/devices/:id/reenroll-token', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/proximity/teacher/devices/:id/reenroll-token', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const { reason = 'Security credential rotation requires device re-enrollment', ttlMinutes } = req.body ?? {};
     const out = issueTeacherDeviceReenrollToken({
       deviceId: String(req.params.id || ''),
@@ -1519,7 +1520,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.status(201).json(out);
   });
 
-  router.post('/api/proximity/teacher/devices/reenroll/complete', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/proximity/teacher/devices/reenroll/complete', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const { reenrollToken, newDeviceLabel, newBleIdentifier } = req.body ?? {};
     const out = completeTeacherDeviceReenrollment({
       reenrollToken: String(reenrollToken ?? ''),
@@ -1536,7 +1537,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.status(201).json(out);
   });
 
-  router.post('/api/proximity/sessions/:id/rotate-beacon', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/proximity/sessions/:id/rotate-beacon', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const out = rotateProximitySessionBeacon({
       sessionId: String(req.params.id || ''),
       actorId: req.user!.sub,
@@ -1550,7 +1551,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.json(out);
   });
 
-  router.post('/api/proximity/sessions/:id/close', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/proximity/sessions/:id/close', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const sess = db
       .prepare('SELECT * FROM proximity_sessions WHERE id = ? AND school_id = ?')
       .get(req.params.id, req.user!.schoolId) as any;
@@ -1914,7 +1915,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     });
   });
 
-  router.patch('/api/proximity/attendance/:id/correct', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.patch('/api/proximity/attendance/:id/correct', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const { verificationStatus, reason } = req.body ?? {};
     const validStatuses = ['verified', 'corrected', 'excused'];
     if (!validStatuses.includes(verificationStatus)) {
@@ -1957,7 +1958,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.json({ ok: true, verificationStatus, correctedAt: now });
   });
 
-  router.post('/api/proximity/sessions/:id/manual-mark', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/proximity/sessions/:id/manual-mark', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const { studentId, verificationStatus = 'verified', reason } = req.body ?? {};
     if (typeof studentId !== 'string' || typeof reason !== 'string' || reason.trim().length < 5) {
       res.status(400).json({ error: 'Student ID and auditable reason (min 5 characters) are required.' });
@@ -2522,7 +2523,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
   /* ============================================================================
    * 7. EMERGENCY CHILD LOCATION & RECOVERY (SEPARATE SAFEGUARDING WORKFLOW)
    * ========================================================================== */
-  router.get('/api/emergency/incidents', requireAuth, requireRole('teacher', 'admin', 'parent'), (req: AuthedRequest, res) => {
+  router.get('/api/emergency/incidents', requireAuth, requireRole('teacher', 'school', 'admin', 'parent'), (req: AuthedRequest, res) => {
     const uid = req.user!.sub;
     const role = req.user!.role;
     const schoolId = req.user!.schoolId;
@@ -2567,7 +2568,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
           }
         : {
             roleTitle:
-              role === 'admin'
+              role === 'admin' || role === 'school'
                 ? 'School Administrator (Not Designated for Emergency Safeguarding)'
                 : 'Classroom Staff (Not Designated for Emergency Safeguarding)',
             canActivateEmergency: false,
@@ -2576,7 +2577,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     });
   });
 
-  router.post('/api/emergency/incidents', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/emergency/incidents', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const uid = req.user!.sub;
     const role = req.user!.role;
     const schoolId = req.user!.schoolId;
@@ -2747,7 +2748,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     });
   });
 
-  router.post('/api/emergency/incidents/:id/action', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/emergency/incidents/:id/action', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const uid = req.user!.sub;
     const schoolId = req.user!.schoolId;
     const { actionType = 'note', summary } = req.body ?? {};
@@ -2767,6 +2768,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       return;
     }
     const actor = db.prepare('SELECT display_name FROM users WHERE id = ?').get(uid) as { display_name: string };
+    const actorLabel = actor?.display_name || req.user!.email;
     const now = new Date().toISOString();
     const isEscalate = actionType === 'escalate';
 
@@ -2798,7 +2800,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       `etev-${crypto.randomUUID().slice(0, 10)}`,
       inc.id,
       uid,
-      actor.display_name,
+      actorLabel,
       req.user!.role,
       isEscalate ? 'ESCALATED' : 'RESPONSE_ACTION',
       summary.trim().slice(0, 500),
@@ -2820,7 +2822,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
   });
 
   // STRICT FAIL-CLOSED EMERGENCY LOCATION LOOKUP
-  router.post('/api/emergency/incidents/:id/location-lookup', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/emergency/incidents/:id/location-lookup', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const uid = req.user!.sub;
     const role = req.user!.role;
     const schoolId = req.user!.schoolId;
@@ -2926,6 +2928,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
 
     const snapshot = buildChildLocationSnapshot(inc.student_id, inc.student_name, Boolean(sharingRow));
     const actor = db.prepare('SELECT display_name FROM users WHERE id = ?').get(uid) as { display_name: string };
+    const actorLabel = actor?.display_name || req.user!.email;
     const now = new Date().toISOString();
 
     db.prepare(
@@ -2935,7 +2938,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       `etev-${crypto.randomUUID().slice(0, 10)}`,
       inc.id,
       uid,
-      actor.display_name,
+      actorLabel,
       designation.role_title,
       `Designated safeguarding lookup (${snapshot.status}) · Justification: ${reason.trim().slice(0, 160)}`,
       JSON.stringify({
@@ -2957,7 +2960,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       ).run(
         `notif-${crypto.randomUUID().slice(0, 8)}`,
         g.guardian_id,
-        `${actor.display_name} (${designation.role_title}) performed an audited emergency location check for ${inc.student_name} (Result: ${snapshot.status}).`,
+        `${actorLabel} (${designation.role_title}) performed an audited emergency location check for ${inc.student_name || 'linked student'} (Result: ${snapshot.status}).`,
         now
       );
     }
@@ -2985,7 +2988,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     });
   });
 
-  router.post('/api/emergency/incidents/:id/close', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/emergency/incidents/:id/close', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const uid = req.user!.sub;
     const schoolId = req.user!.schoolId;
     const { closureNotes } = req.body ?? {};
@@ -3236,7 +3239,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
   });
 
   // Guided Emergency Workflow endpoints: Checklist toggle, Designated Window Extension, Responder Handoff Report
-  router.patch('/api/emergency/incidents/:id/checklist/:itemId', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.patch('/api/emergency/incidents/:id/checklist/:itemId', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const uid = req.user!.sub;
     const schoolId = req.user!.schoolId;
     const inc = db
@@ -3258,6 +3261,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       return;
     }
     const actor = db.prepare('SELECT display_name FROM users WHERE id = ?').get(uid) as { display_name: string };
+    const actorLabel = actor?.display_name || req.user!.email;
     const nextCompleted = req.body?.isCompleted !== undefined ? Boolean(req.body.isCompleted) : !Boolean(item.is_completed);
     const safeNotes = typeof req.body?.notes === 'string' && req.body.notes.trim() ? req.body.notes.trim().slice(0, 300) : item.notes;
     const now = new Date().toISOString();
@@ -3266,7 +3270,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       `UPDATE emergency_checklist_items
        SET is_completed = ?, completed_by_id = ?, completed_by_name = ?, completed_at = ?, notes = ?
        WHERE id = ?`
-    ).run(nextCompleted ? 1 : 0, nextCompleted ? uid : null, nextCompleted ? actor.display_name : null, nextCompleted ? now : null, safeNotes ?? null, item.id);
+    ).run(nextCompleted ? 1 : 0, nextCompleted ? uid : null, nextCompleted ? actorLabel : null, nextCompleted ? now : null, safeNotes ?? null, item.id);
 
     db.prepare(
       `INSERT INTO emergency_timeline_events (id, incident_id, actor_id, actor_name, actor_role, event_type, summary, created_at)
@@ -3275,7 +3279,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       `etev-${crypto.randomUUID().slice(0, 10)}`,
       inc.id,
       uid,
-      actor.display_name,
+      actorLabel,
       req.user!.role,
       `${nextCompleted ? 'Completed' : 'Reopened'} Stage ${item.stage}: ${item.step_label}${safeNotes ? ` (${safeNotes})` : ''}`,
       now
@@ -3295,7 +3299,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.json({ ok: true, checklist: getEmergencyChecklist(inc.id) });
   });
 
-  router.post('/api/emergency/incidents/:id/extend-window', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+  router.post('/api/emergency/incidents/:id/extend-window', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
     const uid = req.user!.sub;
     const schoolId = req.user!.schoolId;
     const inc = db
@@ -3330,6 +3334,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     const nextExpiry = new Date(baseMs + safeExt * 60000).toISOString();
     const now = new Date().toISOString();
     const actor = db.prepare('SELECT display_name FROM users WHERE id = ?').get(uid) as { display_name: string };
+    const actorLabel = actor?.display_name || req.user!.email;
 
     db.prepare('UPDATE emergency_incidents SET access_expires_at = ? WHERE id = ?').run(nextExpiry, inc.id);
     db.prepare(
@@ -3339,7 +3344,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
       `etev-${crypto.randomUUID().slice(0, 10)}`,
       inc.id,
       uid,
-      actor.display_name,
+      actorLabel,
       designation.role_title,
       `Extended temporary emergency recovery window by ${safeExt} minutes (new expiry: ${nextExpiry}). Reason: ${reason.trim().slice(0, 180)}`,
       now
@@ -3359,7 +3364,7 @@ export function createSafetyAndEngagementRouter(): express.Router {
     res.json({ ok: true, accessExpiresAt: nextExpiry });
   });
 
-  router.get('/api/emergency/incidents/:id/handoff-report', requireAuth, requireRole('teacher', 'admin', 'parent'), (req: AuthedRequest, res) => {
+  router.get('/api/emergency/incidents/:id/handoff-report', requireAuth, requireRole('teacher', 'school', 'admin', 'parent'), (req: AuthedRequest, res) => {
     const uid = req.user!.sub;
     const role = req.user!.role;
     const schoolId = req.user!.schoolId;

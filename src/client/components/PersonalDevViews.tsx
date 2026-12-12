@@ -7,13 +7,22 @@ import type { AccessibilityPrefs, AppSection, GrowthRecord, PersonalReflection, 
 
 export const FlawsOrErrorsView: React.FC<{
   prefs: AccessibilityPrefs;
+  initialFlawId?: string | null;
   onJumpToFix: (fixId: string) => void;
   onNavigate: (sec: AppSection) => void;
-}> = ({ prefs, onJumpToFix, onNavigate }) => {
-  const [selectedId, setSelectedId] = useState(FLAWS_OR_ERRORS[0].id);
+}> = ({ prefs, initialFlawId, onJumpToFix, onNavigate }) => {
+  const [selectedId, setSelectedId] = useState(initialFlawId || FLAWS_OR_ERRORS[0].id);
   const [chosenId, setChosenId] = useState<string | null>(null);
   const [reflectionText, setReflectionText] = useState('');
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialFlawId && FLAWS_OR_ERRORS.some((m) => m.id === initialFlawId)) {
+      setSelectedId(initialFlawId);
+      setChosenId(null);
+      setSavedMsg(null);
+    }
+  }, [initialFlawId]);
 
   const mod = FLAWS_OR_ERRORS.find((m) => m.id === selectedId) || FLAWS_OR_ERRORS[0];
   const chosen = mod.choices.find((c) => c.id === chosenId) || null;
@@ -1261,6 +1270,35 @@ export const GrowthJourneyView: React.FC<{
           </form>
         )}
 
+        {smartGoals.filter((g) => goalFilter === 'all' || g.status === goalFilter).length === 0 ? (
+          <div className="p-6 rounded-2xl border border-dashed border-slate-300 dark:border-sky-400/30 bg-slate-50/70 dark:bg-[#081738] text-center space-y-2.5">
+            <p className="text-sm font-semibold text-slate-800 dark:text-white">
+              {goalFilter === 'completed'
+                ? 'No completed SMART goals yet — keep building momentum on your active goals!'
+                : goalFilter === 'active'
+                ? 'All of your SMART goals are complete! Ready to set a fresh target?'
+                : 'No SMART goals yet. Create your first Specific, Measurable goal!'}
+            </p>
+            <div className="flex items-center justify-center gap-2">
+              {goalFilter !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setGoalFilter('all')}
+                  className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-sky-400/30 text-xs font-semibold"
+                >
+                  Show All Goals ({smartGoals.length})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowGoalForm(true)}
+                className="px-3.5 py-2 rounded-xl byb-glossy-btn text-white text-xs font-bold"
+              >
+                + Create SMART Goal
+              </button>
+            </div>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {smartGoals
             .filter((g) => goalFilter === 'all' || g.status === goalFilter)
@@ -1388,6 +1426,7 @@ export const GrowthJourneyView: React.FC<{
               );
             })}
         </div>
+        )}
       </section>
 
       {/* Before, During, After Private Reflection Form */}
@@ -1470,53 +1509,93 @@ export const GrowthJourneyView: React.FC<{
         </button>
       </form>
 
-      {/* Documented Growth Timeline & Saved Private Reflections */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <section className="lg:col-span-5 bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-6 space-y-3">
-          <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-            Documented Growth ({timeframe})
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-blue-200/80">
-            Based strictly on your real completed activities, broken loops, and reflections.
-          </p>
-          <div className="divide-y divide-slate-100 dark:divide-blue-900/60">
-            {growthRecords.map((g) => (
-              <div key={g.id} className="py-3">
-                <div className="text-sm font-medium text-slate-900 dark:text-white">{g.title}</div>
-                <div className="text-xs text-slate-500 dark:text-blue-200/75 mt-0.5">
-                  {g.category} · {new Date(g.documentedAt).toLocaleDateString()}
-                </div>
+      {/* Documented Growth Timeline & Saved Private Reflections (Filtered by 30 / 60 / 90-day Window) */}
+      {(() => {
+        const windowDays = timeframe === '30-day' ? 30 : timeframe === '60-day' ? 60 : 90;
+        const cutoffMs = Date.now() - windowDays * 24 * 60 * 60 * 1000;
+        const filteredGrowth = growthRecords.filter((g) => {
+          const ts = new Date(g.documentedAt).getTime();
+          if (Number.isNaN(ts)) return true;
+          return ts >= cutoffMs;
+        });
+        const filteredReflections = reflections.filter((r) => {
+          const ts = new Date(r.createdAt).getTime();
+          if (Number.isNaN(ts)) return true;
+          return ts >= cutoffMs;
+        });
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <section className="lg:col-span-5 bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-6 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+                  Documented Growth ({timeframe})
+                </h3>
+                <span className="font-mono text-xs font-bold text-[#1D4ED8] dark:text-sky-300">
+                  {filteredGrowth.length} {filteredGrowth.length === 1 ? 'record' : 'records'}
+                </span>
               </div>
-            ))}
-          </div>
-        </section>
+              <p className="text-xs text-slate-500 dark:text-blue-200/80">
+                Showing real completed activities, broken loops, and reflections from the last {windowDays} days.
+              </p>
+              {filteredGrowth.length === 0 ? (
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#081738] text-xs text-slate-500 dark:text-blue-200/80">
+                  No documented growth entries in the last {windowDays} days yet. Complete a scenario, SMART goal, or reflection above to log one!
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-blue-900/60">
+                  {filteredGrowth.map((g) => (
+                    <div key={g.id} className="py-3">
+                      <div className="text-sm font-medium text-slate-900 dark:text-white">{g.title}</div>
+                      <div className="text-xs text-slate-500 dark:text-blue-200/75 mt-0.5">
+                        {g.category} · {new Date(g.documentedAt).toLocaleDateString()}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
 
-        <section className="lg:col-span-7 bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-6 space-y-4">
-          <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">Your Private Reflections</h3>
-          {reflections.map((r) => (
-            <div key={r.id} className="p-4 rounded-2xl border border-slate-200 dark:border-sky-400/20 bg-slate-50/50 dark:bg-[#081738] space-y-2 text-sm">
-              <div className="text-xs text-slate-500 dark:text-sky-300/80">
-                {r.entryType.replace(/_/g, ' ')} · Private · {new Date(r.createdAt).toLocaleDateString()}
+            <section className="lg:col-span-7 bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+                  Your Private Reflections ({timeframe})
+                </h3>
+                <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                  {filteredReflections.length} saved
+                </span>
               </div>
-              {r.before.whatHappened && (
-                <div>
-                  <span className="font-semibold text-slate-700 dark:text-sky-200">Before:</span> {r.before.whatHappened}
+              {filteredReflections.length === 0 ? (
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#081738] text-xs text-slate-500 dark:text-blue-200/80">
+                  No private reflections recorded in the last {windowDays} days. Use the Before, During &amp; After form above to write your first entry!
                 </div>
+              ) : (
+                filteredReflections.map((r) => (
+                  <div key={r.id} className="p-4 rounded-2xl border border-slate-200 dark:border-sky-400/20 bg-slate-50/50 dark:bg-[#081738] space-y-2 text-sm">
+                    <div className="text-xs text-slate-500 dark:text-sky-300/80">
+                      {r.entryType.replace(/_/g, ' ')} · Private · {new Date(r.createdAt).toLocaleDateString()}
+                    </div>
+                    {r.before.whatHappened && (
+                      <div>
+                        <span className="font-semibold text-slate-700 dark:text-sky-200">Before:</span> {r.before.whatHappened}
+                      </div>
+                    )}
+                    {r.during.decisionMade && (
+                      <div>
+                        <span className="font-semibold text-slate-700 dark:text-sky-200">During:</span> {r.during.decisionMade} ({r.during.fixApplied})
+                      </div>
+                    )}
+                    {r.after.learned && (
+                      <div>
+                        <span className="font-semibold text-emerald-700 dark:text-emerald-300">After:</span> {r.after.learned}
+                      </div>
+                    )}
+                  </div>
+                ))
               )}
-              {r.during.decisionMade && (
-                <div>
-                  <span className="font-semibold text-slate-700 dark:text-sky-200">During:</span> {r.during.decisionMade} ({r.during.fixApplied})
-                </div>
-              )}
-              {r.after.learned && (
-                <div>
-                  <span className="font-semibold text-emerald-700 dark:text-emerald-300">After:</span> {r.after.learned}
-                </div>
-              )}
-            </div>
-          ))}
-        </section>
-      </div>
+            </section>
+          </div>
+        );
+      })()}
     </div>
   );
 };

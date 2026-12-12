@@ -92,7 +92,7 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
     setMsg(null);
     const pwd = confirmPasswords[studentId] || '';
     if (nextEnabled && !pwd) {
-      setErr('Enter your guardian account password to complete step-up verification before enabling GPS location sharing (seeded demo password: BestieWorld2026!).');
+      setErr('Enter your guardian account password to complete step-up verification before enabling GPS location sharing.');
       return;
     }
     try {
@@ -196,6 +196,12 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
         </div>
       )}
 
+      {children.length === 0 && (
+        <div className="p-6 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500">
+          No linked students yet. Connect your child’s school email on the Overview tab to configure optional, consent-based Safe Zones and encrypted location sharing.
+        </div>
+      )}
+
       {children.map((ch) => {
         const loc = ch.location;
         const retHours = retentionDrafts[ch.studentId] ?? ch.settings.retentionHours;
@@ -215,7 +221,9 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">{ch.studentName}</h3>
+                <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                  {ch.studentName || 'Linked Student'}
+                </h3>
                 <div className="text-xs text-slate-500">
                   Sharing: <span className="font-semibold">{ch.settings.locationSharingEnabled ? 'ENABLED' : 'OFF'}</span> ·
                   Retention: <span className="font-mono">{ch.settings.retentionHours}h</span> · {loc.encryptionAtRest}
@@ -273,7 +281,7 @@ export const ParentGpsVisibilityPanel: React.FC = () => {
                   type="password"
                   value={confirmPasswords[ch.studentId] || ''}
                   onChange={(e) => setConfirmPasswords((p) => ({ ...p, [ch.studentId]: e.target.value }))}
-                  placeholder="Enter password (demo: BestieWorld2026!)"
+                  placeholder="Enter your guardian account password"
                   className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs min-h-[40px]"
                 />
               </div>

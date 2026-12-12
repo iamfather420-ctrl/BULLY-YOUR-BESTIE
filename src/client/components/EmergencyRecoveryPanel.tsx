@@ -144,7 +144,7 @@ export const EmergencyRecoveryPanel: React.FC<{
       return;
     }
     if (!pwd) {
-      setErr('Enter your account password for step-up authentication (seeded demo password: BestieWorld2026!).');
+      setErr('Enter your account password to complete step-up authentication.');
       return;
     }
     try {
@@ -186,7 +186,7 @@ export const EmergencyRecoveryPanel: React.FC<{
     }
   };
 
-  const isStaff = user.role === 'teacher' || user.role === 'admin';
+  const isStaff = user.role === 'teacher' || user.role === 'school' || user.role === 'admin';
 
   return (
     <div className="space-y-5">
@@ -321,7 +321,7 @@ export const EmergencyRecoveryPanel: React.FC<{
                         {inc.id} · {inc.status} · {inc.severity}
                       </div>
                       <h4 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                        {inc.studentName}
+                        {inc.studentName || 'Student Account'}
                       </h4>
                       <div className="text-xs text-slate-500">
                         Reported by {inc.reportedByName} ({inc.reportedByRole}) · {inc.createdAt.replace('T', ' ').slice(0, 19)} UTC
@@ -638,7 +638,7 @@ export const AdminSafeguardingGovernancePanel: React.FC<{ user: AuthUser }> = ({
     setErr(null);
     setMsg(null);
     if (!stepUpPwd) {
-      setErr('Enter your administrator password for step-up authentication (seeded demo password: BestieWorld2026!).');
+      setErr('Enter your administrator password to complete step-up authentication.');
       return;
     }
     try {
@@ -752,7 +752,7 @@ export const AdminSafeguardingGovernancePanel: React.FC<{ user: AuthUser }> = ({
               type="password"
               value={stepUpPwd}
               onChange={(e) => setStepUpPwd(e.target.value)}
-              placeholder="Admin step-up password (demo: BestieWorld2026!)"
+              placeholder="Enter administrator step-up password"
               className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
             />
             <button

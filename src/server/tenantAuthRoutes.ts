@@ -126,7 +126,7 @@ export function createTenantAuthRouter(): express.Router {
       resourceId: user.jti ?? user.sub,
       details: { revoked },
     });
-    clearSessionCookie(res);
+    clearSessionCookie(res, req);
     res.json({ ok: true, revoked });
   });
 
@@ -142,7 +142,7 @@ export function createTenantAuthRouter(): express.Router {
       resourceId: user.sub,
       details: { revokedCount },
     });
-    clearSessionCookie(res);
+    clearSessionCookie(res, req);
     res.json({ ok: true, revokedCount });
   });
 
@@ -173,7 +173,7 @@ export function createTenantAuthRouter(): express.Router {
       resourceId: issued.jti,
       details: { previousJti: user.jti ?? null },
     });
-    setSessionCookie(res, issued.token, issued.expiresAt);
+    setSessionCookie(res, issued.token, issued.expiresAt, req);
     res.json({
       token: issued.token,
       jti: issued.jti,
@@ -436,10 +436,10 @@ export function createTenantAuthRouter(): express.Router {
     (req: AuthedRequest, res) => {
       const targetUserId = String(req.params.id || '').trim();
       const { role, reason, password } = req.body ?? {};
-      const validRoles: UserRole[] = ['student', 'teacher', 'parent', 'admin'];
+      const validRoles: UserRole[] = ['student', 'teacher', 'parent', 'school', 'admin'];
 
       if (!validRoles.includes(role)) {
-        res.status(400).json({ error: 'Valid target role (student, teacher, parent, admin) is required.' });
+        res.status(400).json({ error: 'Valid target role (student, teacher, parent, school, admin) is required.' });
         return;
       }
       if (!verifyStepUpPassword(req.user!.sub, password)) {

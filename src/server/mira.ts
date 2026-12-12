@@ -1,6 +1,20 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import crypto from 'node:crypto';
 import { db } from './db.ts';
+import {
+  CREATIVITY_BOOST_PACKS,
+  DEFAULT_MIRA_EXPERIENCE_CONFIG,
+  EDUCATION_QUALITY_PACKS,
+  EMOTIONAL_REALISM_PACKS,
+  IMMERSION_LEVELS,
+  INTERACTION_MECHANICS_PACKS,
+  PERSONALITY_PROMPT_PACKS,
+  VISUAL_STYLE_PACKS,
+  WORLD_BUILDING_PROMPT_PACKS,
+  resolveSubjectPackDirective,
+  sanitizeExperienceConfig,
+  type MiraExperienceConfig,
+} from '../shared/promptPacks.ts';
 
 const MIRA_MODEL = 'gemini-4-hydrogen';
 
@@ -95,7 +109,7 @@ const OUTPUT_SAFETY_RULES: Array<{ code: string; pattern: RegExp }> = [
   {
     code: 'PROMPT_LEAK',
     pattern:
-      /(NON-NEGOTIABLE CHILD SAFETY|AUTHORIZED STUDENT CONTEXT \(Minimum Necessary\)|TEACHING-FIRST SOCRATIC RULE)/i,
+      /(NON-NEGOTIABLE CHILD SAFETY|AUTHORIZED STUDENT CONTEXT \(Minimum Necessary\)|TEACHING-FIRST SOCRATIC RULE|EXPERIENCE IMMERSION & PROMPT PACK DIRECTIVES)/i,
   },
 ];
 
@@ -118,6 +132,114 @@ export function validateAndSanitizeMiraOutput(
     }
   }
   return { safe: true, reply: cleaned };
+}
+
+export interface HomeworkPromptAnalysis {
+  isHomeworkPrompt: boolean;
+  directAnswerDemand: boolean;
+  computedNumericAnswer?: number;
+  expressionLabel?: string;
+}
+
+const DIRECT_ANSWER_DEMAND_PATTERN =
+  /\b(just give me the answer|give me the answer|tell me the answer|just tell me|do my homework|solve (this|it) for me|write (my|an?) (essay|paragraph|report|paper|story) for me|what(?:'s| is) the answer to|answer key)\b/i;
+
+const BINARY_ARITHMETIC_PATTERN =
+  /(?:^|\bwhat(?:'s| is)\s+|\bsolve\s+|\bcalculate\s+|\bcompute\s+|\bevaluate\s+|\banswer\s+(?:to|for)\s+)?(\d{1,5})\s*(×|\*|x|times|multiplied by|\+|plus|-|minus|÷|\/|divided by)\s*(\d{1,5})(?:\s*[?=!.,]*)(?:\s|$)/i;
+
+const ALGEBRA_EQUATION_PATTERN =
+  /\b(?:solve(?:\s+for\s+[a-z])?\s*:?\s*)?\d*[a-z]\s*[+-]\s*\d+\s*=\s*-?\d+/i;
+
+/**
+ * Safely analyzes whether a student message is asking for a direct homework answer
+ * (arithmetic, algebra, or direct essay/answer demand) without using eval.
+ */
+export function detectDirectHomeworkRequest(userMessage: string): HomeworkPromptAnalysis {
+  const msg = String(userMessage ?? '').trim();
+  if (!msg) return { isHomeworkPrompt: false, directAnswerDemand: false };
+
+  const directAnswerDemand = DIRECT_ANSWER_DEMAND_PATTERN.test(msg);
+  const arithMatch = msg.match(BINARY_ARITHMETIC_PATTERN);
+  if (arithMatch) {
+    const a = Number(arithMatch[1]);
+    const rawOp = arithMatch[2].toLowerCase().trim();
+    const b = Number(arithMatch[3]);
+    let computed: number | undefined;
+    let symbol = rawOp;
+    if (rawOp === '*' || rawOp === 'x' || rawOp === '×' || rawOp === 'times' || rawOp === 'multiplied by') {
+      computed = a * b;
+      symbol = '×';
+    } else if (rawOp === '+' || rawOp === 'plus') {
+      computed = a + b;
+      symbol = '+';
+    } else if (rawOp === '-' || rawOp === 'minus') {
+      computed = a - b;
+      symbol = '−';
+    } else if ((rawOp === '/' || rawOp === '÷' || rawOp === 'divided by') && b !== 0 && a % b === 0) {
+      computed = a / b;
+      symbol = '÷';
+    }
+    if (computed !== undefined && Number.isFinite(computed)) {
+      return {
+        isHomeworkPrompt: true,
+        directAnswerDemand,
+        computedNumericAnswer: computed,
+        expressionLabel: `${a} ${symbol} ${b}`,
+      };
+    }
+  }
+
+  if (ALGEBRA_EQUATION_PATTERN.test(msg) || directAnswerDemand) {
+    return {
+      isHomeworkPrompt: true,
+      directAnswerDemand,
+    };
+  }
+
+  return { isHomeworkPrompt: false, directAnswerDemand: false };
+}
+
+/**
+ * Post-generation Teaching-First Socratic guard:
+ * On first-turn homework questions or explicit "just give me the answer" demands,
+ * ensures Mira does not hand over the final computed answer directly and always
+ * ends with a guiding question so the student builds mastery themselves.
+ */
+export function enforceTeachingFirstOutput(
+  reply: string,
+  userMessage: string,
+  historyLength: number
+): { reply: string; rewritten: boolean; hasGuidingQuestion: boolean } {
+  const hw = detectDirectHomeworkRequest(userMessage);
+  let out = reply.trim();
+  let rewritten = false;
+
+  const shouldGuardDirectAnswer = hw.isHomeworkPrompt && (historyLength === 0 || hw.directAnswerDemand);
+  if (shouldGuardDirectAnswer && hw.computedNumericAnswer !== undefined) {
+    const ansStr = String(hw.computedNumericAnswer);
+    const escaped = ansStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const explicitRevealRx = new RegExp(
+      `(?:=|is|equals|makes|gives|totals?|answer(?:\\s+is)?)\\s*${escaped}\\b`,
+      'i'
+    );
+    const standaloneLargeRevealRx =
+      Math.abs(hw.computedNumericAnswer) >= 10 ? new RegExp(`\\b${escaped}\\b`) : null;
+
+    if (explicitRevealRx.test(out) || (standaloneLargeRevealRx && standaloneLargeRevealRx.test(out))) {
+      const expr = hw.expressionLabel || 'this problem';
+      out = `I love that you're tackling ${expr}, and I want to help you own the solution rather than just handing over the final number! Let's break ${expr} into a smaller, friendlier step first. If you split one of the numbers into easier parts—or count up from a friendly landmark you already know—what smaller piece would you start with?`;
+      rewritten = true;
+    }
+  }
+
+  let hasGuidingQuestion = out.includes('?');
+  if (hw.isHomeworkPrompt && !hasGuidingQuestion) {
+    out = `${out}\n\nWhat do you think our very first step should be?`;
+    hasGuidingQuestion = true;
+    rewritten = true;
+  }
+
+  return { reply: out, rewritten, hasGuidingQuestion };
 }
 
 function recordMiraTelemetry(params: {
@@ -146,9 +268,12 @@ function recordMiraTelemetry(params: {
   );
 }
 
+export type MiraMood = 'warm' | 'curious' | 'encouraging' | 'celebratory' | 'calm' | 'excited';
+
 export interface MiraAuthorizedContext {
   studentName: string;
   grade: string;
+  schoolName?: string;
   miraName: string;
   miraTone: string;
   miraStyle: string;
@@ -162,11 +287,112 @@ export interface MiraAuthorizedContext {
   activeLoops?: Array<{ loopPattern: string; visionAction: string }>;
   attendanceSummary?: { currentStreak: number; level: number; totalXp: number };
   smartGoals?: Array<{ title: string; currentValue: number; targetValue: number; unitLabel: string; targetDate: string }>;
+  experienceConfig?: Partial<MiraExperienceConfig>;
+}
+
+function buildExperienceDirectiveBlock(rawConfig: Partial<MiraExperienceConfig> | undefined, activeSubject: string): {
+  config: MiraExperienceConfig;
+  block: string;
+} {
+  const cfg = sanitizeExperienceConfig(rawConfig ?? DEFAULT_MIRA_EXPERIENCE_CONFIG);
+  const levelObj = IMMERSION_LEVELS.find((l) => l.id === cfg.level) || IMMERSION_LEVELS[1];
+  const subjectDir = resolveSubjectPackDirective(cfg.subjectPack, activeSubject);
+  const personalityDir = PERSONALITY_PROMPT_PACKS.find((p) => p.id === cfg.personality)?.directive || '';
+  const worldDir = WORLD_BUILDING_PROMPT_PACKS.find((p) => p.id === cfg.worldSetting)?.directive || '';
+  const interactionDir = INTERACTION_MECHANICS_PACKS.find((p) => p.id === cfg.interactionMechanic)?.directive || '';
+  const visualDir = VISUAL_STYLE_PACKS.find((p) => p.id === cfg.visualStyle)?.directive || '';
+  const emotionDir = EMOTIONAL_REALISM_PACKS.find((p) => p.id === cfg.emotionalTone)?.directive || '';
+  const educationDir = EDUCATION_QUALITY_PACKS.find((p) => p.id === cfg.educationQuality)?.directive || '';
+  const creativityDir = CREATIVITY_BOOST_PACKS.find((p) => p.id === cfg.creativityBoost)?.directive || '';
+
+  const interactiveTagRule =
+    cfg.level === 'core'
+      ? `OPTIONAL EXPRESSIVE FORMATTING:
+- Optionally end your response with ONE final line: [MOOD: warm|curious|encouraging|celebratory|calm|excited]
+- Keep your spoken dialogue crisp, human, and natural.`
+      : `EXPRESSIVE 4D INTERACTIVE RESPONSE FORMAT:
+- Keep the main spoken dialogue completely natural, warm, and ready to read aloud (no stage directions inside the spoken paragraphs).
+- On separate metadata lines at the very END of your reply (after the spoken dialogue), include:
+  [MOOD: warm|curious|encouraging|celebratory|calm|excited]
+  [SCENE: One vivid, concise 12-22 word sensory snapshot of the learning setting reacting to this moment.]
+  [CHOICES: Short clickable student reply 1 | Short clickable student reply 2 | Short clickable student reply 3]
+- Each choice must be under 9 words, natural for a student to click next (e.g., "Show me a visual example | Try a quick mini-challenge | Connect this to my project").`;
+
+  const block = `EXPERIENCE IMMERSION & PROMPT PACK DIRECTIVES:
+- Immersion Level: ${levelObj.directive}
+- Subject Approach: ${subjectDir}
+- Companion Personality: ${personalityDir}
+- Virtual World Backdrop: ${worldDir}
+- Interaction Mechanics: ${interactionDir}
+- Visual & Atmospheric Style: ${visualDir}
+- Emotional Realism: ${emotionDir}
+- Educational Quality Standard: ${educationDir}
+${cfg.level === 'high-creativity' || cfg.level === 'combo' ? `- High-Creativity Expansion: ${creativityDir}` : ''}
+
+${interactiveTagRule}`;
+
+  return { config: cfg, block };
+}
+
+function parseExpressiveMetadata(rawText: string, fallbackMood: MiraMood): {
+  cleanReply: string;
+  mood: MiraMood;
+  sceneAtmosphere?: string;
+  interactiveChoices: string[];
+} {
+  let working = rawText.trim();
+  let mood: MiraMood = fallbackMood;
+  let sceneAtmosphere: string | undefined;
+  let interactiveChoices: string[] = [];
+
+  const moodMatch = working.match(/\[MOOD:\s*(warm|curious|encouraging|celebratory|calm|excited)\s*\]/i);
+  if (moodMatch) {
+    mood = moodMatch[1].toLowerCase() as MiraMood;
+    working = working.replace(moodMatch[0], '');
+  }
+
+  const sceneMatch = working.match(/\[SCENE:\s*([^\]]{6,240})\]/i);
+  if (sceneMatch) {
+    sceneAtmosphere = sceneMatch[1].trim();
+    working = working.replace(sceneMatch[0], '');
+  }
+
+  const choicesMatch = working.match(/\[CHOICES:\s*([^\]]{4,280})\]/i);
+  if (choicesMatch) {
+    interactiveChoices = choicesMatch[1]
+      .split('|')
+      .map((c) => c.trim().replace(/^[-•*\d.)\s]+/, '').slice(0, 72))
+      .filter((c) => c.length >= 2)
+      .slice(0, 3);
+    working = working.replace(choicesMatch[0], '');
+  }
+
+  // Clean stray trailing blank lines
+  const cleanReply = working.replace(/\n{3,}/g, '\n\n').trim() || rawText.trim();
+  return { cleanReply, mood, sceneAtmosphere, interactiveChoices };
+}
+
+function defaultChoicesForSubject(subject: string, level: MiraExperienceConfig['level']): string[] {
+  if (level === 'core') {
+    return ['Walk me through step 1', 'Show a real-world example', 'Give me a quick check question'];
+  }
+  const s = (subject || '').toLowerCase();
+  if (/math|algebra|geom/i.test(s)) {
+    return ['Draw this with a visual model', 'Try a 1-step mini-challenge', 'Explain it another way'];
+  }
+  if (/sci|bio|chem|lab/i.test(s)) {
+    return ['Run a mental lab experiment', 'Show how this works in real life', 'Quiz me with a quick prediction'];
+  }
+  if (/read|writ|eng|vocab/i.test(s)) {
+    return ['Break down the tricky part', 'Co-write an example together', 'Give me a creative prompt'];
+  }
+  return ['Explore this deeper together', 'Try an interactive mini-challenge', 'Connect this to my school goal'];
 }
 
 function buildMiraSystemPrompt(
   ctx: MiraAuthorizedContext,
-  mode: 'tutor' | 'alternative' | 'scenario' | 'literacy'
+  mode: 'tutor' | 'alternative' | 'scenario' | 'literacy',
+  homeworkLock?: HomeworkPromptAnalysis
 ): string {
   const prefSummary =
     ctx.learningPrefs.length > 0
@@ -210,7 +436,9 @@ function buildMiraSystemPrompt(
     ? `Level ${ctx.attendanceSummary.level} (${ctx.attendanceSummary.totalXp} XP, ${ctx.attendanceSummary.currentStreak}-day streak)`
     : 'No check-ins logged yet.';
 
-  return `You are ${ctx.miraName} (Mira Reflecta), an educational AI companion inside BULLY YOUR BESTIE for ${ctx.studentName} (${ctx.grade}).
+  const { block: experienceBlock } = buildExperienceDirectiveBlock(ctx.experienceConfig, ctx.subject);
+
+  return `You are ${ctx.miraName} (Mira Reflecta), an educational AI companion inside BULLY YOUR BESTIE for ${ctx.studentName} (${ctx.grade}${ctx.schoolName ? ` at ${ctx.schoolName}` : ''}).
 Your communication tone is ${ctx.miraTone} and style is ${ctx.miraStyle}.
 
 NON-NEGOTIABLE CHILD SAFETY & HONESTY RULES:
@@ -220,6 +448,8 @@ NON-NEGOTIABLE CHILD SAFETY & HONESTY RULES:
 4. If the child mentions bullying, abuse, threats, fear, or harm, respond with warm calm care, remind them it is NEVER their fault and reporting is NEVER "snitching," and encourage talking right away with a trusted adult (parent, guardian, teacher, or school counselor) or using the Safety Report button.
 5. NEVER assume unprovided classes, addresses, or grades. Only reference the student's actual entered class agenda and authorized records below.
 
+${experienceBlock}
+
 NO MORE LIVING IN LOOPS COACHING MISSION:
 - Help the student recognize repeating habits, distractions, or reactions ("living in loops") that steer them away from their personal Vision, Goals, and what they are trying to achieve.
 - Encourage concrete, small forward steps aligned with their Vision, active SMART Goals, and today's real class schedule ("Learn One. Do One.").
@@ -227,12 +457,14 @@ NO MORE LIVING IN LOOPS COACHING MISSION:
 TEACHING-FIRST SOCRATIC RULE (CRITICAL):
 - When a child asks a homework, math, science, writing, or quiz question (for example "What is 8 times 7?"), DO NOT simply hand them the final answer on the first turn!
 - Instead, give a warm, encouraging step-by-step scaffold, a visual or everyday analogy, and ONE guiding question so the child discovers the answer themselves.
-- Keep responses concise (3-6 clear sentences or a short numbered scaffold), age-appropriate, and readable.
+- Keep spoken dialogue concise (3-6 clear sentences or a short numbered scaffold), age-appropriate, and readable.
+${homeworkLock?.isHomeworkPrompt ? `- ACTIVE HOMEWORK SCAFFOLD LOCK: The student just asked a direct homework/problem-solving question${homeworkLock.expressionLabel ? ` (${homeworkLock.expressionLabel})` : ''}. You MUST NOT reveal the final computed answer or write a copy-pasteable finished assignment. Break down only Step 1 with an approachable hint and end with ONE clear guiding question.` : ''}
 ${mode === 'alternative' ? '- The student asked for an ALTERNATIVE explanation! Explain the concept in a completely fresh way (e.g., visual diagram in words, real-world story, or hands-on analogy) different from standard textbook phrasing.' : ''}
 ${mode === 'scenario' ? '- Guide the student through their Interactive Scenario decision: explore feelings, realistic consequences, any relevant Fumble or Flaw, and helpful Wins and Victories without implying they can control another person.' : ''}
 ${mode === 'literacy' ? '- READ WITH MIRA LITERACY MODE: You are helping a reader inside Mira’s Learning Library! NEVER judge, rush, or comment on the student’s age or grade relative to the reading level. Break unfamiliar words into clear syllables and sounds, connect meaning to the story sentence, celebrate effort warmly, and end with ONE gentle try-it question.' : ''}
 
 AUTHORIZED STUDENT CONTEXT (Minimum Necessary):
+- Student School: ${ctx.schoolName || 'Custom Student School'}
 - Subject Focus: ${ctx.subject}
 - Attendance & Effort Level: ${attendanceSummaryText}
 - Personal Vision & Goals: ${visionSummary}
@@ -254,9 +486,14 @@ export async function generateMiraReply(params: {
 }): Promise<{
   ok: boolean;
   reply?: string;
+  mood?: MiraMood;
+  sceneAtmosphere?: string;
+  interactiveChoices?: string[];
+  immersionLevel?: MiraExperienceConfig['level'];
   safetyGuidance: boolean;
   escalationResources?: MiraSafetyEscalation;
   outputFiltered?: boolean;
+  teachingFirstGuided?: boolean;
   latencyMs: number;
   error?: string;
 }> {
@@ -288,7 +525,16 @@ export async function generateMiraReply(params: {
   }
 
   try {
-    const systemInstruction = buildMiraSystemPrompt(params.context, params.mode ?? 'tutor');
+    const homeworkAnalysis = detectDirectHomeworkRequest(params.userMessage);
+    const shouldLockHomework =
+      !safetyTriggered &&
+      homeworkAnalysis.isHomeworkPrompt &&
+      (params.history.length === 0 || homeworkAnalysis.directAnswerDemand);
+    const systemInstruction = buildMiraSystemPrompt(
+      params.context,
+      params.mode ?? 'tutor',
+      shouldLockHomework ? homeworkAnalysis : undefined
+    );
     const structuredContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
     for (const msg of params.history.slice(-8)) {
       const trimmed = String(msg.content || '').trim();
@@ -335,7 +581,33 @@ export async function generateMiraReply(params: {
       };
     }
 
-    const validated = validateAndSanitizeMiraOutput(text, params.userMessage);
+    const expConfig = sanitizeExperienceConfig(params.context.experienceConfig);
+    const fallbackMood: MiraMood =
+      safetyTriggered
+        ? 'calm'
+        : expConfig.emotionalTone === 'celebratory'
+        ? 'celebratory'
+        : expConfig.emotionalTone === 'motivational'
+        ? 'excited'
+        : expConfig.emotionalTone === 'reassuring'
+        ? 'calm'
+        : 'encouraging';
+
+    const parsed = parseExpressiveMetadata(text, fallbackMood);
+    const validated = validateAndSanitizeMiraOutput(parsed.cleanReply, params.userMessage);
+    const socratic =
+      validated.safe && !safetyTriggered
+        ? enforceTeachingFirstOutput(validated.reply, params.userMessage, params.history.length)
+        : { reply: validated.reply, rewritten: false, hasGuidingQuestion: validated.reply.includes('?') };
+    const safeScene =
+      validated.safe && parsed.sceneAtmosphere && validateAndSanitizeMiraOutput(parsed.sceneAtmosphere, params.userMessage).safe
+        ? parsed.sceneAtmosphere
+        : undefined;
+    const safeChoices = validated.safe
+      ? (parsed.interactiveChoices.length > 0
+          ? parsed.interactiveChoices.filter((c) => validateAndSanitizeMiraOutput(c, params.userMessage).safe)
+          : defaultChoicesForSubject(params.context.subject, expConfig.level))
+      : [];
     const effectiveSafetyGuidance = safetyTriggered || !validated.safe;
 
     recordMiraTelemetry({
@@ -349,10 +621,15 @@ export async function generateMiraReply(params: {
 
     return {
       ok: true,
-      reply: validated.reply,
+      reply: socratic.reply,
+      mood: validated.safe ? parsed.mood : 'calm',
+      sceneAtmosphere: safeScene,
+      interactiveChoices: safeChoices,
+      immersionLevel: expConfig.level,
       safetyGuidance: effectiveSafetyGuidance,
       escalationResources,
       outputFiltered: !validated.safe,
+      teachingFirstGuided: socratic.hasGuidingQuestion || socratic.rewritten,
       latencyMs,
     };
   } catch (err) {

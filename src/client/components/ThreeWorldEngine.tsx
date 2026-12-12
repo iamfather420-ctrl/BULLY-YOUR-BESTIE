@@ -2,9 +2,36 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { ChevronDown, ChevronUp, Compass, DoorOpen, Eye, RotateCw, Sparkles } from 'lucide-react';
+import {
+  Activity,
+  ChevronDown,
+  ChevronUp,
+  CloudRain,
+  Compass,
+  Crosshair,
+  DoorOpen,
+  Eye,
+  Hand,
+  Moon,
+  RotateCw,
+  Sparkles,
+  Sun,
+  Sunrise,
+  Sunset,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import {
+  playUiTone,
+  startAmbientSoundscape,
+  stopAmbientSoundscape,
+  type AmbientSoundscapeId,
+} from '../interactionFx';
 import type { AvatarConfig, GraphicsQuality, PlacedObject, RoomVisitorPresence, TimetableEntry } from '../../shared/types';
 import { ACADEMY_LOCATIONS } from '../../shared/curriculum';
+
+type TimeOfDayPreset = 'auto' | 'dawn' | 'day' | 'golden' | 'night';
+type WeatherParticlePreset = 'sunbeams' | 'rain' | 'fireflies' | 'hologram';
 
 function detectSoftwareGl(): boolean {
   try {
@@ -420,6 +447,13 @@ function buildPortalArchway(
   badge.position.set(0, 3.05, 0);
   g.add(badge);
 
+  g.userData.vortexMesh = vortex;
+  g.userData.neonRing = neonRing;
+  g.userData.hoverTitle = label;
+  g.userData.hoverAction = portalDest ? 'Click to travel through portal' : 'Walk near or click to select portal';
+  g.userData.hoverAccent = primary;
+  g.userData.hoverRadius = 1.45;
+
   if (portalDest) {
     g.userData.portalDest = portalDest;
   }
@@ -429,102 +463,390 @@ function buildPortalArchway(
 /* ============================================================================
  * HIGH-DETAIL PROCEDURAL 3D ASSETS (AVATARS, BUILDINGS, CLASSROOMS, FURNITURE)
  * ========================================================================== */
-function buildCompositeAvatar(
+function createVideoBoardJumbotronTexture(schoolName: string): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 1024;
+  c.height = 512;
+  const ctx = c.getContext('2d')!;
+  const grad = ctx.createLinearGradient(0, 0, 1024, 512);
+  grad.addColorStop(0, '#0D1029');
+  grad.addColorStop(0.55, '#1E1B4B');
+  grad.addColorStop(1, '#312E81');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 1024, 512);
+
+  // Top broadcast banner
+  ctx.fillStyle = '#6D28D9';
+  ctx.fillRect(0, 0, 1024, 74);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = '800 28px system-ui, -apple-system, sans-serif';
+  ctx.fillText(`LIVE SCHOOL VIDEO BOARD  ·  ${(schoolName || 'CAMPUS BROADCAST').toUpperCase()}`, 34, 48);
+
+  // Featured Sports & Event headline
+  ctx.fillStyle = '#FDE047';
+  ctx.font = '800 26px system-ui, sans-serif';
+  ctx.fillText('TONIGHT AT 6:30 PM · BULLDOG STADIUM', 36, 146);
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = '900 54px system-ui, sans-serif';
+  ctx.fillText('FRIDAY NIGHT FOOTBALL GAME', 36, 214);
+
+  ctx.fillStyle = '#C7D2FE';
+  ctx.font = '600 28px system-ui, sans-serif';
+  ctx.fillText('Bulldogs vs. Eastside Eagles · Pep Rally 2:15 PM · STEM Showcase Next Week', 36, 272);
+
+  // Divider
+  ctx.fillStyle = 'rgba(139, 92, 246, 0.45)';
+  ctx.fillRect(36, 312, 952, 4);
+
+  // Bottom quick schedule & CTA
+  ctx.fillStyle = '#38BDF8';
+  ctx.font = '700 26px system-ui, sans-serif';
+  ctx.fillText('FEATURED: Teacher Video Lessons · School Announcements · Event Schedules', 36, 372);
+  ctx.fillStyle = '#E0E7FF';
+  ctx.font = '600 24px system-ui, sans-serif';
+  ctx.fillText('Click this Video Board to watch school broadcasts & teacher lessons', 36, 428);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+export function buildCompositeAvatar(
   outfitHex: string,
   pose: string = 'neutral',
   skinHex: string = '#DDA885',
-  hairHex: string = '#2E231D'
+  hairHex: string = '#2E231D',
+  config?: Partial<AvatarConfig> | null
 ): THREE.Group {
   const g = new THREE.Group();
-  const bodyMat = new THREE.MeshStandardMaterial({ color: outfitHex, roughness: 0.52, metalness: 0.06 });
-  const skinMat = new THREE.MeshStandardMaterial({ color: skinHex, roughness: 0.68, metalness: 0.02 });
-  const pantMat = new THREE.MeshStandardMaterial({ color: '#1E293B', roughness: 0.78, metalness: 0.05 });
-  const shoeMat = new THREE.MeshStandardMaterial({ color: '#F8FAFC', roughness: 0.42, metalness: 0.1 });
-  const hairMat = new THREE.MeshStandardMaterial({ color: hairHex, roughness: 0.85 });
+  const resolvedOutfitColor = config?.outfitColor || outfitHex || '#4F46E5';
+  const resolvedSkin = config?.skinTone || skinHex || '#DDA885';
+  const resolvedHairColor = config?.hairColor || hairHex || '#2E231D';
+  const resolvedHairStyle = config?.hairStyle || 'short';
+  const resolvedOutfitStyle = config?.outfitStyle || 'hoodie';
+  const resolvedBottomStyle = config?.bottomStyle || 'jeans';
+  const resolvedBottomColor = config?.bottomColor || '#1E293B';
+  const resolvedShoeStyle = config?.shoeStyle || 'sneakers';
+  const resolvedShoeColor = config?.shoeColor || '#F8FAFC';
+  const resolvedAccessory = config?.accessory || 'backpack';
+  const resolvedExpression = config?.faceExpression || 'friendly';
+  const resolvedPose = config?.pose || pose || 'neutral';
+
+  const bodyMat = new THREE.MeshStandardMaterial({ color: resolvedOutfitColor, roughness: 0.48, metalness: 0.08 });
+  const trimLightMat = new THREE.MeshStandardMaterial({ color: '#F8FAFC', roughness: 0.45, metalness: 0.08 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: resolvedSkin, roughness: 0.62, metalness: 0.02 });
+  const pantMat = new THREE.MeshStandardMaterial({ color: resolvedBottomColor, roughness: 0.72, metalness: 0.05 });
+  const shoeMat = new THREE.MeshStandardMaterial({ color: resolvedShoeColor, roughness: 0.36, metalness: 0.14 });
+  const soleMat = new THREE.MeshStandardMaterial({ color: '#0F172A', roughness: 0.8 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: resolvedHairColor, roughness: 0.72, metalness: 0.06 });
 
   const shadowDisc = new THREE.Mesh(
-    new THREE.CircleGeometry(0.48, 24),
-    new THREE.MeshBasicMaterial({ color: 0x0f172a, transparent: true, opacity: 0.24, depthWrite: false })
+    new THREE.CircleGeometry(0.5, 24),
+    new THREE.MeshBasicMaterial({ color: 0x0f172a, transparent: true, opacity: 0.28, depthWrite: false })
   );
   shadowDisc.rotation.x = -Math.PI / 2;
   shadowDisc.position.y = 0.02;
   g.add(shadowDisc);
 
+  // Articulated legs + custom shoes with soles
   const leftLegGrp = new THREE.Group();
   const rightLegGrp = new THREE.Group();
-  leftLegGrp.position.set(-0.13, 0.62, 0);
-  rightLegGrp.position.set(0.13, 0.62, 0);
+  leftLegGrp.position.set(-0.125, 0.64, 0);
+  rightLegGrp.position.set(0.125, 0.64, 0);
 
-  for (const [grp] of [[leftLegGrp], [rightLegGrp]]) {
-    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.072, 0.52, 14), pantMat);
-    leg.position.y = -0.26;
-    leg.castShadow = true;
-    const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.11, 0.28), shoeMat);
-    shoe.position.set(0, -0.56, 0.04);
+  const legLen = resolvedBottomStyle === 'shorts' ? 0.28 : 0.54;
+  for (const grp of [leftLegGrp, rightLegGrp]) {
+    const upperLeg = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.086, resolvedBottomStyle === 'cargo' ? 0.086 : 0.072, legLen, 16),
+      pantMat
+    );
+    upperLeg.position.y = -legLen / 2;
+    upperLeg.castShadow = true;
+    grp.add(upperLeg);
+
+    if (resolvedBottomStyle === 'shorts') {
+      const calf = new THREE.Mesh(new THREE.CylinderGeometry(0.064, 0.056, 0.27, 14), skinMat);
+      calf.position.y = -0.41;
+      calf.castShadow = true;
+      grp.add(calf);
+    }
+
+    const shoeH = resolvedShoeStyle === 'hightops' || resolvedShoeStyle === 'boots' ? 0.15 : 0.105;
+    const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.155, shoeH, 0.28), shoeMat);
+    shoe.position.set(0, -0.55 + (shoeH - 0.105) * 0.5, 0.045);
     shoe.castShadow = true;
-    grp.add(leg, shoe);
+    const sole = new THREE.Mesh(new THREE.BoxGeometry(0.165, 0.032, 0.295), soleMat);
+    sole.position.set(0, -0.61, 0.045);
+    grp.add(shoe, sole);
   }
   g.add(leftLegGrp, rightLegGrp);
 
-  const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.21, 0.64, 18), bodyMat);
-  torso.position.y = 0.94;
+  if (resolvedBottomStyle === 'skirt') {
+    const skirt = new THREE.Mesh(new THREE.CylinderGeometry(0.21, 0.31, 0.34, 20), pantMat);
+    skirt.position.y = 0.56;
+    skirt.castShadow = true;
+    g.add(skirt);
+  }
+
+  // Sculpted torso + outfit silhouette details
+  const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.245, 0.205, 0.64, 20), bodyMat);
+  torso.position.y = 0.96;
   torso.castShadow = true;
   g.add(torso);
 
-  // Backpack for school realism
-  const pack = new THREE.Mesh(
-    new THREE.BoxGeometry(0.32, 0.4, 0.18),
-    new THREE.MeshStandardMaterial({ color: '#0F172A', roughness: 0.65 })
-  );
-  pack.position.set(0, 0.96, -0.25);
-  pack.castShadow = true;
-  g.add(pack);
+  if (resolvedOutfitStyle === 'varsity') {
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.58, 0.44), trimLightMat);
+    stripe.position.set(0, 0.96, 0.02);
+    const hem = new THREE.Mesh(new THREE.CylinderGeometry(0.215, 0.215, 0.07, 20), trimLightMat);
+    hem.position.y = 0.67;
+    g.add(stripe, hem);
+  } else if (resolvedOutfitStyle === 'blazer') {
+    const shirtV = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.34, 0.05), trimLightMat);
+    shirtV.position.set(0, 1.08, 0.215);
+    const tie = new THREE.Mesh(
+      new THREE.BoxGeometry(0.045, 0.28, 0.06),
+      new THREE.MeshStandardMaterial({ color: '#6366F1', roughness: 0.4 })
+    );
+    tie.position.set(0, 1.04, 0.225);
+    g.add(shirtV, tie);
+  } else if (resolvedOutfitStyle === 'hoodie') {
+    const pocket = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.16, 0.07), bodyMat);
+    pocket.position.set(0, 0.8, 0.21);
+    const hoodBack = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.058, 12, 20), bodyMat);
+    hoodBack.rotation.x = Math.PI / 2.2;
+    hoodBack.position.set(0, 1.26, -0.04);
+    g.add(pocket, hoodBack);
+  } else if (resolvedOutfitStyle === 'jacket') {
+    const innerTee = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.58, 0.05), trimLightMat);
+    innerTee.position.set(0, 0.96, 0.215);
+    g.add(innerTee);
+  } else if (resolvedOutfitStyle === 'sport') {
+    const chestBand = new THREE.Mesh(new THREE.CylinderGeometry(0.248, 0.24, 0.11, 20), trimLightMat);
+    chestBand.position.y = 1.04;
+    g.add(chestBand);
+  }
 
-  const collar = new THREE.Mesh(
-    new THREE.TorusGeometry(0.145, 0.036, 10, 18),
-    new THREE.MeshStandardMaterial({ color: '#F8FAFC', roughness: 0.5 })
-  );
+  // Collar + Neck
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.078, 0.088, 0.14, 14), skinMat);
+  neck.position.y = 1.31;
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.145, 0.032, 10, 18), trimLightMat);
   collar.rotation.x = Math.PI / 2;
-  collar.position.y = 1.24;
-  g.add(collar);
+  collar.position.y = 1.26;
+  g.add(neck, collar);
 
-  const leftArm = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.056, 0.5, 12), bodyMat);
-  const rightArm = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.056, 0.5, 12), bodyMat);
-  leftArm.position.set(-0.32, 0.96, 0);
-  rightArm.position.set(0.32, 0.96, 0);
-  if (pose === 'open' || pose === 'collaborative') {
-    leftArm.rotation.z = 0.36;
-    rightArm.rotation.z = -0.36;
-  } else if (pose === 'defensive') {
+  // Arms with articulated sleeves + hands
+  const armMat = resolvedOutfitStyle === 'varsity' ? trimLightMat : bodyMat;
+  const leftArm = new THREE.Group();
+  const rightArm = new THREE.Group();
+  leftArm.position.set(-0.31, 1.18, 0);
+  rightArm.position.set(0.31, 1.18, 0);
+
+  for (const [armGrp, isLeft] of [[leftArm, true], [rightArm, false]] as const) {
+    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.055, 0.44, 14), armMat);
+    sleeve.position.y = -0.22;
+    sleeve.castShadow = true;
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.058, 12, 12), skinMat);
+    hand.position.y = -0.47;
+    hand.castShadow = true;
+    armGrp.add(sleeve, hand);
+
+    if (!isLeft && resolvedAccessory === 'smartwatch') {
+      const watch = new THREE.Mesh(
+        new THREE.TorusGeometry(0.058, 0.015, 8, 14),
+        new THREE.MeshStandardMaterial({ color: '#38BDF8', emissive: '#0284C7', emissiveIntensity: 0.7 })
+      );
+      watch.rotation.x = Math.PI / 2;
+      watch.position.y = -0.41;
+      armGrp.add(watch);
+    }
+  }
+
+  if (resolvedPose === 'open' || resolvedPose === 'collaborative') {
+    leftArm.rotation.z = 0.24;
+    rightArm.rotation.z = -0.24;
+  } else if (resolvedPose === 'wave') {
+    leftArm.rotation.z = 0.18;
+    rightArm.rotation.z = -2.45;
+  } else if (resolvedPose === 'celebrate') {
+    leftArm.rotation.z = 2.6;
+    rightArm.rotation.z = -2.6;
+  } else if (resolvedPose === 'confident') {
+    leftArm.rotation.z = 0.42;
+    rightArm.rotation.z = -0.42;
+  } else if (resolvedPose === 'studying') {
+    leftArm.rotation.x = -0.65;
+    rightArm.rotation.x = -0.65;
+  } else if (resolvedPose === 'defensive') {
     leftArm.rotation.z = -0.25;
-    leftArm.position.z = 0.12;
+    leftArm.position.z = 0.1;
     rightArm.rotation.z = 0.25;
-    rightArm.position.z = 0.12;
-  } else if (pose === 'paused') {
+    rightArm.position.z = 0.1;
+  } else if (resolvedPose === 'paused') {
     rightArm.rotation.x = -0.6;
   }
-  leftArm.castShadow = true;
-  rightArm.castShadow = true;
   g.add(leftArm, rightArm);
 
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.23, 20, 18), skinMat);
-  head.position.y = 1.49;
-  head.castShadow = true;
-  g.add(head);
-
-  const hair = new THREE.Mesh(new THREE.SphereGeometry(0.246, 18, 14, 0, Math.PI * 2, 0, Math.PI * 0.62), hairMat);
-  hair.position.y = 1.53;
-  hair.rotation.x = -0.16;
-  g.add(hair);
-
-  const eyeMat = new THREE.MeshStandardMaterial({ color: '#0F172A', roughness: 0.15 });
-  for (const ex of [-0.078, 0.078]) {
-    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.026, 10, 10), eyeMat);
-    eye.position.set(ex, 1.5, 0.205);
-    g.add(eye);
+  // Backpack accessory
+  if (resolvedAccessory === 'backpack') {
+    const pack = new THREE.Mesh(
+      new THREE.BoxGeometry(0.34, 0.42, 0.18),
+      new THREE.MeshStandardMaterial({ color: '#1E1B4B', roughness: 0.58 })
+    );
+    pack.position.set(0, 0.98, -0.26);
+    pack.castShadow = true;
+    const packPocket = new THREE.Mesh(
+      new THREE.BoxGeometry(0.26, 0.18, 0.05),
+      new THREE.MeshStandardMaterial({ color: '#6366F1', roughness: 0.5 })
+    );
+    packPocket.position.set(0, 0.89, -0.36);
+    g.add(pack, packPocket);
   }
 
-  g.userData.animParts = { leftLegGrp, rightLegGrp, leftArm, rightArm };
+  // Head + Expressive Face + 8 Realistic Hairstyles
+  const headGroup = new THREE.Group();
+  headGroup.position.y = 1.54;
+
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.232, 24, 20), skinMat);
+  head.scale.set(0.96, 1.05, 0.98);
+  head.castShadow = true;
+  headGroup.add(head);
+
+  // Ears
+  for (const ex of [-0.22, 0.22]) {
+    const ear = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 10), skinMat);
+    ear.position.set(ex, 0.0, 0.0);
+    headGroup.add(ear);
+  }
+
+  // Eyes (sclera + iris + sparkle) & Eyebrows
+  const whiteMat = new THREE.MeshStandardMaterial({ color: '#FFFFFF', roughness: 0.2 });
+  const pupilMat = new THREE.MeshStandardMaterial({ color: '#0F172A', roughness: 0.1, metalness: 0.2 });
+  const browMat = new THREE.MeshStandardMaterial({ color: resolvedHairColor, roughness: 0.8 });
+  for (const ex of [-0.078, 0.078]) {
+    const sclera = new THREE.Mesh(new THREE.SphereGeometry(0.032, 12, 12), whiteMat);
+    sclera.position.set(ex, 0.02, 0.198);
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.02, 10, 10), pupilMat);
+    pupil.position.set(ex, 0.02, 0.217);
+    const brow = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.015, 0.018), browMat);
+    brow.position.set(ex, 0.072, 0.206);
+    if (resolvedExpression === 'curious') {
+      brow.rotation.z = ex > 0 ? 0.18 : -0.05;
+    } else if (resolvedExpression === 'focused') {
+      brow.rotation.z = ex > 0 ? 0.14 : -0.14;
+    } else if (resolvedExpression === 'confident') {
+      brow.rotation.z = ex > 0 ? -0.12 : 0.06;
+    }
+    headGroup.add(sclera, pupil, brow);
+  }
+
+  // Expressive Mouth
+  const mouthMat = new THREE.MeshStandardMaterial({ color: '#7C2D12', roughness: 0.45 });
+  if (resolvedExpression === 'joyful') {
+    const grin = new THREE.Mesh(new THREE.TorusGeometry(0.048, 0.012, 8, 16, Math.PI), mouthMat);
+    grin.rotation.z = Math.PI;
+    grin.position.set(0, -0.068, 0.205);
+    headGroup.add(grin);
+  } else if (resolvedExpression === 'focused') {
+    const line = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.014, 0.014), mouthMat);
+    line.position.set(0, -0.08, 0.212);
+    headGroup.add(line);
+  } else {
+    const smile = new THREE.Mesh(new THREE.TorusGeometry(0.04, 0.01, 8, 16, Math.PI), mouthMat);
+    smile.rotation.z = Math.PI;
+    smile.position.set(0, -0.072, 0.206);
+    if (resolvedExpression === 'confident') smile.rotation.z = Math.PI - 0.16;
+    headGroup.add(smile);
+  }
+
+  // Sculpted 3D Hairstyles
+  const hairCap = new THREE.Mesh(
+    new THREE.SphereGeometry(0.246, 20, 16, 0, Math.PI * 2, 0, Math.PI * 0.58),
+    hairMat
+  );
+  hairCap.position.y = 0.045;
+  hairCap.rotation.x = -0.16;
+  headGroup.add(hairCap);
+
+  if (resolvedHairStyle === 'curly' || resolvedHairStyle === 'locs') {
+    const puffCount = resolvedHairStyle === 'curly' ? 12 : 10;
+    for (let i = 0; i < puffCount; i++) {
+      const ang = (i / puffCount) * Math.PI * 2;
+      const puff = new THREE.Mesh(
+        resolvedHairStyle === 'curly'
+          ? new THREE.SphereGeometry(0.082, 10, 10)
+          : new THREE.CylinderGeometry(0.032, 0.028, 0.34, 8),
+        hairMat
+      );
+      if (resolvedHairStyle === 'curly') {
+        puff.position.set(Math.cos(ang) * 0.19, 0.15 + (i % 2) * 0.05, Math.sin(ang) * 0.18 - 0.02);
+      } else {
+        puff.position.set(Math.cos(ang) * 0.21, -0.03, Math.sin(ang) * 0.18 - 0.05);
+      }
+      headGroup.add(puff);
+    }
+  } else if (resolvedHairStyle === 'bun') {
+    const bun = new THREE.Mesh(new THREE.SphereGeometry(0.115, 14, 14), hairMat);
+    bun.position.set(0, 0.28, -0.08);
+    headGroup.add(bun);
+  } else if (resolvedHairStyle === 'braids') {
+    for (const bx of [-0.21, 0.21]) {
+      for (let seg = 0; seg < 4; seg++) {
+        const bead = new THREE.Mesh(new THREE.SphereGeometry(0.052, 10, 10), hairMat);
+        bead.position.set(bx, 0.02 - seg * 0.085, -0.04);
+        headGroup.add(bead);
+      }
+    }
+  } else if (resolvedHairStyle === 'bob' || resolvedHairStyle === 'waves') {
+    const backLen = resolvedHairStyle === 'waves' ? 0.34 : 0.22;
+    const backHair = new THREE.Mesh(new THREE.CylinderGeometry(0.245, 0.265, backLen, 18, 1, false, Math.PI * 0.25, Math.PI * 1.5), hairMat);
+    backHair.position.set(0, 0.02 - backLen * 0.28, -0.02);
+    backHair.rotation.y = Math.PI;
+    headGroup.add(backHair);
+  } else if (resolvedHairStyle === 'spiky') {
+    for (let s = -2; s <= 2; s++) {
+      const spike = new THREE.Mesh(new THREE.ConeGeometry(0.058, 0.15, 8), hairMat);
+      spike.position.set(s * 0.068, 0.27, 0.02 - Math.abs(s) * 0.02);
+      spike.rotation.z = -s * 0.18;
+      headGroup.add(spike);
+    }
+  }
+
+  // Head / Face Accessories
+  if (resolvedAccessory === 'glasses') {
+    const frameMat = new THREE.MeshStandardMaterial({ color: '#0F172A', roughness: 0.2, metalness: 0.7 });
+    for (const gx of [-0.078, 0.078]) {
+      const lens = new THREE.Mesh(new THREE.TorusGeometry(0.048, 0.009, 8, 18), frameMat);
+      lens.position.set(gx, 0.02, 0.222);
+      headGroup.add(lens);
+    }
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.01, 0.01), frameMat);
+    bridge.position.set(0, 0.024, 0.222);
+    headGroup.add(bridge);
+  } else if (resolvedAccessory === 'headphones') {
+    const hpMat = new THREE.MeshStandardMaterial({ color: '#4F46E5', roughness: 0.28, metalness: 0.55 });
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.255, 0.022, 10, 22, Math.PI), hpMat);
+    band.position.set(0, 0.04, 0);
+    headGroup.add(band);
+    for (const hx of [-0.255, 0.255]) {
+      const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 0.05, 16), hpMat);
+      cup.rotation.z = Math.PI / 2;
+      cup.position.set(hx, 0.01, 0);
+      headGroup.add(cup);
+    }
+  } else if (resolvedAccessory === 'cap') {
+    const capMat = new THREE.MeshStandardMaterial({ color: '#4F46E5', roughness: 0.52 });
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(0.255, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.48), capMat);
+    dome.position.set(0, 0.07, 0);
+    const brim = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.025, 0.22), capMat);
+    brim.position.set(0, 0.11, 0.21);
+    brim.rotation.x = 0.12;
+    headGroup.add(dome, brim);
+  }
+
+  g.add(headGroup);
+
+  g.userData.animParts = { leftLegGrp, rightLegGrp, leftArm, rightArm, headGroup, torso };
   return g;
 }
 
@@ -668,6 +990,10 @@ function buildDetailedClassroomBuilding(
   g.position.set(pos.x, 0, pos.z);
   g.rotation.y = pos.rotY;
   g.userData.periodId = entry.id;
+  g.userData.hoverTitle = `${entry.title} · ${entry.academyLocation}`;
+  g.userData.hoverAction = `Period ${entry.periodNum} (${entry.startTime}–${entry.endTime}) · Click to select`;
+  g.userData.hoverAccent = accent;
+  g.userData.hoverRadius = 4.15;
   return g;
 }
 
@@ -1160,9 +1486,29 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
   const [cameraPreset, setCameraPreset] = useState<'iso' | 'front' | 'top'>('iso');
   const [avatarPos, setAvatarPos] = useState<{ x: number; z: number }>({ x: 0, z: 3 });
   const [portalNotice, setPortalNotice] = useState<string | null>(null);
+  const [hoveredInfo, setHoveredInfo] = useState<{ title: string; action: string; accent: string } | null>(null);
+  const [timeOfDay, setTimeOfDay] = useState<TimeOfDayPreset>('auto');
+  const [weatherMode, setWeatherMode] = useState<WeatherParticlePreset>(
+    lightingMode === 'stargaze' ? 'fireflies' : 'sunbeams'
+  );
+  const [liveMotion, setLiveMotion] = useState<boolean>(true);
+  const [ambientAudioOn, setAmbientAudioOn] = useState<boolean>(false);
 
   const cameraPresetRef = useRef(cameraPreset);
   cameraPresetRef.current = cameraPreset;
+  const timeOfDayRef = useRef<TimeOfDayPreset>(timeOfDay);
+  timeOfDayRef.current = timeOfDay;
+  const weatherModeRef = useRef<WeatherParticlePreset>(weatherMode);
+  weatherModeRef.current = weatherMode;
+  const liveMotionRef = useRef<boolean>(liveMotion);
+  liveMotionRef.current = liveMotion;
+  const cameraActionsRef = useRef<{
+    setPreset: (preset: 'iso' | 'front' | 'top') => void;
+    focusTarget: () => void;
+    triggerEmote: () => void;
+    applyAtmosphere: (tod: TimeOfDayPreset, weather: WeatherParticlePreset) => void;
+    setLiveMotion: (enabled: boolean) => void;
+  } | null>(null);
   const onSelectObjRef = useRef(onSelectObject);
   onSelectObjRef.current = onSelectObject;
   const onSelectLocRef = useRef(onSelectLocation);
@@ -1171,6 +1517,26 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
   onSelectPeriodRef.current = onSelectPeriod;
   const onPortalActivateRef = useRef(onPortalActivate);
   onPortalActivateRef.current = onPortalActivate;
+
+  const resolveSoundscapeForState = (tod: TimeOfDayPreset, weather: WeatherParticlePreset): AmbientSoundscapeId => {
+    if (weather === 'rain') return 'rain-cozy';
+    if (weather === 'hologram' || weather === 'fireflies' || tod === 'night' || lightingMode === 'stargaze') {
+      return 'starlight-hologram';
+    }
+    if (mode === 'classroom' || mode === 'bedroom') return 'library-calm';
+    return 'campus-breeze';
+  };
+
+  useEffect(() => {
+    if (!ambientAudioOn) {
+      stopAmbientSoundscape();
+      return;
+    }
+    startAmbientSoundscape(resolveSoundscapeForState(timeOfDay, weatherMode));
+    return () => {
+      stopAmbientSoundscape();
+    };
+  }, [ambientAudioOn, timeOfDay, weatherMode, mode, lightingMode]);
 
   useEffect(() => {
     if (prefer2D) return;
@@ -1227,25 +1593,28 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
     pmrem.dispose();
 
     const camera = new THREE.PerspectiveCamera(46, width / height, 0.1, 180);
-    const setPresetPos = (preset: 'iso' | 'front' | 'top') => {
+    const defaultTargetY = mode === 'classroom' ? 1.5 : mode === 'scenario' ? 1.1 : 0.8;
+    const getPresetVectors = (preset: 'iso' | 'front' | 'top'): { pos: THREE.Vector3; target: THREE.Vector3 } => {
+      const target = new THREE.Vector3(0, defaultTargetY, 0);
       if (mode === 'academy') {
-        if (preset === 'top') camera.position.set(0, 38, 16);
-        else if (preset === 'front') camera.position.set(0, 12, 27);
-        else camera.position.set(20, 16, 25);
+        if (preset === 'top') return { pos: new THREE.Vector3(0, 38, 16), target };
+        if (preset === 'front') return { pos: new THREE.Vector3(0, 12, 27), target };
+        return { pos: new THREE.Vector3(20, 16, 25), target };
       } else if (mode === 'classroom') {
-        if (preset === 'top') camera.position.set(0, 10.5, 4.5);
-        else if (preset === 'front') camera.position.set(0, 2.7, 6.2);
-        else camera.position.set(5.6, 4.2, 6.2);
+        if (preset === 'top') return { pos: new THREE.Vector3(0, 10.5, 4.5), target };
+        if (preset === 'front') return { pos: new THREE.Vector3(0, 2.7, 6.2), target };
+        return { pos: new THREE.Vector3(5.6, 4.2, 6.2), target };
       } else if (mode === 'scenario') {
-        if (preset === 'top') camera.position.set(0, 9.5, 4);
-        else camera.position.set(0, 3.1, 6.3);
+        if (preset === 'top') return { pos: new THREE.Vector3(0, 9.5, 4), target };
+        return { pos: new THREE.Vector3(0, 3.1, 6.3), target };
       } else {
-        if (preset === 'top') camera.position.set(0, 12.5, 3.5);
-        else if (preset === 'front') camera.position.set(0, 4.2, 8.8);
-        else camera.position.set(7.4, 6.0, 7.8);
+        if (preset === 'top') return { pos: new THREE.Vector3(0, 12.5, 3.5), target };
+        if (preset === 'front') return { pos: new THREE.Vector3(0, 4.2, 8.8), target };
+        return { pos: new THREE.Vector3(7.4, 6.0, 7.8), target };
       }
     };
-    setPresetPos(cameraPresetRef.current);
+    const initialVecs = getPresetVectors(cameraPresetRef.current);
+    camera.position.copy(initialVecs.pos);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
@@ -1253,7 +1622,7 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
     controls.maxPolarAngle = Math.PI / 2 - 0.06;
     controls.minDistance = mode === 'academy' ? 7 : 3.2;
     controls.maxDistance = mode === 'academy' ? 58 : 22;
-    controls.target.set(0, mode === 'classroom' ? 1.5 : mode === 'scenario' ? 1.1 : 0.8, 0);
+    controls.target.copy(initialVecs.target);
     controls.update();
 
     // Rich 3-point sunlit studio illumination
@@ -1280,9 +1649,190 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
     scene.add(rimLight);
 
     const clickables: THREE.Object3D[] = [];
+    const animatedPortals: THREE.Mesh[] = [];
+    const selectionHalos: THREE.Mesh[] = [];
+    const animatedAvatars: THREE.Group[] = [];
+    const driftingClouds: THREE.Group[] = [];
     let playerAvatar: THREE.Group | null = null;
+    let emoteAvatar: THREE.Group | null = null;
     const targetAvatarPos = new THREE.Vector3(avatarPos.x, 0, avatarPos.z);
     let walkPhase = 0;
+
+    // 4D Procedural Starfield Dome (activates smoothly in Night / Stargaze atmosphere)
+    const starCount = isSoftwareGl ? 90 : 240;
+    const starPositions = new Float32Array(starCount * 3);
+    for (let i = 0; i < starCount; i++) {
+      const theta = ((i * 137.508) % 360) * (Math.PI / 180);
+      const phi = Math.acos(0.18 + ((i * 29) % 80) / 100);
+      const r = 68;
+      starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      starPositions[i * 3 + 1] = r * Math.cos(phi) + 4;
+      starPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+    }
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+    const starMat = new THREE.PointsMaterial({
+      color: '#E0F2FE',
+      size: 0.65,
+      transparent: true,
+      opacity: 0.85,
+      fog: false,
+      depthWrite: false,
+    });
+    const starField = new THREE.Points(starGeo, starMat);
+    starField.visible = lightingMode === 'stargaze' || timeOfDayRef.current === 'night';
+    scene.add(starField);
+
+    // 4D Living Weather & Atmospheric Particle System (pre-allocated TypedArrays -> zero GC)
+    const particleCount = isSoftwareGl ? 56 : 170;
+    const pSpan = mode === 'academy' ? 42 : mode === 'world' ? 24 : 11;
+    const pHeight = mode === 'academy' ? 16 : mode === 'world' ? 11 : 4.6;
+    const particlePositions = new Float32Array(particleCount * 3);
+    const particleSeeds = new Float32Array(particleCount * 3);
+    for (let i = 0; i < particleCount; i++) {
+      particlePositions[i * 3] = (Math.random() - 0.5) * pSpan;
+      particlePositions[i * 3 + 1] = 0.4 + Math.random() * pHeight;
+      particlePositions[i * 3 + 2] = (Math.random() - 0.5) * pSpan;
+      particleSeeds[i * 3] = 0.6 + Math.random() * 0.9;
+      particleSeeds[i * 3 + 1] = Math.random() * Math.PI * 2;
+      particleSeeds[i * 3 + 2] = 0.4 + Math.random() * 0.8;
+    }
+    const particleGeo = new THREE.BufferGeometry();
+    const particleAttr = new THREE.BufferAttribute(particlePositions, 3);
+    particleGeo.setAttribute('position', particleAttr);
+    const particleMat = new THREE.PointsMaterial({
+      color: '#FEF3C7',
+      size: mode === 'academy' ? 0.24 : 0.13,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    const weatherParticles = new THREE.Points(particleGeo, particleMat);
+    scene.add(weatherParticles);
+
+    const resolveEffectiveTime = (tod: TimeOfDayPreset): 'dawn' | 'day' | 'golden' | 'night' => {
+      if (tod !== 'auto') return tod;
+      if (lightingMode === 'stargaze') return 'night';
+      if (lightingMode === 'cozy-lamp') return 'golden';
+      return 'day';
+    };
+
+    const applyAtmosphereToScene = (tod: TimeOfDayPreset, weather: WeatherParticlePreset) => {
+      const eff = resolveEffectiveTime(tod);
+      const isIndoor = mode === 'bedroom' || mode === 'classroom';
+      if (eff === 'dawn') {
+        const bg = isIndoor ? '#F4E5DF' : '#FBCFE8';
+        scene.background = new THREE.Color(bg);
+        if (scene.fog instanceof THREE.Fog) scene.fog.color.set(bg);
+        hemi.color.set('#FDE68A');
+        hemi.groundColor.set('#7C6F64');
+        hemi.intensity = 0.86;
+        keyLight.color.set('#FDBA74');
+        keyLight.intensity = 1.38;
+        keyLight.position.set(24, 13, 14);
+        rimLight.color.set('#93C5FD');
+        rimLight.intensity = 0.65;
+        renderer.toneMappingExposure = 1.08;
+        starField.visible = false;
+      } else if (eff === 'golden') {
+        const bg = isIndoor ? '#EFE1CC' : '#FCD9A4';
+        scene.background = new THREE.Color(bg);
+        if (scene.fog instanceof THREE.Fog) scene.fog.color.set(bg);
+        hemi.color.set('#FEF08A');
+        hemi.groundColor.set('#785A46');
+        hemi.intensity = 0.88;
+        keyLight.color.set('#F59E0B');
+        keyLight.intensity = 1.58;
+        keyLight.position.set(-22, 11, 16);
+        rimLight.color.set('#FCA5A5');
+        rimLight.intensity = 0.52;
+        renderer.toneMappingExposure = 1.06;
+        starField.visible = false;
+      } else if (eff === 'night') {
+        const bg = isIndoor ? '#152036' : '#0F1B33';
+        scene.background = new THREE.Color(bg);
+        if (scene.fog instanceof THREE.Fog) scene.fog.color.set(bg);
+        hemi.color.set('#7DD3FC');
+        hemi.groundColor.set('#1E293B');
+        hemi.intensity = 0.56;
+        keyLight.color.set('#BAE6FD');
+        keyLight.intensity = 0.88;
+        keyLight.position.set(-14, 24, -12);
+        rimLight.color.set('#818CF8');
+        rimLight.intensity = 0.65;
+        renderer.toneMappingExposure = 0.92;
+        starField.visible = true;
+      } else {
+        scene.background = new THREE.Color(skyHex);
+        if (scene.fog instanceof THREE.Fog) scene.fog.color.set(skyHex);
+        hemi.color.set('#E0F2FE');
+        hemi.groundColor.set('#8C7A6B');
+        hemi.intensity = 0.95;
+        keyLight.color.set('#FFF8EB');
+        keyLight.intensity = 1.5;
+        keyLight.position.set(16, 26, 14);
+        rimLight.color.set('#93C5FD');
+        rimLight.intensity = 0.55;
+        renderer.toneMappingExposure = 1.12;
+        starField.visible = false;
+      }
+
+      const scaleBase = mode === 'academy' ? 1.0 : mode === 'world' ? 0.72 : 0.48;
+      if (weather === 'rain') {
+        particleMat.color.set('#BAE6FD');
+        particleMat.size = 0.22 * scaleBase;
+        particleMat.opacity = 0.78;
+      } else if (weather === 'fireflies') {
+        particleMat.color.set('#FDE047');
+        particleMat.size = 0.3 * scaleBase;
+        particleMat.opacity = 0.92;
+      } else if (weather === 'hologram') {
+        particleMat.color.set('#38BDF8');
+        particleMat.size = 0.26 * scaleBase;
+        particleMat.opacity = 0.85;
+      } else {
+        particleMat.color.set(eff === 'golden' ? '#FDE68A' : '#FFFFFF');
+        particleMat.size = 0.2 * scaleBase;
+        particleMat.opacity = 0.62;
+      }
+    };
+    applyAtmosphereToScene(timeOfDayRef.current, weatherModeRef.current);
+
+    // Pre-allocated 3D Hover Beacon Ring & Click Ripple Wave (zero GC in render loop)
+    const hoverRingMat = new THREE.MeshBasicMaterial({
+      color: '#38BDF8',
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false,
+    });
+    const hoverRing = new THREE.Mesh(new THREE.RingGeometry(0.86, 1.0, 36), hoverRingMat);
+    hoverRing.rotation.x = -Math.PI / 2;
+    hoverRing.position.y = 0.07;
+    hoverRing.visible = false;
+    scene.add(hoverRing);
+
+    const rippleRingMat = new THREE.MeshBasicMaterial({
+      color: '#38BDF8',
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    const rippleRing = new THREE.Mesh(new THREE.RingGeometry(0.76, 1.0, 36), rippleRingMat);
+    rippleRing.rotation.x = -Math.PI / 2;
+    rippleRing.position.y = 0.09;
+    rippleRing.visible = false;
+    scene.add(rippleRing);
+
+    const rippleState = { active: false, t: 0, baseRadius: 1.5 };
+    const emoteState = { active: false, t: 0 };
+    const cameraGlide = {
+      active: false,
+      goalPos: new THREE.Vector3(),
+      goalTarget: new THREE.Vector3(),
+    };
+    const _worldPos = new THREE.Vector3();
 
     if (mode === 'academy') {
       // Sky Dome + Soft Sculpted Clouds
@@ -1299,6 +1849,7 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
           cloud.add(puff);
         }
         cloud.position.set(cx, 24 + (c % 2) * 3, cz);
+        driftingClouds.push(cloud);
         scene.add(cloud);
       }
 
@@ -1446,19 +1997,68 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
 
       // Glowing After-School Home & Friends Portal on the front courtyard plaza
       const homePortal = buildPortalArchway('blue', 'After-School Room Portal', 'digital-bedroom');
-      homePortal.position.set(0, 0.14, 7.6);
-      homePortal.rotation.y = Math.PI;
+      homePortal.position.set(-4.2, 0.14, 7.2);
+      homePortal.rotation.y = Math.PI * 0.92;
+      if (homePortal.userData.vortexMesh) animatedPortals.push(homePortal.userData.vortexMesh);
       scene.add(homePortal);
       clickables.push(homePortal);
 
+      // 3D Live School Video Board Jumbotron — Dedicated South Campus Broadcast Pavilion
+      // Positioned in the open southern entrance lawn well clear of all classroom buildings & walkways
+      const jumbotronPad = new THREE.Mesh(new THREE.CylinderGeometry(3.6, 3.9, 0.14, 24), plazaMat);
+      jumbotronPad.position.set(0, 0.07, 15.2);
+      jumbotronPad.receiveShadow = true;
+      scene.add(jumbotronPad);
+      const jumbotronWalk = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.08, 7.2), plazaMat);
+      jumbotronWalk.position.set(0, 0.04, 11.4);
+      jumbotronWalk.receiveShadow = true;
+      scene.add(jumbotronWalk);
+
+      const jumbotronGrp = new THREE.Group();
+      const postMat = new THREE.MeshStandardMaterial({ color: '#1E293B', roughness: 0.35, metalness: 0.72 });
+      const jumbotronTex = createVideoBoardJumbotronTexture(schoolName);
+      for (const px of [-2.0, 2.0]) {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.17, 1.9, 12), postMat);
+        post.position.set(px, 0.95, 0);
+        post.castShadow = true;
+        jumbotronGrp.add(post);
+      }
+      const boardFrame = new THREE.Mesh(new THREE.BoxGeometry(5.0, 2.55, 0.26), postMat);
+      boardFrame.position.set(0, 2.75, 0);
+      boardFrame.castShadow = true;
+      const boardScreenFront = new THREE.Mesh(
+        new THREE.PlaneGeometry(4.72, 2.28),
+        new THREE.MeshBasicMaterial({ map: jumbotronTex })
+      );
+      boardScreenFront.position.set(0, 2.75, 0.14);
+      const boardScreenBack = new THREE.Mesh(
+        new THREE.PlaneGeometry(4.72, 2.28),
+        new THREE.MeshBasicMaterial({ map: jumbotronTex })
+      );
+      boardScreenBack.position.set(0, 2.75, -0.14);
+      boardScreenBack.rotation.y = Math.PI;
+      jumbotronGrp.add(boardFrame, boardScreenFront, boardScreenBack);
+      jumbotronGrp.position.set(0, 0.14, 15.2);
+      jumbotronGrp.rotation.y = Math.PI * 0.14;
+      jumbotronGrp.userData.portalDest = 'school-video-board';
+      jumbotronGrp.userData.hoverTitle = 'School Video Board · Campus Broadcast';
+      jumbotronGrp.userData.hoverAction = 'Click to watch Friday Football, Events & Video Lessons';
+      jumbotronGrp.userData.hoverAccent = '#7C3AED';
+      jumbotronGrp.userData.hoverRadius = 3.1;
+      scene.add(jumbotronGrp);
+      clickables.push(jumbotronGrp);
+
       // Student's customized avatar standing/walking along their real agenda!
       playerAvatar = buildCompositeAvatar(
-        avatarConfig?.outfitColor || '#1D4ED8',
+        avatarConfig?.outfitColor || '#4F46E5',
         'open',
         avatarConfig?.skinTone || '#DDA885',
-        avatarConfig?.hairColor || '#2E231D'
+        avatarConfig?.hairColor || '#2E231D',
+        avatarConfig
       );
       playerAvatar.position.set(avatarPos.x, 0, avatarPos.z);
+      emoteAvatar = playerAvatar;
+      animatedAvatars.push(playerAvatar);
       scene.add(playerAvatar);
     } else if (mode === 'classroom') {
       // HIGH-DETAIL 3D CLASSROOM INTERIOR MATCHING STUDENT'S EXACT CLASS
@@ -1518,13 +2118,21 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
         scene.add(wf, wg);
       }
 
-      // Huge Live Smart Whiteboard with EXACT Class Name, Room, Teacher & Student Vision
+      // Huge Live Smart Whiteboard with EXACT Class Name, Room, Teacher & Student Vision (Clickable -> Live Interactive Whiteboard)
+      const wbGroup = new THREE.Group();
       const wbTex = createWhiteboardTexture(roomEntry, schoolName, visionStatement);
       const wbFrame = new THREE.Mesh(new THREE.BoxGeometry(6.4, 2.55, 0.14), trimMat);
       wbFrame.position.set(0.2, 2.15, -4.64);
       const wbFace = new THREE.Mesh(new THREE.PlaneGeometry(6.15, 2.35), new THREE.MeshBasicMaterial({ map: wbTex }));
       wbFace.position.set(0.2, 2.15, -4.56);
-      scene.add(wbFrame, wbFace);
+      wbGroup.add(wbFrame, wbFace);
+      wbGroup.userData.portalDest = 'classroom-whiteboard';
+      wbGroup.userData.hoverTitle = `${roomEntry.title} · Live Classroom Whiteboard`;
+      wbGroup.userData.hoverAction = 'Click to open Interactive Whiteboard, Diagrams & Notes';
+      wbGroup.userData.hoverAccent = accent;
+      wbGroup.userData.hoverRadius = 2.6;
+      scene.add(wbGroup);
+      clickables.push(wbGroup);
 
       // Teacher podium & desk at front
       const teacherDesk = buildCompositeFurniture({
@@ -1602,13 +2210,16 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
 
       // Student's customized avatar standing right at their front-center study seat!
       const studentAv = buildCompositeAvatar(
-        avatarConfig?.outfitColor || '#1D4ED8',
+        avatarConfig?.outfitColor || '#4F46E5',
         'open',
         avatarConfig?.skinTone || '#DDA885',
-        avatarConfig?.hairColor || '#2E231D'
+        avatarConfig?.hairColor || '#2E231D',
+        avatarConfig
       );
       studentAv.position.set(0.0, 0, 0.45);
       studentAv.rotation.y = Math.PI;
+      emoteAvatar = studentAv;
+      animatedAvatars.push(studentAv);
       scene.add(studentAv);
     } else if (mode === 'bedroom') {
       const floorBase =
@@ -1695,19 +2306,47 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       schoolPortal.position.set(-4.35, 0, 2.25);
       schoolPortal.rotation.y = Math.PI / 2;
       schoolPortal.scale.setScalar(0.76);
+      if (schoolPortal.userData.vortexMesh) animatedPortals.push(schoolPortal.userData.vortexMesh);
       scene.add(schoolPortal);
       clickables.push(schoolPortal);
 
       const worldPortal = buildPortalArchway('orange', 'Expand House & World', 'world-builder');
       worldPortal.position.set(3.25, 0, -3.85);
       worldPortal.scale.setScalar(0.76);
+      if (worldPortal.userData.vortexMesh) animatedPortals.push(worldPortal.userData.vortexMesh);
       scene.add(worldPortal);
       clickables.push(worldPortal);
+
+      // Interactive 3D Wardrobe Closet & Full-Length Mirror (Opens Avatar & Multi-Outfit Studio!)
+      const wardrobeGrp = new THREE.Group();
+      const wardrobeBody = new THREE.Mesh(
+        new THREE.BoxGeometry(1.45, 2.45, 0.62),
+        new THREE.MeshStandardMaterial({ color: '#312E81', roughness: 0.52, metalness: 0.15 })
+      );
+      wardrobeBody.position.y = 1.225;
+      wardrobeBody.castShadow = true;
+      const mirrorPane = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.95, 1.92),
+        new THREE.MeshStandardMaterial({ color: '#E0E7FF', emissive: '#6366F1', emissiveIntensity: 0.22, roughness: 0.08, metalness: 0.85 })
+      );
+      mirrorPane.position.set(0, 1.26, 0.32);
+      const wardrobeBadge = createNameplateSprite('Wardrobe & Avatar Studio', '#7C3AED');
+      wardrobeBadge.position.set(0, 2.75, 0);
+      wardrobeGrp.add(wardrobeBody, mirrorPane, wardrobeBadge);
+      wardrobeGrp.position.set(-4.18, 0, -2.05);
+      wardrobeGrp.rotation.y = Math.PI / 2;
+      wardrobeGrp.userData.portalDest = 'avatar-studio';
+      wardrobeGrp.userData.hoverTitle = 'Wardrobe & Full-Length Mirror';
+      wardrobeGrp.userData.hoverAction = 'Click to open 3D Avatar & Outfit Studio';
+      wardrobeGrp.userData.hoverAccent = '#7C3AED';
+      wardrobeGrp.userData.hoverRadius = 1.35;
+      scene.add(wardrobeGrp);
+      clickables.push(wardrobeGrp);
 
       // Host Avatar + Live Visiting Friend Avatars hanging out together after school!
       const hostAppearance = hostAvatar || {
         displayName: 'Room Host',
-        outfitColor: avatarConfig?.outfitColor || '#1D4ED8',
+        outfitColor: avatarConfig?.outfitColor || '#4F46E5',
         skinTone: avatarConfig?.skinTone || '#DDA885',
         hairColor: avatarConfig?.hairColor || '#2E231D',
       };
@@ -1715,13 +2354,16 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
         hostAppearance.outfitColor,
         'open',
         hostAppearance.skinTone,
-        hostAppearance.hairColor
+        hostAppearance.hairColor,
+        avatarConfig
       );
       hostAv.position.set(-0.75, 0, 0.75);
       hostAv.rotation.y = 0.45;
-      const hostLabel = createNameplateSprite(hostAppearance.displayName, '#1D4ED8');
-      hostLabel.position.set(0, 2.1, 0);
+      const hostLabel = createNameplateSprite(hostAppearance.displayName, '#4F46E5');
+      hostLabel.position.set(0, 2.15, 0);
       hostAv.add(hostLabel);
+      emoteAvatar = hostAv;
+      animatedAvatars.push(hostAv);
       scene.add(hostAv);
 
       const extraVisitors = visitors.filter((v) => v.displayName !== hostAppearance.displayName).slice(0, 4);
@@ -1733,6 +2375,7 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
         const vLabel = createNameplateSprite(vis.displayName, '#F97316');
         vLabel.position.set(0, 2.1, 0);
         vAv.add(vLabel);
+        animatedAvatars.push(vAv);
         scene.add(vAv);
       });
 
@@ -1741,14 +2384,25 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
         mesh.position.set(obj.x, obj.y, obj.z);
         mesh.rotation.y = obj.rotationY;
         mesh.userData.objectId = obj.id;
+        mesh.userData.hoverTitle = obj.label;
+        mesh.userData.hoverAction = 'Click to select & customize';
+        mesh.userData.hoverAccent = obj.color || '#38BDF8';
+        mesh.userData.hoverRadius = 1.18;
         if (selectedObjectId === obj.id) {
-          const ring = new THREE.Mesh(
-            new THREE.RingGeometry(0.98, 1.16, 24),
+          const innerRing = new THREE.Mesh(
+            new THREE.RingGeometry(0.96, 1.12, 28),
             new THREE.MeshBasicMaterial({ color: '#1D4ED8', side: THREE.DoubleSide })
           );
-          ring.rotation.x = -Math.PI / 2;
-          ring.position.y = 0.04;
-          mesh.add(ring);
+          innerRing.rotation.x = -Math.PI / 2;
+          innerRing.position.y = 0.04;
+          const outerHalo = new THREE.Mesh(
+            new THREE.RingGeometry(1.2, 1.32, 8),
+            new THREE.MeshBasicMaterial({ color: '#38BDF8', side: THREE.DoubleSide, transparent: true, opacity: 0.75 })
+          );
+          outerHalo.rotation.x = -Math.PI / 2;
+          outerHalo.position.y = 0.05;
+          selectionHalos.push(outerHalo);
+          mesh.add(innerRing, outerHalo);
         }
         scene.add(mesh);
         clickables.push(mesh);
@@ -1805,18 +2459,27 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       coreBadge.position.set(0, 3.85, 0);
       coreGroup.add(coreDeck, coreWalls, coreRoof, coreDoor, coreBadge);
       coreGroup.userData.portalDest = 'digital-bedroom';
+      coreGroup.userData.hoverTitle = connectedBedroom?.ownerName
+        ? `${connectedBedroom.ownerName}'s Bedroom Core`
+        : 'Starter Bedroom Core';
+      coreGroup.userData.hoverAction = 'Click to step inside Digital Bedroom';
+      coreGroup.userData.hoverAccent = '#1D4ED8';
+      coreGroup.userData.hoverRadius = 2.45;
       scene.add(coreGroup);
       clickables.push(coreGroup);
 
       // Walkable student avatar inside the Creative World (supports WASD + Blue<->Orange Portal Warp!)
       playerAvatar = buildCompositeAvatar(
-        avatarConfig?.outfitColor || '#1D4ED8',
+        avatarConfig?.outfitColor || '#4F46E5',
         'open',
         avatarConfig?.skinTone || '#DDA885',
-        avatarConfig?.hairColor || '#2E231D'
+        avatarConfig?.hairColor || '#2E231D',
+        avatarConfig
       );
       playerAvatar.position.set(avatarPos.x, 0, Math.max(2.6, avatarPos.z));
       targetAvatarPos.set(avatarPos.x, 0, Math.max(2.6, avatarPos.z));
+      emoteAvatar = playerAvatar;
+      animatedAvatars.push(playerAvatar);
       scene.add(playerAvatar);
 
       for (const obj of objects) {
@@ -1824,14 +2487,34 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
         mesh.position.set(obj.x, obj.y, obj.z);
         mesh.rotation.y = obj.rotationY;
         mesh.userData.objectId = obj.id;
+        mesh.userData.hoverTitle = obj.label;
+        mesh.userData.hoverAction =
+          obj.type === 'portal_blue' || obj.type === 'portal_orange'
+            ? 'Click to select or walk into portal to warp'
+            : 'Click to select & arrange';
+        mesh.userData.hoverAccent =
+          obj.type === 'portal_blue' ? '#0EA5E9' : obj.type === 'portal_orange' ? '#F97316' : obj.color || '#38BDF8';
+        mesh.userData.hoverRadius = 1.42;
+        if (obj.type === 'portal_blue' || obj.type === 'portal_orange') {
+          mesh.traverse((child) => {
+            if (child.userData.vortexMesh) animatedPortals.push(child.userData.vortexMesh);
+          });
+        }
         if (selectedObjectId === obj.id) {
-          const ring = new THREE.Mesh(
-            new THREE.RingGeometry(1.1, 1.32, 24),
+          const innerRing = new THREE.Mesh(
+            new THREE.RingGeometry(1.08, 1.28, 28),
             new THREE.MeshBasicMaterial({ color: '#1D4ED8', side: THREE.DoubleSide })
           );
-          ring.rotation.x = -Math.PI / 2;
-          ring.position.y = 0.04;
-          mesh.add(ring);
+          innerRing.rotation.x = -Math.PI / 2;
+          innerRing.position.y = 0.04;
+          const outerHalo = new THREE.Mesh(
+            new THREE.RingGeometry(1.36, 1.5, 8),
+            new THREE.MeshBasicMaterial({ color: '#38BDF8', side: THREE.DoubleSide, transparent: true, opacity: 0.78 })
+          );
+          outerHalo.rotation.x = -Math.PI / 2;
+          outerHalo.position.y = 0.05;
+          selectionHalos.push(outerHalo);
+          mesh.add(innerRing, outerHalo);
         }
         scene.add(mesh);
         clickables.push(mesh);
@@ -1878,15 +2561,17 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
         const av = buildCompositeAvatar(ch.color, ch.name === 'You' ? scenarioPose : 'neutral');
         av.position.set(ch.x, 0, ch.z);
         av.lookAt(0, 0, 0.8);
+        animatedAvatars.push(av);
         scene.add(av);
       }
     }
 
-    // Smooth on-demand render loop with walking animation & software WebGL safety
+    // Smooth on-demand render loop with walking, damped camera glide, ripple waves, emote bounce & software WebGL safety
     let frameId = 0;
     let renderBusy = false;
     let renderDirty = false;
     let disposed = false;
+    let lastTickMs = performance.now();
 
     const afterDraw = (cb: () => void) => {
       try {
@@ -1913,6 +2598,17 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       frameId = window.setTimeout(cb, 70);
     };
 
+    const spawnRippleAt = (x: number, z: number, radius: number, accentHex: string) => {
+      rippleRing.position.set(x, 0.09, z);
+      rippleRingMat.color.set(accentHex || '#38BDF8');
+      rippleRingMat.opacity = 0.9;
+      rippleState.baseRadius = Math.max(0.9, radius);
+      rippleRing.scale.setScalar(rippleState.baseRadius * 0.45);
+      rippleRing.visible = true;
+      rippleState.active = true;
+      rippleState.t = 0;
+    };
+
     const requestRender = () => {
       if (disposed) return;
       if (renderBusy) {
@@ -1922,7 +2618,148 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       renderBusy = true;
       frameId = requestAnimationFrame(() => {
         if (disposed) return;
+        const now = performance.now();
+        const dt = Math.min(0.05, Math.max(0.008, (now - lastTickMs) / 1000));
+        lastTickMs = now;
         renderDirty = false;
+
+        // Smooth camera glide (cancelled immediately when user orbits)
+        if (cameraGlide.active) {
+          if (isSoftwareGl) {
+            camera.position.copy(cameraGlide.goalPos);
+            controls.target.copy(cameraGlide.goalTarget);
+            cameraGlide.active = false;
+          } else {
+            const lambda = 7.5;
+            camera.position.x = THREE.MathUtils.damp(camera.position.x, cameraGlide.goalPos.x, lambda, dt);
+            camera.position.y = THREE.MathUtils.damp(camera.position.y, cameraGlide.goalPos.y, lambda, dt);
+            camera.position.z = THREE.MathUtils.damp(camera.position.z, cameraGlide.goalPos.z, lambda, dt);
+            controls.target.x = THREE.MathUtils.damp(controls.target.x, cameraGlide.goalTarget.x, lambda, dt);
+            controls.target.y = THREE.MathUtils.damp(controls.target.y, cameraGlide.goalTarget.y, lambda, dt);
+            controls.target.z = THREE.MathUtils.damp(controls.target.z, cameraGlide.goalTarget.z, lambda, dt);
+            if (
+              camera.position.distanceToSquared(cameraGlide.goalPos) < 0.006 &&
+              controls.target.distanceToSquared(cameraGlide.goalTarget) < 0.004
+            ) {
+              camera.position.copy(cameraGlide.goalPos);
+              controls.target.copy(cameraGlide.goalTarget);
+              cameraGlide.active = false;
+            } else {
+              renderDirty = true;
+            }
+          }
+        }
+
+        // Expanding click / emote ripple ring
+        if (rippleState.active) {
+          rippleState.t += dt / 0.44;
+          if (rippleState.t >= 1) {
+            rippleState.active = false;
+            rippleRing.visible = false;
+          } else {
+            const ease = 1 - Math.pow(1 - rippleState.t, 3);
+            rippleRing.scale.setScalar(rippleState.baseRadius * (0.45 + ease * 1.15));
+            rippleRingMat.opacity = (1 - rippleState.t) * 0.85;
+            renderDirty = true;
+          }
+        }
+
+        // Joyful 3D avatar Wave + Jump emote
+        if (emoteState.active && emoteAvatar) {
+          emoteState.t += dt / 0.65;
+          const parts = emoteAvatar.userData.animParts;
+          if (emoteState.t >= 1) {
+            emoteState.active = false;
+            emoteAvatar.position.y = 0;
+            if (parts) {
+              parts.rightArm.rotation.z = -0.36;
+              parts.leftArm.rotation.z = 0.36;
+            }
+          } else {
+            emoteAvatar.position.y = Math.sin(emoteState.t * Math.PI) * 0.58;
+            if (parts) {
+              parts.rightArm.rotation.z = -2.35 + Math.sin(emoteState.t * Math.PI * 5) * 0.35;
+              parts.leftArm.rotation.z = 0.72;
+            }
+            renderDirty = true;
+          }
+        }
+
+        // Gentle portal vortex spin & selection halo rotation
+        for (let i = 0; i < animatedPortals.length; i++) {
+          animatedPortals[i].rotation.z -= dt * 1.15;
+        }
+        for (let i = 0; i < selectionHalos.length; i++) {
+          selectionHalos[i].rotation.z += dt * 0.85;
+        }
+        if (hoverRing.visible) {
+          hoverRing.rotation.z += dt * 0.6;
+        }
+
+        // 4D Living Environment: drifting clouds, atmospheric weather particles & lifelike avatar breathing
+        const elapsedSec = now * 0.001;
+        const allowContinuous4D = liveMotionRef.current && !isSoftwareGl;
+        const activeWeather = weatherModeRef.current;
+
+        for (let i = 0; i < driftingClouds.length; i++) {
+          driftingClouds[i].position.x += dt * (0.28 + (i % 3) * 0.08);
+          if (driftingClouds[i].position.x > 46) driftingClouds[i].position.x = -46;
+        }
+
+        for (let i = 0; i < particleCount; i++) {
+          const i3 = i * 3;
+          const speed = particleSeeds[i3];
+          const phase = particleSeeds[i3 + 1];
+          const sway = particleSeeds[i3 + 2];
+          if (activeWeather === 'rain') {
+            particlePositions[i3 + 1] -= dt * (6.2 * speed);
+            particlePositions[i3] -= dt * 0.55;
+            if (particlePositions[i3 + 1] < 0.25) {
+              particlePositions[i3 + 1] = pHeight;
+              particlePositions[i3] = ((i * 19.7) % pSpan) - pSpan * 0.5;
+            }
+          } else if (activeWeather === 'fireflies') {
+            particlePositions[i3] += Math.sin(elapsedSec * speed + phase) * dt * 0.55;
+            particlePositions[i3 + 1] += Math.cos(elapsedSec * 0.8 * speed + phase) * dt * 0.28;
+            particlePositions[i3 + 2] += Math.cos(elapsedSec * 0.65 * speed + phase) * dt * 0.55;
+            if (particlePositions[i3 + 1] < 0.45) particlePositions[i3 + 1] = 0.55;
+            if (particlePositions[i3 + 1] > pHeight) particlePositions[i3 + 1] = pHeight - 0.5;
+          } else if (activeWeather === 'hologram') {
+            particlePositions[i3 + 1] += dt * (0.9 * speed);
+            particlePositions[i3] += Math.sin(elapsedSec * 1.4 + phase) * dt * 0.16;
+            if (particlePositions[i3 + 1] > pHeight) {
+              particlePositions[i3 + 1] = 0.35;
+            }
+          } else {
+            // Sunbeams / soft floating light dust
+            particlePositions[i3] += Math.sin(elapsedSec * 0.45 + phase) * dt * 0.18 * sway;
+            particlePositions[i3 + 1] += dt * 0.22 * speed;
+            if (particlePositions[i3 + 1] > pHeight) {
+              particlePositions[i3 + 1] = 0.4;
+            }
+          }
+        }
+        particleAttr.needsUpdate = true;
+
+        if (starField.visible) {
+          starField.rotation.y += dt * 0.012;
+        }
+
+        // Lifelike idle breathing & subtle head look for every avatar in the scene
+        for (let i = 0; i < animatedAvatars.length; i++) {
+          const av = animatedAvatars[i];
+          const parts = av.userData.animParts;
+          if (!parts) continue;
+          const phase = i * 1.35;
+          if (parts.torso) {
+            parts.torso.scale.y = 1 + Math.sin(elapsedSec * 2.1 + phase) * 0.016;
+          }
+          if (parts.headGroup) {
+            parts.headGroup.rotation.y = Math.sin(elapsedSec * 0.72 + phase) * 0.14;
+            parts.headGroup.rotation.x = Math.sin(elapsedSec * 1.05 + phase) * 0.04;
+          }
+        }
+
         if (playerAvatar) {
           const dist = playerAvatar.position.distanceTo(targetAvatarPos);
           if (dist > 0.1) {
@@ -1947,6 +2784,11 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
             }
           }
         }
+
+        if (allowContinuous4D) {
+          renderDirty = true;
+        }
+
         controls.update();
         renderer.render(scene, camera);
         const done = () => {
@@ -1958,10 +2800,126 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       });
     };
 
+    cameraActionsRef.current = {
+      setPreset: (preset) => {
+        const vecs = getPresetVectors(preset);
+        cameraGlide.goalPos.copy(vecs.pos);
+        cameraGlide.goalTarget.copy(vecs.target);
+        cameraGlide.active = true;
+        requestRender();
+      },
+      focusTarget: () => {
+        let focusObj: THREE.Object3D | undefined;
+        if (selectedObjectId) {
+          focusObj = clickables.find((c) => c.userData.objectId === selectedObjectId);
+        } else if (activePeriodId) {
+          focusObj = clickables.find((c) => c.userData.periodId === activePeriodId);
+        }
+        if (!focusObj && emoteAvatar) {
+          focusObj = emoteAvatar;
+        }
+        if (!focusObj) return;
+        focusObj.getWorldPosition(_worldPos);
+        const offsetDist = mode === 'academy' ? 11.5 : 4.8;
+        const offsetHeight = mode === 'academy' ? 7.8 : 3.4;
+        cameraGlide.goalTarget.set(_worldPos.x, Math.max(0.8, _worldPos.y + 1.0), _worldPos.z);
+        cameraGlide.goalPos.set(_worldPos.x + offsetDist * 0.65, offsetHeight, _worldPos.z + offsetDist * 0.85);
+        cameraGlide.active = true;
+        spawnRippleAt(_worldPos.x, _worldPos.z, focusObj.userData.hoverRadius || 1.5, focusObj.userData.hoverAccent || '#38BDF8');
+        requestRender();
+      },
+      triggerEmote: () => {
+        if (!emoteAvatar) return;
+        emoteState.active = true;
+        emoteState.t = 0;
+        emoteAvatar.getWorldPosition(_worldPos);
+        spawnRippleAt(_worldPos.x, _worldPos.z, 1.35, '#FACC15');
+        playUiTone('emote');
+        requestRender();
+      },
+      applyAtmosphere: (tod, weather) => {
+        timeOfDayRef.current = tod;
+        weatherModeRef.current = weather;
+        applyAtmosphereToScene(tod, weather);
+        requestRender();
+      },
+      setLiveMotion: (enabled) => {
+        liveMotionRef.current = enabled;
+        if (enabled) requestRender();
+      },
+    };
+
+    const onControlsStart = () => {
+      cameraGlide.active = false;
+    };
+    controls.addEventListener('start', onControlsStart);
     controls.addEventListener('change', requestRender);
 
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
+    const resolveInteractiveRoot = (hitObj: THREE.Object3D | null): THREE.Object3D | null => {
+      let cur = hitObj;
+      while (
+        cur &&
+        !cur.userData.periodId &&
+        !cur.userData.locationId &&
+        !cur.userData.objectId &&
+        !cur.userData.portalDest
+      ) {
+        cur = cur.parent;
+      }
+      return cur;
+    };
+
+    let lastHoverRoot: THREE.Object3D | null = null;
+    let lastHoverCheckMs = 0;
+    const onPointerMove = (ev: PointerEvent) => {
+      const now = performance.now();
+      if (now - lastHoverCheckMs < 48) return;
+      lastHoverCheckMs = now;
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(clickables, true);
+      const root = hits.length > 0 ? resolveInteractiveRoot(hits[0].object) : null;
+      if (root === lastHoverRoot) return;
+      lastHoverRoot = root;
+      if (root) {
+        renderer.domElement.style.cursor = 'pointer';
+        root.getWorldPosition(_worldPos);
+        hoverRing.position.set(_worldPos.x, 0.07, _worldPos.z);
+        const rad = Number(root.userData.hoverRadius) || 1.4;
+        hoverRing.scale.setScalar(rad);
+        hoverRingMat.color.set(root.userData.hoverAccent || '#38BDF8');
+        hoverRing.visible = true;
+        setHoveredInfo({
+          title: root.userData.hoverTitle || 'Interactive Space',
+          action: root.userData.hoverAction || 'Click to interact',
+          accent: root.userData.hoverAccent || '#38BDF8',
+        });
+        requestRender();
+      } else {
+        renderer.domElement.style.cursor = 'grab';
+        if (hoverRing.visible) {
+          hoverRing.visible = false;
+          requestRender();
+        }
+        setHoveredInfo(null);
+      }
+    };
+
+    const onPointerLeave = () => {
+      if (lastHoverRoot) {
+        lastHoverRoot = null;
+        renderer.domElement.style.cursor = 'grab';
+        hoverRing.visible = false;
+        setHoveredInfo(null);
+        requestRender();
+      }
+    };
+
     const onPointerDown = (ev: PointerEvent) => {
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
@@ -1969,31 +2927,51 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       raycaster.setFromCamera(pointer, camera);
       const hits = raycaster.intersectObjects(clickables, true);
       if (hits.length > 0) {
-        let cur: THREE.Object3D | null = hits[0].object;
-        while (
-          cur &&
-          !cur.userData.periodId &&
-          !cur.userData.locationId &&
-          !cur.userData.objectId &&
-          !cur.userData.portalDest
-        ) {
-          cur = cur.parent;
+        const cur = resolveInteractiveRoot(hits[0].object);
+        if (cur) {
+          cur.getWorldPosition(_worldPos);
+          spawnRippleAt(_worldPos.x, _worldPos.z, Number(cur.userData.hoverRadius) || 1.4, cur.userData.hoverAccent || '#38BDF8');
+          requestRender();
         }
         if (cur?.userData.portalDest) {
+          playUiTone('portal');
           onPortalActivateRef.current?.(cur.userData.portalDest);
         } else if (cur?.userData.periodId) {
+          playUiTone('tap');
           onSelectPeriodRef.current?.(cur.userData.periodId);
           onSelectLocRef.current?.(cur.userData.periodId);
         } else if (cur?.userData.objectId) {
+          playUiTone('tap');
           onSelectObjRef.current?.(cur.userData.objectId);
         }
       }
     };
+    renderer.domElement.addEventListener('pointermove', onPointerMove);
+    renderer.domElement.addEventListener('pointerleave', onPointerLeave);
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
 
+    const onContextLost = (ev: Event) => {
+      ev.preventDefault();
+      setWebglError(true);
+    };
+    const onContextRestored = () => {
+      setWebglError(false);
+      requestRender();
+    };
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((mode !== 'academy' && mode !== 'world') || !playerAvatar) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
+      if (e.key === 'h' || e.key === 'H') {
+        setDockCollapsed((c) => !c);
+        return;
+      }
+      if (e.code === 'Space' && emoteAvatar && (mode === 'academy' || mode === 'bedroom' || mode === 'world')) {
+        cameraActionsRef.current?.triggerEmote();
+        return;
+      }
+      if ((mode !== 'academy' && mode !== 'world') || !playerAvatar) return;
       const step = mode === 'world' ? 1.4 : 2.2;
       let moved = false;
       if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') { targetAvatarPos.z -= step; moved = true; }
@@ -2013,11 +2991,15 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
             if (Math.hypot(targetAvatarPos.x - blueP.x, targetAvatarPos.z - blueP.z) < 1.35) {
               targetAvatarPos.set(orangeP.x, orangeP.y, orangeP.z + 1.5);
               playerAvatar.position.set(orangeP.x, orangeP.y, orangeP.z + 1.5);
+              spawnRippleAt(orangeP.x, orangeP.z + 1.5, 1.8, '#F97316');
+              playUiTone('portal');
               setPortalNotice('Warped through Blue Portal -> Orange Portal!');
               window.setTimeout(() => setPortalNotice(null), 2600);
             } else if (Math.hypot(targetAvatarPos.x - orangeP.x, targetAvatarPos.z - orangeP.z) < 1.35) {
               targetAvatarPos.set(blueP.x, blueP.y, blueP.z + 1.5);
               playerAvatar.position.set(blueP.x, blueP.y, blueP.z + 1.5);
+              spawnRippleAt(blueP.x, blueP.z + 1.5, 1.8, '#0EA5E9');
+              playUiTone('portal');
               setPortalNotice('Warped through Orange Portal -> Blue Portal!');
               window.setTimeout(() => setPortalNotice(null), 2600);
             }
@@ -2047,16 +3029,23 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
 
     return () => {
       disposed = true;
+      cameraActionsRef.current = null;
+      setHoveredInfo(null);
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKeyDown);
+      controls.removeEventListener('start', onControlsStart);
+      renderer.domElement.removeEventListener('pointermove', onPointerMove);
+      renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       controls.dispose();
       envTex.dispose();
       scene.traverse((obj) => {
-        if ((obj as THREE.Mesh).isMesh) {
-          const m = obj as THREE.Mesh;
+        if ((obj as THREE.Mesh).isMesh || (obj as THREE.Points).isPoints) {
+          const m = obj as THREE.Mesh | THREE.Points;
           m.geometry?.dispose();
           const disposeMat = (mt: THREE.Material) => {
             const std = mt as THREE.MeshStandardMaterial;
@@ -2084,6 +3073,15 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
     avatarConfig?.outfitColor,
     avatarConfig?.skinTone,
     avatarConfig?.hairColor,
+    avatarConfig?.hairStyle,
+    avatarConfig?.outfitStyle,
+    avatarConfig?.bottomStyle,
+    avatarConfig?.bottomColor,
+    avatarConfig?.shoeStyle,
+    avatarConfig?.shoeColor,
+    avatarConfig?.accessory,
+    avatarConfig?.faceExpression,
+    avatarConfig?.pose,
     wallColor,
     floorStyle,
     lightingMode,
@@ -2103,7 +3101,6 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
     scenarioTheme,
     JSON.stringify(scenarioCharacters),
     scenarioPose,
-    cameraPreset,
   ]);
 
   // Accessible 2D Spatial Explorer fallback
@@ -2185,58 +3182,213 @@ export const ThreeWorldEngine: React.FC<ThreeWorldEngineProps> = ({
       <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
 
       {titleBadge && (
-        <div className="absolute top-3 left-3 z-10 px-3 py-1.5 rounded-lg bg-slate-900/90 text-white text-xs font-medium pointer-events-none">
+        <div className="absolute top-3 left-3 z-10 px-3 py-1.5 rounded-lg bg-slate-900/92 border border-white/15 text-white text-xs font-medium pointer-events-none shadow-sm">
           {titleBadge}
         </div>
       )}
 
-      {portalNotice && (
+      {portalNotice ? (
         <div className="absolute top-3 right-3 z-10 px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-semibold flex items-center gap-1.5 pointer-events-none shadow-lg">
           <Sparkles className="w-3.5 h-3.5" />
           <span>{portalNotice}</span>
         </div>
-      )}
+      ) : hoveredInfo ? (
+        <div className="absolute top-3 right-3 z-10 max-w-[260px] px-3 py-2 rounded-xl bg-slate-900/94 border border-sky-400/40 text-white text-xs pointer-events-none shadow-lg">
+          <div className="flex items-center gap-2 font-semibold leading-tight">
+            <span
+              className="w-2.5 h-2.5 rounded-sm shrink-0"
+              style={{ backgroundColor: hoveredInfo.accent }}
+            />
+            <span className="truncate">{hoveredInfo.title}</span>
+          </div>
+          <div className="text-[11px] text-sky-200/85 mt-0.5 truncate">{hoveredInfo.action}</div>
+        </div>
+      ) : null}
 
       <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center max-w-[94%]">
         <button
           type="button"
-          onClick={() => setDockCollapsed((c) => !c)}
-          className="px-3 py-1 rounded-t-lg bg-slate-900/90 text-white text-xs font-medium flex items-center gap-1.5 border border-b-0 border-white/15"
+          onClick={() => {
+            playUiTone('tap');
+            setDockCollapsed((c) => !c);
+          }}
+          className="px-3 py-1 rounded-t-lg bg-slate-900/92 text-white text-xs font-medium flex items-center gap-1.5 border border-b-0 border-white/15 hover:bg-slate-800 transition-colors"
         >
           {dockCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           <span>{dockCollapsed ? 'Show Camera Controls' : 'Hide Controls'}</span>
         </button>
 
         {!dockCollapsed && (
-          <div className="flex flex-wrap items-center justify-center gap-2 px-3 py-2 rounded-xl bg-slate-900/92 text-white border border-white/15 text-xs">
-            <span className="flex items-center gap-1 text-slate-300 pr-1">
-              {mode === 'classroom' ? <DoorOpen className="w-3.5 h-3.5" /> : <Compass className="w-3.5 h-3.5" />}
-              {mode === 'academy'
-                ? 'Click Any Classroom or Home Portal · WASD Walk'
-                : mode === 'classroom'
-                ? 'Inside Your Classroom · Drag to Look Around'
-                : mode === 'bedroom'
-                ? 'Click Blue/Orange Wall Portals or Furniture · Drag to Orbit'
-                : mode === 'world'
-                ? 'WASD Walk & Warp Blue/Orange Portals · Click Bedroom Core to Enter'
-                : 'Drag to Orbit · Scroll to Zoom'}
-            </span>
-            <div className="flex items-center gap-1">
-              {(['iso', 'front', 'top'] as const).map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => setCameraPreset(p)}
-                  className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap ${
-                    cameraPreset === p ? 'bg-[#1D4ED8] text-white' : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                  }`}
-                >
-                  <span className="inline-flex items-center gap-1">
-                    {p === 'iso' ? <Eye className="w-3 h-3" /> : <RotateCw className="w-3 h-3" />}
-                    {p === 'iso' ? '3D View' : p === 'front' ? 'Front' : 'Aerial'}
-                  </span>
-                </button>
-              ))}
+          <div className="flex flex-col items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900/94 text-white border border-white/15 text-xs shadow-lg">
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              <span className="flex items-center gap-1 text-slate-300 pr-1">
+                {mode === 'classroom' ? <DoorOpen className="w-3.5 h-3.5" /> : <Compass className="w-3.5 h-3.5" />}
+                {mode === 'academy'
+                  ? 'Hover & Click Any Classroom or Portal · WASD Walk'
+                  : mode === 'classroom'
+                  ? 'Inside Your Classroom · Drag to Look Around'
+                  : mode === 'bedroom'
+                  ? 'Hover & Click Portals or Furniture · Drag to Orbit'
+                  : mode === 'world'
+                  ? 'WASD Walk & Warp Blue/Orange Portals · Click Bedroom Core'
+                  : 'Drag to Orbit · Scroll to Zoom'}
+              </span>
+              <div className="flex items-center gap-1 flex-wrap justify-center">
+                {(['iso', 'front', 'top'] as const).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => {
+                      playUiTone('tap');
+                      setCameraPreset(p);
+                      cameraActionsRef.current?.setPreset(p);
+                    }}
+                    className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap transition-colors ${
+                      cameraPreset === p ? 'bg-[#1D4ED8] text-white' : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      {p === 'iso' ? <Eye className="w-3 h-3" /> : <RotateCw className="w-3 h-3" />}
+                      {p === 'iso' ? '3D View' : p === 'front' ? 'Front' : 'Aerial'}
+                    </span>
+                  </button>
+                ))}
+                {(mode === 'academy' || mode === 'bedroom' || mode === 'world' || mode === 'classroom') && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playUiTone('tap');
+                        cameraActionsRef.current?.focusTarget();
+                      }}
+                      title="Focus camera on selected room or item"
+                      className="px-2.5 py-1 rounded-md font-medium whitespace-nowrap bg-white/10 text-sky-200 hover:bg-white/20 transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-1">
+                        <Crosshair className="w-3 h-3" />
+                        Focus
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => cameraActionsRef.current?.triggerEmote()}
+                      title="Wave & Jump emote (Space)"
+                      className="px-2.5 py-1 rounded-md font-medium whitespace-nowrap bg-amber-500/20 text-amber-200 border border-amber-400/35 hover:bg-amber-500/30 transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-1">
+                        <Hand className="w-3 h-3" />
+                        Wave
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* 4D Living Atmosphere & Sensory Strip */}
+            <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1 border-t border-white/10 w-full">
+              <div className="flex items-center gap-1" role="group" aria-label="4D Time of Day">
+                {(
+                  [
+                    { id: 'dawn', label: 'Dawn', Icon: Sunrise },
+                    { id: 'day', label: 'Day', Icon: Sun },
+                    { id: 'golden', label: 'Golden', Icon: Sunset },
+                    { id: 'night', label: 'Night', Icon: Moon },
+                  ] as const
+                ).map(({ id, label, Icon }) => {
+                  const active =
+                    timeOfDay === id ||
+                    (timeOfDay === 'auto' &&
+                      ((id === 'night' && lightingMode === 'stargaze') ||
+                        (id === 'golden' && lightingMode === 'cozy-lamp') ||
+                        (id === 'day' && lightingMode !== 'stargaze' && lightingMode !== 'cozy-lamp')));
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => {
+                        playUiTone('tap');
+                        setTimeOfDay(id);
+                        const nextWeather = id === 'night' && weatherMode === 'sunbeams' ? 'fireflies' : weatherMode;
+                        if (nextWeather !== weatherMode) setWeatherMode(nextWeather);
+                        cameraActionsRef.current?.applyAtmosphere(id, nextWeather);
+                      }}
+                      className={`px-2 py-0.5 rounded-md font-medium whitespace-nowrap transition-colors inline-flex items-center gap-1 ${
+                        active ? 'bg-sky-500/30 text-sky-100 border border-sky-400/50' : 'bg-white/5 text-slate-300 hover:bg-white/15'
+                      }`}
+                    >
+                      <Icon className="w-3 h-3" />
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <span className="text-white/20" aria-hidden="true">|</span>
+
+              <div className="flex items-center gap-1" role="group" aria-label="4D Atmosphere Particles">
+                {(
+                  [
+                    { id: 'sunbeams', label: 'Sunbeams' },
+                    { id: 'rain', label: 'Rain' },
+                    { id: 'fireflies', label: 'Fireflies' },
+                    { id: 'hologram', label: 'Holo' },
+                  ] as const
+                ).map((w) => (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={() => {
+                      playUiTone('tap');
+                      setWeatherMode(w.id);
+                      cameraActionsRef.current?.applyAtmosphere(timeOfDay, w.id);
+                    }}
+                    className={`px-2 py-0.5 rounded-md font-medium whitespace-nowrap transition-colors inline-flex items-center gap-1 ${
+                      weatherMode === w.id
+                        ? 'bg-emerald-500/30 text-emerald-100 border border-emerald-400/50'
+                        : 'bg-white/5 text-slate-300 hover:bg-white/15'
+                    }`}
+                  >
+                    {w.id === 'rain' ? <CloudRain className="w-3 h-3" /> : <Sparkles className="w-3 h-3" />}
+                    {w.label}
+                  </button>
+                ))}
+              </div>
+
+              <span className="text-white/20" aria-hidden="true">|</span>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !liveMotion;
+                  playUiTone('tap');
+                  setLiveMotion(next);
+                  cameraActionsRef.current?.setLiveMotion(next);
+                }}
+                title="Toggle continuous 4D ambient motion"
+                className={`px-2 py-0.5 rounded-md font-medium whitespace-nowrap transition-colors inline-flex items-center gap-1 ${
+                  liveMotion ? 'bg-indigo-500/30 text-indigo-100 border border-indigo-400/50' : 'bg-white/5 text-slate-400 hover:bg-white/15'
+                }`}
+              >
+                <Activity className="w-3 h-3" />
+                {liveMotion ? '4D Live' : '4D Paused'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !ambientAudioOn;
+                  setAmbientAudioOn(next);
+                  if (next) playUiTone('nav');
+                }}
+                title="Toggle procedural 4D spatial soundscape"
+                className={`px-2 py-0.5 rounded-md font-medium whitespace-nowrap transition-colors inline-flex items-center gap-1 ${
+                  ambientAudioOn ? 'bg-amber-500/30 text-amber-100 border border-amber-400/50' : 'bg-white/5 text-slate-300 hover:bg-white/15'
+                }`}
+              >
+                {ambientAudioOn ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
+                {ambientAudioOn ? '4D Audio On' : '4D Audio'}
+              </button>
             </div>
           </div>
         )}

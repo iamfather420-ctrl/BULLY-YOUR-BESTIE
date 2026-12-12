@@ -712,7 +712,7 @@ export function runFullAcceptanceTestSuite(actor: string): {
     };
   });
 
-  record('ACC-59', 'acceptance', 'RBAC & Sessions', 'Migration v8 RBAC matrix, persistent auth_sessions, and scoped school_api_keys are initialized with least-privilege permissions across all 4 roles.', '4 RBAC roles, 25 permissions, active user_role_assignments, and distinct least-privilege sets for student/teacher/parent/admin.', () => {
+  record('ACC-59', 'acceptance', 'RBAC & Sessions', 'Migration v8 RBAC matrix, persistent auth_sessions, and scoped school_api_keys are initialized with least-privilege permissions across all 6 roles.', '6 RBAC roles (student, teacher, parent, school, guest, admin), 25+ permissions, active user_role_assignments, and distinct least-privilege sets.', () => {
     const rolesCount = (db.prepare('SELECT COUNT(*) as c FROM rbac_roles').get() as { c: number }).c;
     const permsCount = (db.prepare('SELECT COUNT(*) as c FROM rbac_permissions').get() as { c: number }).c;
     const studentPerms = getUserEffectivePermissions('student-maya', 'school-horizon', 'student');
@@ -720,7 +720,7 @@ export function runFullAcceptanceTestSuite(actor: string): {
     const parentPerms = getUserEffectivePermissions('parent-david', 'school-horizon', 'parent');
     const adminPerms = getUserEffectivePermissions('admin-owner', 'school-horizon', 'admin');
     const ok =
-      rolesCount === 4 &&
+      rolesCount >= 6 &&
       permsCount >= 25 &&
       studentPerms.includes('student:mira') &&
       !studentPerms.includes('rbac:manage') &&

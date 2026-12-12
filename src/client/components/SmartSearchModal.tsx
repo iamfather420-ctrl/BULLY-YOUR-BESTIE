@@ -211,9 +211,9 @@ export const SmartSearchModal: React.FC<{
   if (!open) return null;
 
   const quickSuggestions =
-    user.role === 'student'
+    user.role === 'student' || user.role === 'guest'
       ? ['Lantern', 'Library', 'Fractions', 'EAST-204', 'SMART', 'Badge', 'Affirmation']
-      : user.role === 'teacher'
+      : user.role === 'teacher' || user.role === 'school'
       ? ['Library', 'Mathematics', 'Bridge', 'Showcase', 'Attendance']
       : user.role === 'parent'
       ? ['Library', 'Schedule', 'Fractions', 'Showcase']
@@ -369,7 +369,7 @@ export const SmartSearchModal: React.FC<{
             </div>
           )}
 
-          {user.role === 'student' && query.trim().length >= 3 && onAskMira && (
+          {(user.role === 'student' || user.role === 'guest') && query.trim().length >= 3 && onAskMira && (
             <div className="pt-2 border-t border-slate-100 dark:border-blue-900/60">
               <button
                 type="button"

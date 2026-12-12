@@ -41,6 +41,7 @@ import {
   getStudentTodayAffirmationSummary,
 } from './src/server/safetyRoutes.ts';
 import { createLibraryRouter, getLibraryCuratorStatus } from './src/server/libraryRoutes.ts';
+import { registerGameAndSchoolRoutes } from './src/server/gameAndSchoolRoutes.ts';
 import {
   buildFriendRoomShowcase,
   canVisitStudentRoom,
@@ -110,7 +111,7 @@ app.use((req, res, next) => {
   const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
   const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
 
-  // 1. Validate Origin (or Referer when Origin is omitted) strictly matches request Host
+  // 1. Validate Origin (or Referer when Origin is omitted) strictly matches request Host (or configured APP_URL when reverse-proxied to localhost)
   const sourceHeader = originHeader || refererHeader;
   if (sourceHeader && hostHeader) {
     let sourceHost = '';
@@ -119,7 +120,20 @@ app.use((req, res, next) => {
     } catch {
       sourceHost = '';
     }
-    if (!sourceHost || sourceHost !== hostHeader) {
+    const allowedProxyHosts = new Set<string>([hostHeader]);
+    const isLocalProxyHost = hostHeader.startsWith('127.0.0.1') || hostHeader.startsWith('localhost');
+    if (isLocalProxyHost && process.env.APP_URL) {
+      try {
+        const appUrlHost = new URL(process.env.APP_URL).host.toLowerCase();
+        allowedProxyHosts.add(appUrlHost);
+        if (appUrlHost.startsWith('ais-dev-')) {
+          allowedProxyHosts.add(appUrlHost.replace(/^ais-dev-/, 'ais-pre-'));
+        }
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    if (!sourceHost || !allowedProxyHosts.has(sourceHost)) {
       appendTamperEvidentAudit({
         actorId: null,
         actorRole: null,
@@ -204,7 +218,8 @@ function rateLimit(maxReqs: number, windowMs: number) {
 function getUserPayload(userId: string) {
   const row = db
     .prepare(
-      `SELECT u.id, u.email, u.display_name, u.role, u.school_id, u.org_id, s.name as school_name,
+      `SELECT u.id, u.email, u.display_name, u.role, u.school_id, u.org_id,
+              COALESCE(u.is_real_account, 0) as is_real_account, s.name as school_name,
               sp.grade, sp.age_group, sp.weekly_credits, sp.accessibility_prefs_json,
               vp.real_school_name
        FROM users u
@@ -218,9 +233,10 @@ function getUserPayload(userId: string) {
         id: string;
         email: string;
         display_name: string;
-        role: 'student' | 'teacher' | 'parent' | 'admin';
+        role: 'student' | 'teacher' | 'parent' | 'school' | 'guest' | 'admin';
         school_id: string;
         org_id: string;
+        is_real_account: number;
         school_name: string;
         grade?: string;
         age_group?: string;
@@ -231,10 +247,11 @@ function getUserPayload(userId: string) {
     | undefined;
   if (!row) return null;
   const curator = getLibraryCuratorStatus(row.id, row.school_id, row.role);
+  const cleanName = row.role === 'guest' ? '' : (row.display_name || '').trim();
   return {
     id: row.id,
     email: row.email,
-    displayName: row.display_name,
+    displayName: cleanName,
     role: row.role,
     schoolId: row.school_id,
     schoolName: row.real_school_name?.trim() || row.school_name,
@@ -245,6 +262,9 @@ function getUserPayload(userId: string) {
     weeklyCredits: row.weekly_credits ?? 0,
     isLibrarian: row.id === 'librarian-claire' || curator.curatorTitle === 'School Librarian',
     librarianTitle: curator.canCurate ? curator.curatorTitle : null,
+    isAppAdmin: row.role === 'admin',
+    isGuestDemo: row.role === 'guest',
+    isRealAccount: Boolean(row.is_real_account && cleanName),
     accessibilityPrefs: row.accessibility_prefs_json ? JSON.parse(row.accessibility_prefs_json) : undefined,
   };
 }
@@ -281,7 +301,7 @@ app.post('/api/auth/login', rateLimit(30, 60_000), (req, res) => {
         id: string;
         email: string;
         password_hash: string;
-        role: 'student' | 'teacher' | 'parent' | 'admin';
+        role: 'student' | 'teacher' | 'parent' | 'school' | 'guest' | 'admin';
         school_id: string;
         org_id: string;
         is_active: number;
@@ -302,7 +322,18 @@ app.post('/api/auth/login', rateLimit(30, 60_000), (req, res) => {
     });
     return;
   }
-  if (!verifyPassword(password, user.password_hash)) {
+  const envOwnerPass = (process.env.ADMIN_OWNER_PASSWORD || '').trim();
+  const isOwnerWithEnvOverride =
+    user.id === 'admin-owner' && user.email.toLowerCase() === 'i.am.father.420@gmail.com' && envOwnerPass.length >= 8;
+  let passwordMatches = false;
+  if (isOwnerWithEnvOverride) {
+    const a = Buffer.from(password, 'utf8');
+    const b = Buffer.from(envOwnerPass, 'utf8');
+    passwordMatches = a.length === b.length && crypto.timingSafeEqual(a, b);
+  } else {
+    passwordMatches = verifyPassword(password, user.password_hash);
+  }
+  if (!passwordMatches) {
     DB_META.authFailures += 1;
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
@@ -312,12 +343,164 @@ app.post('/api/auth/login', rateLimit(30, 60_000), (req, res) => {
     { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
   );
   logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'LOGIN', resourceType: 'session', resourceId: session.jti });
-  setSessionCookie(res, session.token, session.expiresAt);
+  setSessionCookie(res, session.token, session.expiresAt, req);
   res.json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(user.id) });
 });
 
+const OWNER_EMAIL = 'i.am.father.420@gmail.com';
+
+function isAdminOwnerClaimRequired(): boolean {
+  if ((process.env.ADMIN_OWNER_PASSWORD || '').trim().length >= 8) return false;
+  const row = db
+    .prepare("SELECT COALESCE(owner_password_claimed, 0) as claimed FROM app_admin_config WHERE id = 'global'")
+    .get() as { claimed?: number } | undefined;
+  return !row?.claimed;
+}
+
+app.get('/api/auth/admin-claim-status', (_req, res) => {
+  res.json({
+    claimRequired: isAdminOwnerClaimRequired(),
+    ownerEmail: OWNER_EMAIL,
+  });
+});
+
+// One-time App Admin owner password & real-name claim (atomically locks after first claim or when ADMIN_OWNER_PASSWORD env is set)
+app.post('/api/auth/admin-claim', rateLimit(10, 60_000), (req, res) => {
+  if (!isAdminOwnerClaimRequired()) {
+    res.status(403).json({
+      error: 'App Admin account has already been set up. Please sign in with your email and password.',
+    });
+    return;
+  }
+  const { email, displayName, password } = req.body ?? {};
+  if (typeof email !== 'string' || email.trim().toLowerCase() !== OWNER_EMAIL) {
+    res.status(403).json({ error: `Only the designated App Admin (${OWNER_EMAIL}) can complete owner setup.` });
+    return;
+  }
+  const cleanName = typeof displayName === 'string' ? displayName.trim().slice(0, 80) : '';
+  if (cleanName.length < 2) {
+    res.status(400).json({ error: 'Please enter your real name (at least 2 characters).' });
+    return;
+  }
+  if (
+    typeof password !== 'string' ||
+    password.length < 10 ||
+    !/[A-Za-z]/.test(password) ||
+    !/[0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(password)
+  ) {
+    res.status(400).json({
+      error: 'Password must be at least 10 characters and include both letters and a number or symbol.',
+    });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextHash = hashPassword(password);
+  try {
+    const tx = db.transaction(() => {
+      const lock = db
+        .prepare(
+          `UPDATE app_admin_config
+           SET owner_password_claimed = 1, updated_by = ?, updated_at = ?
+           WHERE id = 'global' AND COALESCE(owner_password_claimed, 0) = 0`
+        )
+        .run(OWNER_EMAIL, nowIso);
+      if (Number(lock.changes || 0) !== 1) {
+        throw new Error('ALREADY_CLAIMED');
+      }
+      db.prepare(
+        `UPDATE users
+         SET display_name = ?, password_hash = ?, is_real_account = 1, password_reset_required = 0, password_updated_at = ?
+         WHERE id = 'admin-owner' AND lower(email) = lower(?)`
+      ).run(cleanName, nextHash, nowIso, OWNER_EMAIL);
+      revokeAllUserSessions('admin-owner', 'owner_claim_completed');
+    });
+    tx();
+  } catch (err) {
+    if (err instanceof Error && err.message === 'ALREADY_CLAIMED') {
+      res.status(403).json({ error: 'App Admin setup has already been completed. Please sign in.' });
+      return;
+    }
+    throw err;
+  }
+
+  const ownerRow = db
+    .prepare("SELECT id, email, role, school_id, org_id FROM users WHERE id = 'admin-owner'")
+    .get() as { id: string; email: string; role: 'admin'; school_id: string; org_id: string };
+  const session = issueSessionForUser(
+    { id: ownerRow.id, email: ownerRow.email, role: ownerRow.role, schoolId: ownerRow.school_id, orgId: ownerRow.org_id },
+    { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
+  );
+  appendTamperEvidentAudit({
+    actorId: ownerRow.id,
+    actorRole: 'admin',
+    schoolId: ownerRow.school_id,
+    action: 'ADMIN_OWNER_CLAIMED',
+    resourceType: 'user',
+    resourceId: ownerRow.id,
+    reason: 'First-run App Admin owner password and real profile name claimed',
+    resultSummary: 'Owner setup locked; session issued',
+  });
+  setSessionCookie(res, session.token, session.expiresAt, req);
+  res.status(201).json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(ownerRow.id) });
+});
+
+// Dedicated sandboxed Guest Demo session (never exposes a personal name or privileged portal)
+app.post('/api/auth/guest', rateLimit(40, 60_000), (req, res) => {
+  const cfgRow = db.prepare("SELECT feature_flags_json FROM app_admin_config WHERE id = 'global'").get() as
+    | { feature_flags_json?: string }
+    | undefined;
+  try {
+    const flags = cfgRow?.feature_flags_json ? JSON.parse(cfgRow.feature_flags_json) : {};
+    if (flags.guestDemoEnabled === false) {
+      res.status(403).json({ error: 'Guest Demo is currently disabled by the App Admin.' });
+      return;
+    }
+  } catch {
+    // default enabled
+  }
+  const guest = db
+    .prepare("SELECT id, email, role, school_id, org_id FROM users WHERE id = 'guest-demo' AND role = 'guest' AND is_active = 1")
+    .get() as { id: string; email: string; role: 'guest'; school_id: string; org_id: string } | undefined;
+  if (!guest) {
+    res.status(404).json({ error: 'Guest Demo account is unavailable.' });
+    return;
+  }
+  const session = issueSessionForUser(
+    { id: guest.id, email: guest.email, role: guest.role, schoolId: guest.school_id, orgId: guest.org_id },
+    { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
+  );
+  logAudit({ actorId: guest.id, actorRole: 'guest', schoolId: guest.school_id, action: 'GUEST_DEMO_LOGIN', resourceType: 'session', resourceId: session.jti });
+  setSessionCookie(res, session.token, session.expiresAt, req);
+  res.json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(guest.id) });
+});
+
+// Real authenticated users can update their display name (Guest Demo remains unnamed)
+app.patch('/api/auth/profile', requireAuth, rateLimit(30, 60_000), (req: AuthedRequest, res) => {
+  if (req.user!.role === 'guest') {
+    res.status(403).json({ error: 'Create a real account to save a personal name.' });
+    return;
+  }
+  const { displayName } = req.body ?? {};
+  const cleanName = typeof displayName === 'string' ? displayName.trim().slice(0, 80) : '';
+  if (cleanName.length < 2) {
+    res.status(400).json({ error: 'Please enter a valid name (at least 2 characters).' });
+    return;
+  }
+  db.prepare('UPDATE users SET display_name = ?, is_real_account = 1 WHERE id = ?').run(cleanName, req.user!.sub);
+  logAudit({
+    actorId: req.user!.sub,
+    actorRole: req.user!.role,
+    schoolId: req.user!.schoolId,
+    action: 'PROFILE_NAME_UPDATED',
+    resourceType: 'user',
+    resourceId: req.user!.sub,
+  });
+  res.json({ ok: true, user: getUserPayload(req.user!.sub) });
+});
+
 // Admin-issued expiring, single-use password recovery token (stored strictly as SHA-256 hash)
-app.post('/api/admin/users/:id/password-reset-token', requireAuth, requireRole('admin'), rateLimit(30, 60_000), (req: AuthedRequest, res) => {
+app.post('/api/admin/users/:id/password-reset-token', requireAuth, requireRole('admin', 'school'), rateLimit(30, 60_000), (req: AuthedRequest, res) => {
   const targetId = String(req.params.id || '').trim();
   const { reason = 'Security password recovery issued by school administrator', ttlMinutes = 30, requireResetImmediately = true } = req.body ?? {};
   if (typeof reason !== 'string' || reason.trim().length < 4) {
@@ -326,12 +509,16 @@ app.post('/api/admin/users/:id/password-reset-token', requireAuth, requireRole('
   }
 
   const targetUser = db
-    .prepare('SELECT id, email, school_id, is_active FROM users WHERE id = ? AND school_id = ?')
+    .prepare('SELECT id, email, role, school_id, is_active FROM users WHERE id = ? AND school_id = ?')
     .get(targetId, req.user!.schoolId) as
-    | { id: string; email: string; school_id: string; is_active: number }
+    | { id: string; email: string; role: string; school_id: string; is_active: number }
     | undefined;
   if (!targetUser || !targetUser.is_active) {
     res.status(404).json({ error: 'Active user account not found in your school.' });
+    return;
+  }
+  if (req.user!.role === 'school' && targetUser.role === 'admin') {
+    res.status(403).json({ error: 'School administrators cannot issue password recovery tokens for App Administrators.' });
     return;
   }
 
@@ -515,8 +702,10 @@ app.post('/api/auth/demo-login', rateLimit(40, 60_000), (req, res) => {
     'student-leo',
     'student-sam',
     'teacher-brooks',
+    'school-principal',
     'librarian-claire',
     'parent-david',
+    'guest-demo',
     'admin-owner',
   ];
   if (typeof userId !== 'string' || !allowedDemoIds.includes(userId)) {
@@ -524,7 +713,7 @@ app.post('/api/auth/demo-login', rateLimit(40, 60_000), (req, res) => {
     return;
   }
   const user = db.prepare('SELECT id, email, role, school_id, org_id FROM users WHERE id = ? AND is_active = 1').get(userId) as
-    | { id: string; email: string; role: 'student' | 'teacher' | 'parent' | 'admin'; school_id: string; org_id: string }
+    | { id: string; email: string; role: 'student' | 'teacher' | 'parent' | 'school' | 'guest' | 'admin'; school_id: string; org_id: string }
     | undefined;
   if (!user) {
     res.status(404).json({ error: 'Account not found.' });
@@ -535,7 +724,7 @@ app.post('/api/auth/demo-login', rateLimit(40, 60_000), (req, res) => {
     { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
   );
   logAudit({ actorId: user.id, actorRole: user.role, schoolId: user.school_id, action: 'PREVIEW_LOGIN', resourceType: 'session', resourceId: session.jti });
-  setSessionCookie(res, session.token, session.expiresAt);
+  setSessionCookie(res, session.token, session.expiresAt, req);
   res.json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(user.id) });
 });
 
@@ -551,17 +740,21 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
     visionStatement,
     initialAgenda,
     guardianEmail,
+    studentEmail,
     guardianConsent,
   } = req.body ?? {};
-  if (typeof email !== 'string' || typeof password !== 'string' || typeof displayName !== 'string' || password.length < 8) {
-    res.status(400).json({ error: 'Valid name, email, and password (at least 8 characters) are required.' });
+  const cleanName = typeof displayName === 'string' ? displayName.trim().slice(0, 80) : '';
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  if (cleanName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || typeof password !== 'string' || password.length < 8) {
+    res.status(400).json({ error: 'Your full name (2+ chars), valid email, and password (at least 8 characters) are required.' });
     return;
   }
   if (role === 'admin') {
-    res.status(403).json({ error: 'Administrator accounts cannot be self-registered. Contact your school tenant administrator.' });
+    res.status(403).json({ error: 'App Administrator accounts cannot be self-registered.' });
     return;
   }
-  const safeRole: 'student' | 'teacher' | 'parent' = role === 'teacher' || role === 'parent' ? role : 'student';
+  const safeRole: 'student' | 'teacher' | 'parent' | 'school' =
+    role === 'teacher' || role === 'parent' || role === 'school' ? role : 'student';
   if (safeRole === 'student' && !guardianConsent) {
     res.status(400).json({ error: 'Parent or guardian consent acknowledgment is required for student onboarding.' });
     return;
@@ -582,7 +775,7 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
     targetOrgId = policy.org_id;
   }
 
-  const existing = db.prepare('SELECT id FROM users WHERE lower(email) = lower(?)').get(email.trim());
+  const existing = db.prepare('SELECT id FROM users WHERE lower(email) = lower(?)').get(cleanEmail);
   if (existing) {
     res.status(409).json({ error: 'An account with that email already exists.' });
     return;
@@ -590,97 +783,134 @@ app.post('/api/auth/register', rateLimit(25, 60_000), (req, res) => {
   const id = `${safeRole}-${crypto.randomUUID().slice(0, 8)}`;
   const now = new Date().toISOString();
   try {
-    db.prepare(
-      `INSERT INTO users (id, org_id, school_id, email, password_hash, display_name, role, is_active, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
-    ).run(id, targetOrgId, targetSchoolId, email.trim().toLowerCase(), hashPassword(password), displayName.trim().slice(0, 80), safeRole, now);
-
-    db.prepare(
-      `INSERT OR IGNORE INTO user_role_assignments (id, user_id, school_id, org_id, role_key, granted_by, is_active, created_at)
-       VALUES (?, ?, ?, ?, ?, 'self-registration', 1, ?)`
-    ).run(`ura-${id}-${safeRole}`, id, targetSchoolId, targetOrgId, safeRole, now);
-
-    if (safeRole === 'student') {
+    const runRegisterTx = db.transaction(() => {
       db.prepare(
-        `INSERT INTO student_profiles (student_id, grade, age_group, bio, privacy_level, weekly_credits, accessibility_prefs_json, updated_at)
-         VALUES (?, ?, '9-12', '', 'private', 10, ?, ?)`
-      ).run(
-        id,
-        typeof grade === 'string' && grade.trim() ? grade.trim().slice(0, 30) : 'Grade 5',
-        JSON.stringify({ textScale: 'md', darkMode: false, highContrast: false, reducedMotion: false, graphicsQuality: 'balanced', captionsEnabled: true, ttsEnabled: false, prefer2DWorlds: false }),
-        now
-      );
-      db.prepare(
-        `INSERT INTO student_vision_profiles (student_id, real_school_name, vision_statement, target_goals_json, updated_at)
-         VALUES (?, ?, ?, '[]', ?)`
-      ).run(
-        id,
-        typeof realSchoolName === 'string' ? realSchoolName.trim().slice(0, 120) : '',
-        typeof visionStatement === 'string' ? visionStatement.trim().slice(0, 400) : '',
-        now
-      );
-      db.prepare(`INSERT INTO avatar_customization (student_id, updated_at) VALUES (?, ?)`).run(id, now);
-      db.prepare(
-        `INSERT INTO digital_bedrooms (student_id, wall_color, floor_style, lighting_mode, privacy_mode, furniture_json, collectibles_json, updated_at)
-         VALUES (?, '#F4EFE6', 'oak', 'afternoon', 'private', ?, '[]', ?)`
-      ).run(
-        id,
-        JSON.stringify([
-          { id: 'init-bed', type: 'bed', label: 'Starter Cozy Bed', x: -2.2, y: 0, z: -2.0, rotationY: 0, color: '#1D4ED8' },
-          { id: 'init-desk', type: 'desk', label: 'Study Desk', x: 2.0, y: 0, z: -2.0, rotationY: 0, color: '#B45309' },
-        ]),
-        now
-      );
+        `INSERT INTO users (id, org_id, school_id, email, password_hash, display_name, role, is_active, is_real_account, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)`
+      ).run(id, targetOrgId, targetSchoolId, cleanEmail, hashPassword(password), cleanName, safeRole, now);
 
-      // Save student's own entered initial daily agenda right on sign-up (scoped to targetSchoolId)
-      if (Array.isArray(initialAgenda) && initialAgenda.length > 0) {
-        const insertPeriod = db.prepare(
-          `INSERT INTO timetables (id, student_id, school_id, schedule_type, day_key, period_num, start_time, end_time, classroom_id, title, academy_location, custom_teacher, subject_tag, is_break, is_extracurricular)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
-        );
-        initialAgenda.slice(0, 12).forEach((row: any, idx: number) => {
-          if (!row?.title || !row?.academyLocation) return;
-          insertPeriod.run(
-            `tt-${crypto.randomUUID().slice(0, 8)}`,
-            id,
-            targetSchoolId,
-            ['weekday', 'ab_day', 'rotating', 'block', 'alternating_week'].includes(row.scheduleType) ? row.scheduleType : 'weekday',
-            String(row.dayKey || 'Mon-Fri').slice(0, 30),
-            Number(row.periodNum) || idx + 1,
-            String(row.startTime || '08:30').slice(0, 10),
-            String(row.endTime || '09:20').slice(0, 10),
-            String(row.title).trim().slice(0, 80),
-            String(row.academyLocation).trim().slice(0, 80),
-            row.teacherName ? String(row.teacherName).trim().slice(0, 60) : null,
-            row.subjectTag ? String(row.subjectTag).trim().slice(0, 40) : String(row.title).trim().slice(0, 40),
-            row.isBreak ? 1 : 0,
-            row.isExtracurricular ? 1 : 0
-          );
-        });
+      db.prepare(
+        `INSERT OR IGNORE INTO user_role_assignments (id, user_id, school_id, org_id, role_key, granted_by, is_active, created_at)
+         VALUES (?, ?, ?, ?, ?, 'self-registration', 1, ?)`
+      ).run(`ura-${id}-${safeRole}`, id, targetSchoolId, targetOrgId, safeRole, now);
+
+      if (safeRole === 'school') {
+        db.prepare(
+          `INSERT OR IGNORE INTO library_curators (user_id, school_id, title, can_curate_library, created_at)
+           VALUES (?, ?, 'School Administrator', 1, ?)`
+        ).run(id, targetSchoolId, now);
       }
 
-      // Strictly enforce same-school guardian linkage during registration
-      if (typeof guardianEmail === 'string' && guardianEmail.trim()) {
-        const gUser = db
-          .prepare("SELECT id FROM users WHERE lower(email) = lower(?) AND role = 'parent' AND school_id = ? AND is_active = 1")
-          .get(guardianEmail.trim(), targetSchoolId) as { id: string } | undefined;
-        if (gUser) {
+      if (safeRole === 'parent' && typeof studentEmail === 'string' && studentEmail.trim()) {
+        const childUser = db
+          .prepare("SELECT id FROM users WHERE lower(email) = lower(?) AND role = 'student' AND school_id = ? AND is_active = 1")
+          .get(studentEmail.trim(), targetSchoolId) as { id: string } | undefined;
+        if (childUser) {
           db.prepare(
-            `INSERT INTO guardian_relationships (id, guardian_id, student_id, relationship_type, consent_verified, created_at) VALUES (?, ?, ?, 'Guardian', 1, ?)`
-          ).run(`gr-${crypto.randomUUID().slice(0, 8)}`, gUser.id, id, now);
+            `INSERT INTO guardian_relationships (id, guardian_id, student_id, relationship_type, consent_verified, messaging_allowed, schedule_visible, grades_visible, created_at)
+             VALUES (?, ?, ?, 'Parent / Guardian', 1, 1, 1, 1, ?)`
+          ).run(`gr-${crypto.randomUUID().slice(0, 8)}`, id, childUser.id, now);
         }
       }
-      db.prepare(
-        `INSERT OR IGNORE INTO attendance_streaks (student_id, current_streak, longest_streak, total_checkins, total_xp, level, streak_badge)
-         VALUES (?, 0, 0, 0, 0, 1, 'Rising Bulldog')`
-      ).run(id);
-    }
+
+      if (safeRole === 'student') {
+        db.prepare(
+          `INSERT INTO student_profiles (student_id, grade, age_group, bio, privacy_level, weekly_credits, accessibility_prefs_json, updated_at)
+           VALUES (?, ?, '9-12', '', 'private', 40, ?, ?)`
+        ).run(
+          id,
+          typeof grade === 'string' && grade.trim() ? grade.trim().slice(0, 30) : 'Grade 6',
+          JSON.stringify({ textScale: 'md', darkMode: true, highContrast: false, reducedMotion: false, graphicsQuality: 'balanced', captionsEnabled: true, ttsEnabled: false, prefer2DWorlds: false }),
+          now
+        );
+        db.prepare(
+          `INSERT INTO student_vision_profiles (student_id, real_school_name, vision_statement, target_goals_json, updated_at)
+           VALUES (?, ?, ?, '[]', ?)`
+        ).run(
+          id,
+          typeof realSchoolName === 'string' ? realSchoolName.trim().slice(0, 120) : '',
+          typeof visionStatement === 'string' ? visionStatement.trim().slice(0, 400) : '',
+          now
+        );
+        db.prepare(
+          `INSERT INTO avatar_customization (student_id, skin_tone, hair_style, hair_color, face_expression, outfit_style, outfit_color, bottom_style, bottom_color, shoe_style, shoe_color, accessory, pose, updated_at)
+           VALUES (?, '#C98F6B', 'waves', '#231A16', 'confident', 'varsity', '#6366F1', 'joggers', '#1E293B', 'hightops', '#F8FAFC', 'headphones', 'idle', ?)`
+        ).run(id, now);
+        db.prepare(
+          `INSERT OR IGNORE INTO avatar_saved_outfits (id, student_id, slot_name, skin_tone, hair_style, hair_color, face_expression, outfit_style, outfit_color, bottom_style, bottom_color, shoe_style, shoe_color, accessory, pose, is_active, updated_at)
+           VALUES (?, ?, 'Campus Ready', '#C98F6B', 'waves', '#231A16', 'confident', 'varsity', '#6366F1', 'joggers', '#1E293B', 'hightops', '#F8FAFC', 'headphones', 'idle', 1, ?)`
+        ).run(`outfit-${id}-1`, id, now);
+        db.prepare(
+          `INSERT INTO digital_bedrooms (student_id, wall_color, floor_style, lighting_mode, privacy_mode, furniture_json, collectibles_json, updated_at)
+           VALUES (?, '#1E1B4B', 'oak', 'cozy-lamp', 'private', ?, '[]', ?)`
+        ).run(
+          id,
+          JSON.stringify([
+            { id: 'init-bed', type: 'bed', label: 'Modern Loft Bed', x: -3.0, y: 0, z: -2.2, rotationY: 0, color: '#6366F1' },
+            { id: 'init-desk', type: 'desk', label: 'Study & Creative Desk', x: 2.6, y: 0, z: -2.2, rotationY: 0, color: '#8B5CF6' },
+            { id: 'init-shelf', type: 'bookshelf', label: 'Reading Bookshelf', x: -3.2, y: 0, z: 1.4, rotationY: 1.57, color: '#4338CA' },
+          ]),
+          now
+        );
+        db.prepare(
+          `INSERT OR IGNORE INTO student_missions (id, student_id, title, description, category, target_section, xp_reward, credit_reward, status)
+           VALUES
+             (?, ?, 'Style Your 3D Avatar', 'Visit the 3D Avatar Studio and save your personal look.', 'creative', 'avatar-studio', 25, 15, 'active'),
+             (?, ?, 'Complete a Story Chapter', 'Play an interactive decision chapter in Story & Missions.', 'story', 'story-missions', 30, 18, 'active')`
+        ).run(`mis-${id}-1`, id, `mis-${id}-2`, id);
+
+        // Save student's own entered initial daily agenda right on sign-up (scoped to targetSchoolId)
+        if (Array.isArray(initialAgenda) && initialAgenda.length > 0) {
+          const insertPeriod = db.prepare(
+            `INSERT INTO timetables (id, student_id, school_id, schedule_type, day_key, period_num, start_time, end_time, classroom_id, title, academy_location, custom_teacher, subject_tag, is_break, is_extracurricular)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
+          );
+          initialAgenda.slice(0, 12).forEach((row: any, idx: number) => {
+            if (!row?.title || !row?.academyLocation) return;
+            insertPeriod.run(
+              `tt-${crypto.randomUUID().slice(0, 8)}`,
+              id,
+              targetSchoolId,
+              ['weekday', 'ab_day', 'rotating', 'block', 'alternating_week'].includes(row.scheduleType) ? row.scheduleType : 'weekday',
+              String(row.dayKey || 'Mon-Fri').slice(0, 30),
+              Number(row.periodNum) || idx + 1,
+              String(row.startTime || '08:30').slice(0, 10),
+              String(row.endTime || '09:20').slice(0, 10),
+              String(row.title).trim().slice(0, 80),
+              String(row.academyLocation).trim().slice(0, 80),
+              row.teacherName ? String(row.teacherName).trim().slice(0, 60) : null,
+              row.subjectTag ? String(row.subjectTag).trim().slice(0, 40) : String(row.title).trim().slice(0, 40),
+              row.isBreak ? 1 : 0,
+              row.isExtracurricular ? 1 : 0
+            );
+          });
+        }
+
+        // Strictly enforce same-school guardian linkage during registration
+        if (typeof guardianEmail === 'string' && guardianEmail.trim()) {
+          const gUser = db
+            .prepare("SELECT id FROM users WHERE lower(email) = lower(?) AND role = 'parent' AND school_id = ? AND is_active = 1")
+            .get(guardianEmail.trim(), targetSchoolId) as { id: string } | undefined;
+          if (gUser) {
+            db.prepare(
+              `INSERT INTO guardian_relationships (id, guardian_id, student_id, relationship_type, consent_verified, created_at) VALUES (?, ?, ?, 'Guardian', 1, ?)`
+            ).run(`gr-${crypto.randomUUID().slice(0, 8)}`, gUser.id, id, now);
+          }
+        }
+        db.prepare(
+          `INSERT OR IGNORE INTO attendance_streaks (student_id, current_streak, longest_streak, total_checkins, total_xp, level, streak_badge)
+           VALUES (?, 0, 0, 0, 0, 1, 'Rising Bulldog')`
+        ).run(id);
+      }
+    });
+    runRegisterTx();
+
     const session = issueSessionForUser(
-      { id, email: email.trim().toLowerCase(), role: safeRole, schoolId: targetSchoolId, orgId: targetOrgId },
+      { id, email: cleanEmail, role: safeRole, schoolId: targetSchoolId, orgId: targetOrgId },
       { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
     );
     logAudit({ actorId: id, actorRole: safeRole, schoolId: targetSchoolId, action: 'REGISTER', resourceType: 'user', resourceId: id });
-    setSessionCookie(res, session.token, session.expiresAt);
+    setSessionCookie(res, session.token, session.expiresAt, req);
     res.status(201).json({ token: session.token, jti: session.jti, expiresAt: session.expiresAt, user: getUserPayload(id) });
   } catch {
     DB_META.queryErrors += 1;
@@ -695,6 +925,55 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
   res.json({ user: payload });
+});
+
+app.post('/api/auth/change-password', requireAuth, rateLimit(12, 60_000), (req: AuthedRequest, res) => {
+  if (req.user!.role === 'guest') {
+    res.status(403).json({ error: 'Guest demo accounts cannot change passwords. Create a personal account to set your own password.' });
+    return;
+  }
+  const { currentPassword, newPassword } = req.body ?? {};
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || !currentPassword) {
+    res.status(400).json({ error: 'Current password and new password are required.' });
+    return;
+  }
+  if (newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/[0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(newPassword)) {
+    res.status(400).json({ error: 'New password must be at least 8 characters and include both letters and a number or symbol.' });
+    return;
+  }
+  const userRow = db
+    .prepare('SELECT id, email, role, school_id, org_id, password_hash, is_active FROM users WHERE id = ?')
+    .get(req.user!.sub) as
+    | { id: string; email: string; role: 'student' | 'teacher' | 'parent' | 'school' | 'guest' | 'admin'; school_id: string; org_id: string; password_hash: string; is_active: number }
+    | undefined;
+  if (!userRow || !userRow.is_active) {
+    res.status(404).json({ error: 'Active account not found.' });
+    return;
+  }
+  if (!verifyPassword(currentPassword, userRow.password_hash)) {
+    DB_META.authFailures += 1;
+    res.status(403).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+  const nextHash = hashPassword(newPassword);
+  db.prepare('UPDATE users SET password_hash = ?, password_reset_required = 0 WHERE id = ?').run(nextHash, userRow.id);
+  const revokedSessions = revokeAllUserSessions(userRow.id, 'password_changed');
+  const freshSession = issueSessionForUser(
+    { id: userRow.id, email: userRow.email, role: userRow.role, schoolId: userRow.school_id, orgId: userRow.org_id },
+    { userAgent: req.headers['user-agent'] || null, ipAddress: req.ip || null }
+  );
+  setSessionCookie(res, freshSession.token, freshSession.expiresAt, req);
+  appendTamperEvidentAudit({
+    actorId: userRow.id,
+    actorRole: userRow.role,
+    schoolId: userRow.school_id,
+    action: 'PASSWORD_CHANGED',
+    resourceType: 'user',
+    resourceId: userRow.id,
+    reason: 'User updated password from Account Settings',
+    resultSummary: `Password rotated; ${revokedSessions} prior session(s) revoked`,
+  });
+  res.json({ ok: true, token: freshSession.token, expiresAt: freshSession.expiresAt, revokedSessions });
 });
 
 function computeStreakBadge(streak: number, totalCheckins: number): string {
@@ -985,9 +1264,15 @@ app.get('/api/student/dashboard', requireAuth, requireRole('student'), (req: Aut
           skinTone: avatar.skin_tone,
           hairStyle: avatar.hair_style,
           hairColor: avatar.hair_color,
+          faceExpression: avatar.face_expression || 'friendly',
           outfitStyle: avatar.outfit_style,
           outfitColor: avatar.outfit_color,
+          bottomStyle: avatar.bottom_style || 'jeans',
+          bottomColor: avatar.bottom_color || '#1E293B',
+          shoeStyle: avatar.shoe_style || 'sneakers',
+          shoeColor: avatar.shoe_color || '#F8FAFC',
           accessory: avatar.accessory,
+          pose: avatar.pose || 'idle',
           miraName: avatar.mira_name,
           miraStyle: avatar.mira_style,
           miraOutfit: avatar.mira_outfit,
@@ -1092,38 +1377,128 @@ app.post('/api/student/timetable', requireAuth, requireRole('student'), (req: Au
 
 app.put('/api/student/timetable/:id', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
   const sid = req.user!.sub;
-  const existing = db.prepare('SELECT id FROM timetables WHERE id = ? AND student_id = ?').get(req.params.id, sid);
+  const existing = db
+    .prepare('SELECT * FROM timetables WHERE id = ? AND student_id = ?')
+    .get(req.params.id, sid) as
+    | {
+        id: string;
+        schedule_type: string;
+        day_key: string;
+        period_num: number;
+        start_time: string;
+        end_time: string;
+        title: string;
+        academy_location: string;
+        custom_teacher: string | null;
+        subject_tag: string | null;
+        is_break: number;
+        is_extracurricular: number;
+      }
+    | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Agenda entry not found.' });
     return;
   }
   const { scheduleType, dayKey, periodNum, startTime, endTime, title, academyLocation, teacherName, subjectTag, isBreak, isExtracurricular } = req.body ?? {};
-  const validType = ['weekday', 'ab_day', 'rotating', 'block', 'alternating_week'].includes(scheduleType) ? scheduleType : 'weekday';
+  const nextTitle = title !== undefined ? String(title).trim() : existing.title;
+  const nextLocation = academyLocation !== undefined ? String(academyLocation).trim() : existing.academy_location;
+  if (!nextTitle || nextTitle.length > 80 || !nextLocation || nextLocation.length > 80) {
+    res.status(400).json({ error: 'Class name and exact classroom/location must each be between 1 and 80 characters.' });
+    return;
+  }
+  const candidateType = scheduleType !== undefined ? String(scheduleType) : existing.schedule_type;
+  const validType = ['weekday', 'ab_day', 'rotating', 'block', 'alternating_week'].includes(candidateType)
+    ? candidateType
+    : 'weekday';
+  const nextPeriod = periodNum !== undefined ? Math.max(1, Math.min(20, Math.floor(Number(periodNum) || existing.period_num))) : existing.period_num;
+  const nextDayKey = dayKey !== undefined ? String(dayKey).trim().slice(0, 30) || existing.day_key : existing.day_key;
+  const nextStart = startTime !== undefined ? String(startTime).trim().slice(0, 10) || existing.start_time : existing.start_time;
+  const nextEnd = endTime !== undefined ? String(endTime).trim().slice(0, 10) || existing.end_time : existing.end_time;
+  const nextTeacher =
+    teacherName !== undefined ? (String(teacherName).trim() ? String(teacherName).trim().slice(0, 60) : null) : existing.custom_teacher;
+  const nextSubject =
+    subjectTag !== undefined
+      ? String(subjectTag).trim().slice(0, 40) || nextTitle.slice(0, 40)
+      : title !== undefined
+      ? nextTitle.slice(0, 40)
+      : existing.subject_tag || nextTitle.slice(0, 40);
+  const nextIsBreak = isBreak !== undefined ? (isBreak ? 1 : 0) : existing.is_break;
+  const nextIsExtra = isExtracurricular !== undefined ? (isExtracurricular ? 1 : 0) : existing.is_extracurricular;
+
   db.prepare(
     `UPDATE timetables
      SET schedule_type = ?, day_key = ?, period_num = ?, start_time = ?, end_time = ?, title = ?, academy_location = ?, custom_teacher = ?, subject_tag = ?, is_break = ?, is_extracurricular = ?
      WHERE id = ? AND student_id = ?`
   ).run(
     validType,
-    String(dayKey || 'Mon-Fri').trim().slice(0, 30),
-    Number(periodNum) || 1,
-    String(startTime || '08:30').trim().slice(0, 10),
-    String(endTime || '09:20').trim().slice(0, 10),
-    String(title || 'Class').trim().slice(0, 80),
-    String(academyLocation || 'Room 101').trim().slice(0, 80),
-    teacherName ? String(teacherName).trim().slice(0, 60) : null,
-    subjectTag ? String(subjectTag).trim().slice(0, 40) : String(title || 'General').trim().slice(0, 40),
-    isBreak ? 1 : 0,
-    isExtracurricular ? 1 : 0,
+    nextDayKey,
+    nextPeriod,
+    nextStart,
+    nextEnd,
+    nextTitle.slice(0, 80),
+    nextLocation.slice(0, 80),
+    nextTeacher,
+    nextSubject,
+    nextIsBreak,
+    nextIsExtra,
     req.params.id,
     sid
   );
+  logAudit({ actorId: sid, actorRole: 'student', schoolId: req.user!.schoolId, action: 'TIMETABLE_ENTRY_UPDATED', resourceType: 'timetable', resourceId: req.params.id });
   res.json({ ok: true });
 });
 
 app.delete('/api/student/timetable/:id', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
   db.prepare('DELETE FROM timetables WHERE id = ? AND student_id = ?').run(req.params.id, req.user!.sub);
   res.json({ ok: true });
+});
+
+// --- CUSTOM REAL SCHOOL NAME & GRADE PROFILE (PRESERVES TENANT ISOLATION & VISION DATA) ---
+app.patch('/api/student/school-profile', requireAuth, requireRole('student'), rateLimit(30, 60_000), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const { realSchoolName, grade } = req.body ?? {};
+  if (typeof realSchoolName !== 'string') {
+    res.status(400).json({ error: 'Please enter the name of the school you attend.' });
+    return;
+  }
+  const cleanSchoolName = realSchoolName.trim();
+  if (cleanSchoolName.length < 2 || cleanSchoolName.length > 120) {
+    res.status(400).json({ error: 'School name must be between 2 and 120 characters.' });
+    return;
+  }
+  const cleanGrade = typeof grade === 'string' && grade.trim() ? grade.trim().slice(0, 30) : null;
+  const now = new Date().toISOString();
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO student_vision_profiles (student_id, real_school_name, vision_statement, target_goals_json, updated_at)
+       VALUES (?, ?, '', '[]', ?)
+       ON CONFLICT(student_id) DO UPDATE SET
+         real_school_name = excluded.real_school_name,
+         updated_at = excluded.updated_at`
+    ).run(sid, cleanSchoolName, now);
+
+    if (cleanGrade) {
+      db.prepare('UPDATE student_profiles SET grade = ? WHERE student_id = ?').run(cleanGrade, sid);
+    }
+  });
+  tx();
+
+  logAudit({
+    actorId: sid,
+    actorRole: 'student',
+    schoolId: req.user!.schoolId,
+    action: 'STUDENT_SCHOOL_PROFILE_UPDATED',
+    resourceType: 'student_vision_profile',
+    resourceId: sid,
+  });
+
+  res.json({
+    ok: true,
+    realSchoolName: cleanSchoolName,
+    grade: cleanGrade,
+    user: getUserPayload(sid),
+  });
 });
 
 // --- "NO MORE LIVING IN LOOPS" VISION & GOAL ALIGNMENT ---
@@ -1171,7 +1546,7 @@ app.put('/api/student/vision', requireAuth, requireRole('student'), (req: Authed
        target_goals_json = excluded.target_goals_json,
        updated_at = excluded.updated_at`
   ).run(sid, String(realSchoolName).trim().slice(0, 120), String(visionStatement).trim().slice(0, 400), JSON.stringify(cleanGoals), now);
-  res.json({ ok: true, updatedAt: now });
+  res.json({ ok: true, updatedAt: now, user: getUserPayload(sid) });
 });
 
 app.post('/api/student/loops', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
@@ -1227,6 +1602,23 @@ app.get('/api/student/attendance', requireAuth, requireRole('student'), (req: Au
 });
 
 app.post('/api/student/attendance/checkin', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  // Students are NOT allowed to self-claim attendance XP rewards manually.
+  // Attendance verification & XP are awarded automatically when the teacher's registered classroom device
+  // detects the student in proximity during their scheduled class period.
+  logAudit({
+    actorId: req.user!.sub,
+    actorRole: req.user!.role,
+    schoolId: req.user!.schoolId,
+    action: 'STUDENT_SELF_CLAIM_ATTENDANCE_BLOCKED',
+    resourceType: 'attendance_log',
+    resourceId: req.user!.sub,
+  });
+  res.status(403).json({
+    error:
+      'Manual attendance XP self-claim is disabled. Attendance and XP rewards are awarded automatically when you are in your scheduled classroom and your teacher’s registered classroom device detects you in proximity.',
+    code: 'AUTO_TEACHER_DEVICE_PROXIMITY_REQUIRED',
+  });
+  return;
   const sid = req.user!.sub;
   const schoolId = req.user!.schoolId;
   const { timetableEntryId, moodNote, status = 'on_time' } = req.body ?? {};
@@ -1733,7 +2125,7 @@ function buildStudentCampusMapState(
   };
 }
 
-app.get('/api/academy/map', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+app.get('/api/academy/map', requireAuth, (req: AuthedRequest, res) => {
   const fromId = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : undefined;
   const toId = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim() : undefined;
   if ((fromId && !isSafeCampusNodeId(fromId)) || (toId && !isSafeCampusNodeId(toId))) {
@@ -1756,7 +2148,7 @@ app.get('/api/academy/map', requireAuth, requireRole('student'), (req: AuthedReq
   res.json(payload);
 });
 
-app.get('/api/academy/route', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+app.get('/api/academy/route', requireAuth, (req: AuthedRequest, res) => {
   const fromId = typeof req.query.from === 'string' ? req.query.from.trim() : '';
   const toId = typeof req.query.to === 'string' ? req.query.to.trim() : '';
   if (!fromId || !toId) {
@@ -1796,7 +2188,7 @@ app.put('/api/student/accessibility', requireAuth, (req: AuthedRequest, res) => 
     return;
   }
   const now = new Date().toISOString();
-  if (req.user!.role === 'student') {
+  if (req.user!.role === 'student' || req.user!.role === 'guest') {
     db.prepare('UPDATE student_profiles SET accessibility_prefs_json = ?, updated_at = ? WHERE student_id = ?').run(
       JSON.stringify(prefs),
       now,
@@ -1938,15 +2330,22 @@ app.get('/api/mira/state', requireAuth, requireTenantContext(), requirePrivateSt
 
 app.post('/api/mira/chat', requireAuth, rateLimit(30, 60_000), requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:mira'), async (req: AuthedRequest, res) => {
   const sid = req.user!.sub;
-  const { message, subject = 'General', conversationId, mode = 'tutor' } = req.body ?? {};
+  const { message, subject = 'General', conversationId, mode = 'tutor', experienceConfig } = req.body ?? {};
   if (typeof message !== 'string' || !message.trim()) {
     res.status(400).json({ error: 'Please type a question or message for Mira Reflecta.' });
     return;
   }
 
   const profile = db
-    .prepare(`SELECT u.display_name, sp.grade FROM users u JOIN student_profiles sp ON sp.student_id = u.id WHERE u.id = ?`)
-    .get(sid) as { display_name: string; grade: string };
+    .prepare(
+      `SELECT u.display_name, sp.grade, COALESCE(NULLIF(TRIM(vp.real_school_name), ''), s.name) as school_name
+       FROM users u
+       JOIN student_profiles sp ON sp.student_id = u.id
+       JOIN schools s ON s.id = u.school_id
+       LEFT JOIN student_vision_profiles vp ON vp.student_id = u.id
+       WHERE u.id = ?`
+    )
+    .get(sid) as { display_name: string; grade: string; school_name: string };
   const avatar = db.prepare('SELECT mira_name, mira_tone, mira_style FROM avatar_customization WHERE student_id = ?').get(sid) as
     | { mira_name: string; mira_tone: string; mira_style: string }
     | undefined;
@@ -1970,19 +2369,28 @@ app.post('/api/mira/chat', requireAuth, rateLimit(30, 60_000), requireTenantCont
   let convRow = conversationId
     ? (db.prepare('SELECT * FROM mira_conversations WHERE id = ? AND student_id = ?').get(conversationId, sid) as any)
     : null;
-  const history: Array<{ role: 'user' | 'mira'; content: string; timestamp: string; safetyGuidance?: boolean }> = convRow
-    ? JSON.parse(convRow.messages_json || '[]')
-    : [];
+  const history: Array<{
+    role: 'user' | 'mira';
+    content: string;
+    timestamp: string;
+    safetyGuidance?: boolean;
+    mood?: string;
+    sceneAtmosphere?: string;
+    interactiveChoices?: string[];
+    immersionLevel?: string;
+  }> = convRow ? JSON.parse(convRow.messages_json || '[]') : [];
 
   const result = await generateMiraReply({
     schoolId: req.user!.schoolId,
     context: {
       studentName: profile?.display_name ?? 'Student',
       grade: profile?.grade ?? 'Grade 5',
+      schoolName: profile?.school_name || undefined,
       miraName: avatar?.mira_name ?? 'Mira Reflecta',
       miraTone: avatar?.mira_tone ?? 'encouraging',
       miraStyle: avatar?.mira_style ?? 'warm-mentor',
       subject: String(subject),
+      experienceConfig: experienceConfig && typeof experienceConfig === 'object' ? experienceConfig : undefined,
       learningPrefs: prefs.map((p) => ({
         subject: p.subject,
         preferredFormat: p.preferred_format,
@@ -2042,7 +2450,16 @@ app.post('/api/mira/chat', requireAuth, rateLimit(30, 60_000), requireTenantCont
   const nextHistory = [
     ...history,
     { role: 'user' as const, content: message.trim().slice(0, 1200), timestamp: now },
-    { role: 'mira' as const, content: result.reply!, timestamp: now, safetyGuidance: result.safetyGuidance },
+    {
+      role: 'mira' as const,
+      content: result.reply!,
+      timestamp: now,
+      safetyGuidance: result.safetyGuidance,
+      mood: result.mood,
+      sceneAtmosphere: result.sceneAtmosphere,
+      interactiveChoices: result.interactiveChoices,
+      immersionLevel: result.immersionLevel,
+    },
   ];
 
   const cid = convRow?.id ?? `mconv-${crypto.randomUUID().slice(0, 8)}`;
@@ -2063,21 +2480,37 @@ app.post('/api/mira/chat', requireAuth, rateLimit(30, 60_000), requireTenantCont
   res.json({
     conversationId: cid,
     reply: result.reply,
+    mood: result.mood,
+    sceneAtmosphere: result.sceneAtmosphere ?? null,
+    interactiveChoices: result.interactiveChoices ?? [],
+    immersionLevel: result.immersionLevel ?? 'immersive',
     safetyGuidance: result.safetyGuidance,
     escalationResources: result.escalationResources ?? null,
     outputFiltered: Boolean(result.outputFiltered),
+    teachingFirstGuided: Boolean(result.teachingFirstGuided),
     latencyMs: result.latencyMs,
     messages: nextHistory,
   });
 });
 
-app.put('/api/mira/preferences', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+app.delete('/api/mira/conversations/:id', requireAuth, requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:mira'), (req: AuthedRequest, res) => {
+  db.prepare('DELETE FROM mira_conversations WHERE id = ? AND student_id = ?').run(req.params.id, req.user!.sub);
+  res.json({ ok: true });
+});
+
+app.put('/api/mira/preferences', requireAuth, requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:mira'), (req: AuthedRequest, res) => {
   const sid = req.user!.sub;
   const { subject, preferredFormat, readingLevel, pacing, ttsEnabled, sttEnabled, language } = req.body ?? {};
   if (typeof subject !== 'string' || !subject.trim()) {
     res.status(400).json({ error: 'Subject is required.' });
     return;
   }
+  const allowedFormats = ['visual', 'audio', 'step-by-step', 'interactive-examples', 'story-based'];
+  const allowedLevels = ['simplified', 'standard', 'enriched'];
+  const allowedPacing = ['gentle', 'steady', 'brisk'];
+  const safeFormat = allowedFormats.includes(String(preferredFormat)) ? String(preferredFormat) : 'visual';
+  const safeLevel = allowedLevels.includes(String(readingLevel)) ? String(readingLevel) : 'standard';
+  const safePacing = allowedPacing.includes(String(pacing)) ? String(pacing) : 'steady';
   const id = `lp-${crypto.randomUUID().slice(0, 8)}`;
   db.prepare(
     `INSERT INTO learning_preferences (id, student_id, subject, preferred_format, reading_level, pacing, tts_enabled, stt_enabled, language)
@@ -2093,29 +2526,31 @@ app.put('/api/mira/preferences', requireAuth, requireRole('student'), (req: Auth
     id,
     sid,
     subject.trim().slice(0, 40),
-    String(preferredFormat ?? 'visual'),
-    String(readingLevel ?? 'standard'),
-    String(pacing ?? 'steady'),
+    safeFormat,
+    safeLevel,
+    safePacing,
     ttsEnabled ? 1 : 0,
     sttEnabled ? 1 : 0,
-    String(language ?? 'English')
+    String(language ?? 'English').trim().slice(0, 32) || 'English'
   );
   res.json({ ok: true });
 });
 
-app.post('/api/mira/memory', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+app.post('/api/mira/memory', requireAuth, requireTenantContext(), requirePrivateStudentDataAccess(), requirePermission('student:mira'), (req: AuthedRequest, res) => {
   const sid = req.user!.sub;
   const { category, summary, helpfulMethod, consentGranted = true } = req.body ?? {};
   if (typeof summary !== 'string' || !summary.trim()) {
     res.status(400).json({ error: 'Memory summary is required.' });
     return;
   }
+  const allowedCategories = ['helpful_method', 'preference', 'goal', 'strength'];
+  const safeCategory = allowedCategories.includes(String(category)) ? String(category) : 'helpful_method';
   const id = `mem-${crypto.randomUUID().slice(0, 8)}`;
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO authorized_learning_memory (id, student_id, category, summary, helpful_method, consent_granted, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, sid, String(category ?? 'helpful_method'), summary.trim().slice(0, 400), String(helpfulMethod ?? '').slice(0, 200), consentGranted ? 1 : 0, now, now);
+  ).run(id, sid, safeCategory, summary.trim().slice(0, 400), String(helpfulMethod ?? '').trim().slice(0, 200), consentGranted ? 1 : 0, now, now);
   res.status(201).json({ ok: true, id });
 });
 
@@ -2248,9 +2683,29 @@ app.get('/api/bedroom/:ownerId?', requireAuth, requireRole('student'), (req: Aut
     return;
   }
 
-  const row = db
+  let row = db
     .prepare(`SELECT b.*, u.display_name FROM digital_bedrooms b JOIN users u ON u.id = b.student_id WHERE b.student_id = ?`)
     .get(targetId) as any;
+
+  // Auto-provision a starter Digital Bedroom for any student who does not have one yet
+  if (!row && targetId === viewerId) {
+    const now = new Date().toISOString();
+    const starterFurniture = [
+      { id: 'starter-bed', type: 'bed', label: 'Cozy Loft Bed', x: -2.2, y: 0, z: -2.0, rotationY: 0, color: '#1D4ED8' },
+      { id: 'starter-desk', type: 'desk', label: 'Study Desk & Lamp', x: 2.1, y: 0, z: -2.0, rotationY: 0, color: '#B45309' },
+      { id: 'starter-shelf', type: 'bookshelf', label: 'Story Bookshelf', x: -3.0, y: 0, z: 1.5, rotationY: Math.PI / 2, color: '#92400E' },
+      { id: 'starter-trophy', type: 'trophy_shelf', label: 'Achievement Shelf', x: 0, y: 0, z: -3.1, rotationY: 0, color: '#D97706' },
+      { id: 'starter-plant', type: 'plant', label: 'Sunlit Indoor Plant', x: 2.8, y: 0, z: 1.8, rotationY: 0, color: '#15803D' },
+    ];
+    db.prepare(
+      `INSERT OR IGNORE INTO digital_bedrooms (student_id, wall_color, floor_style, lighting_mode, privacy_mode, furniture_json, collectibles_json, updated_at)
+       VALUES (?, '#F4EFE6', 'oak', 'afternoon', 'approved_friends', ?, ?, ?)`
+    ).run(targetId, JSON.stringify(starterFurniture), JSON.stringify(['Welcome Compass', 'Kindness Star']), now);
+    row = db
+      .prepare(`SELECT b.*, u.display_name FROM digital_bedrooms b JOIN users u ON u.id = b.student_id WHERE b.student_id = ?`)
+      .get(targetId) as any;
+  }
+
   if (!row) {
     res.status(404).json({ error: 'Digital bedroom not found.' });
     return;
@@ -2276,26 +2731,60 @@ app.put('/api/bedroom', requireAuth, requireRole('student'), (req: AuthedRequest
   const { wallColor, floorStyle, lightingMode, privacyMode, furniture, collectibles } = req.body ?? {};
   const now = new Date().toISOString();
   db.prepare(
-    `UPDATE digital_bedrooms SET wall_color = ?, floor_style = ?, lighting_mode = ?, privacy_mode = ?, furniture_json = ?, collectibles_json = ?, updated_at = ?
-     WHERE student_id = ?`
+    `INSERT INTO digital_bedrooms (student_id, wall_color, floor_style, lighting_mode, privacy_mode, furniture_json, collectibles_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(student_id) DO UPDATE SET
+       wall_color = excluded.wall_color,
+       floor_style = excluded.floor_style,
+       lighting_mode = excluded.lighting_mode,
+       privacy_mode = excluded.privacy_mode,
+       furniture_json = excluded.furniture_json,
+       collectibles_json = excluded.collectibles_json,
+       updated_at = excluded.updated_at`
   ).run(
+    sid,
     String(wallColor ?? '#F4EFE6'),
     String(floorStyle ?? 'oak'),
     String(lightingMode ?? 'afternoon'),
     String(privacyMode ?? 'approved_friends'),
     JSON.stringify(Array.isArray(furniture) ? furniture.slice(0, 30) : []),
     JSON.stringify(Array.isArray(collectibles) ? collectibles.slice(0, 20) : []),
-    now,
-    sid
+    now
   );
   res.json({ ok: true, updatedAt: now });
 });
 
 app.get('/api/worlds', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
   const sid = req.user!.sub;
-  const myWorlds = db
+  let myWorlds = db
     .prepare(`SELECT w.*, u.display_name as owner_name FROM virtual_worlds w JOIN users u ON u.id = w.owner_student_id WHERE w.owner_student_id = ? ORDER BY w.updated_at DESC`)
     .all(sid);
+
+  // Auto-provision a starter expandable Portal World if the student has none yet
+  if (myWorlds.length === 0) {
+    const now = new Date().toISOString();
+    const starterId = `world-${crypto.randomUUID().slice(0, 8)}`;
+    const starterObjs = [
+      { id: 'wo-init-wing', type: 'house_wing', label: 'Expanded House Wing', x: -3.8, y: 0, z: 0, rotationY: 0, color: '#2563EB' },
+      { id: 'wo-init-pb', type: 'portal_blue', label: 'Blue School Portal', x: -4.2, y: 0, z: 3.4, rotationY: 0.4, color: '#0EA5E9' },
+      { id: 'wo-init-po', type: 'portal_orange', label: 'Orange Sky Portal', x: 4.2, y: 0, z: -3.2, rotationY: -2.4, color: '#F97316' },
+      { id: 'wo-init-deck', type: 'treehouse_deck', label: 'Lookout Deck', x: 3.8, y: 0, z: 2.2, rotationY: -0.4, color: '#15803D' },
+    ];
+    db.prepare(
+      `INSERT INTO virtual_worlds (id, owner_student_id, name, world_type, theme, palette_json, privacy_mode, objects_json, updated_at)
+       VALUES (?, ?, 'My Starter Portal World', 'treehouse', 'sunlit', ?, 'approved_friends', ?, ?)`
+    ).run(
+      starterId,
+      sid,
+      JSON.stringify({ ground: '#D7E3C6', sky: '#DCEEFB', accent: '#1D4ED8' }),
+      JSON.stringify(starterObjs),
+      now
+    );
+    myWorlds = db
+      .prepare(`SELECT w.*, u.display_name as owner_name FROM virtual_worlds w JOIN users u ON u.id = w.owner_student_id WHERE w.owner_student_id = ? ORDER BY w.updated_at DESC`)
+      .all(sid);
+  }
+
   const friendWorlds = db
     .prepare(
       `SELECT w.*, u.display_name as owner_name
@@ -2493,9 +2982,55 @@ app.post('/api/friends/status', requireAuth, requireRole('student'), (req: Authe
       `INSERT OR IGNORE INTO friend_permissions (id, student_id, friend_student_id, allow_room_visit, allow_world_visit, allow_coop_games, allow_shared_goals)
        VALUES (?, ?, ?, 1, 1, 1, 1)`
     ).run(`fp-${crypto.randomUUID().slice(0, 8)}`, sid, friendStudentId);
+    // Establish mutual classmate friendship for approved same-school peers unless the peer explicitly blocked the requester
+    const peerExisting = db
+      .prepare('SELECT status FROM friends WHERE student_id = ? AND friend_student_id = ?')
+      .get(friendStudentId, sid) as { status: string } | undefined;
+    if (!peerExisting || peerExisting.status !== 'blocked') {
+      db.prepare(
+        `INSERT INTO friends (id, student_id, friend_student_id, status, guardian_approved, created_at)
+         VALUES (?, ?, ?, 'approved', 1, ?)
+         ON CONFLICT(student_id, friend_student_id) DO UPDATE SET status = 'approved'`
+      ).run(`fr-${crypto.randomUUID().slice(0, 8)}`, friendStudentId, sid, now);
+      db.prepare(
+        `INSERT OR IGNORE INTO friend_permissions (id, student_id, friend_student_id, allow_room_visit, allow_world_visit, allow_coop_games, allow_shared_goals)
+         VALUES (?, ?, ?, 1, 1, 1, 1)`
+      ).run(`fp-${crypto.randomUUID().slice(0, 8)}`, friendStudentId, sid);
+    }
   }
   logAudit({ actorId: sid, actorRole: 'student', schoolId: req.user!.schoolId, action: `FRIEND_${status.toUpperCase()}`, resourceType: 'friend', resourceId: friendStudentId });
   res.json({ ok: true, status });
+});
+
+app.put('/api/friends/:friendStudentId/permissions', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const sid = req.user!.sub;
+  const friendStudentId = req.params.friendStudentId;
+  const link = db
+    .prepare('SELECT id FROM friends WHERE student_id = ? AND friend_student_id = ?')
+    .get(sid, friendStudentId);
+  if (!link) {
+    res.status(404).json({ error: 'Friend connection not found.' });
+    return;
+  }
+  const { allowRoomVisit, allowWorldVisit, allowCoopGames, allowSharedGoals } = req.body ?? {};
+  db.prepare(
+    `INSERT INTO friend_permissions (id, student_id, friend_student_id, allow_room_visit, allow_world_visit, allow_coop_games, allow_shared_goals)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(student_id, friend_student_id) DO UPDATE SET
+       allow_room_visit = excluded.allow_room_visit,
+       allow_world_visit = excluded.allow_world_visit,
+       allow_coop_games = excluded.allow_coop_games,
+       allow_shared_goals = excluded.allow_shared_goals`
+  ).run(
+    `fp-${crypto.randomUUID().slice(0, 8)}`,
+    sid,
+    friendStudentId,
+    allowRoomVisit ? 1 : 0,
+    allowWorldVisit ? 1 : 0,
+    allowCoopGames ? 1 : 0,
+    allowSharedGoals ? 1 : 0
+  );
+  res.json({ ok: true });
 });
 
 app.post('/api/bestie-goals', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
@@ -2512,6 +3047,19 @@ app.post('/api/bestie-goals', requireAuth, requireRole('student'), (req: AuthedR
      VALUES (?, ?, ?, ?, ?, ?, 'active', '[]', ?)`
   ).run(id, sid, partnerId || null, title.trim().slice(0, 140), String(goalType), String(progressNotes).slice(0, 300), now);
   res.status(201).json({ ok: true, id });
+});
+
+app.patch('/api/bestie-goals/:id', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
+  const goal = db.prepare('SELECT * FROM bestie_shared_goals WHERE id = ?').get(req.params.id) as any;
+  if (!goal || (goal.creator_id !== req.user!.sub && goal.partner_id !== req.user!.sub)) {
+    res.status(403).json({ error: 'Not authorized to update this shared goal.' });
+    return;
+  }
+  const nextStatus = req.body?.status === 'completed' ? 'completed' : req.body?.status === 'active' ? 'active' : goal.status;
+  const nextNotes =
+    typeof req.body?.progressNotes === 'string' ? req.body.progressNotes.trim().slice(0, 300) : goal.progress_notes;
+  db.prepare('UPDATE bestie_shared_goals SET status = ?, progress_notes = ? WHERE id = ?').run(nextStatus, nextNotes, goal.id);
+  res.json({ ok: true, status: nextStatus, progressNotes: nextNotes });
 });
 
 app.post('/api/bestie-goals/:id/encourage', requireAuth, requireRole('student'), (req: AuthedRequest, res) => {
@@ -2571,13 +3119,18 @@ app.get('/api/notifications', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
+app.post('/api/notifications/read-all', requireAuth, (req: AuthedRequest, res) => {
+  db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user!.sub);
+  res.json({ ok: true });
+});
+
 app.post('/api/notifications/:id/read', requireAuth, (req: AuthedRequest, res) => {
   db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(req.params.id, req.user!.sub);
   res.json({ ok: true });
 });
 
 function getAuthorizedContactsFor(userId: string, role: string, schoolId: string) {
-  if (role === 'student') {
+  if (role === 'student' || role === 'guest') {
     const friends = db
       .prepare(
         `SELECT u.id, u.display_name, u.role FROM friends f JOIN users u ON u.id = f.friend_student_id
@@ -2636,6 +3189,16 @@ function getAuthorizedContactsFor(userId: string, role: string, schoolId: string
       )
       .all(userId, schoolId);
     return [...parents, ...students];
+  }
+  if (role === 'school' || role === 'admin') {
+    // Staff-to-staff authorized channel only (strictly preserves adult-to-child DM safety blocks)
+    return db
+      .prepare(
+        `SELECT u.id, u.display_name, u.role FROM users u
+         WHERE u.school_id = ? AND u.id != ? AND u.is_active = 1 AND u.role IN ('teacher', 'school', 'admin')
+         ORDER BY u.role ASC, u.email ASC`
+      )
+      .all(schoolId, userId);
   }
   return [];
 }
@@ -2844,7 +3407,7 @@ app.post('/api/privacy/delete-learning-data', requireAuth, requireRole('student'
 app.get('/api/teacher/dashboard', requireAuth, requireTenantContext(), requirePermission('teacher:classrooms'), (req: AuthedRequest, res) => {
   const tid = req.user!.sub;
   const schoolId = req.user!.schoolId;
-  const isAdmin = req.user!.role === 'admin';
+  const isAdmin = req.user!.role === 'admin' || req.user!.role === 'school';
 
   const classrooms = db
     .prepare(
@@ -2884,6 +3447,33 @@ app.get('/api/teacher/dashboard', requireAuth, requireTenantContext(), requirePe
     .prepare(`SELECT * FROM schedule_exceptions WHERE school_id = ? ORDER BY exception_date DESC LIMIT 15`)
     .all(schoolId);
 
+  const assignmentsList = db
+    .prepare(
+      `SELECT a.id, a.classroom_id, a.title, a.subject, a.due_date, a.max_points, a.instructions, a.created_at,
+              c.name as classroom_name,
+              (SELECT COUNT(*) FROM submissions s WHERE s.assignment_id = a.id) as submission_count
+       FROM assignments a
+       JOIN classrooms c ON c.id = a.classroom_id
+       WHERE a.school_id = ? ${isAdmin ? '' : 'AND a.teacher_id = ?'}
+       ORDER BY a.due_date ASC, a.created_at DESC`
+    )
+    .all(...(isAdmin ? [schoolId] : [schoolId, tid]));
+
+  const enrollmentRows = db
+    .prepare(
+      `SELECT e.classroom_id, e.student_id
+       FROM enrollments e
+       JOIN classrooms c ON c.id = e.classroom_id
+       WHERE c.school_id = ?`
+    )
+    .all(schoolId) as Array<{ classroom_id: string; student_id: string }>;
+  const enrolledByClassroom = new Map<string, string[]>();
+  for (const row of enrollmentRows) {
+    const arr = enrolledByClassroom.get(row.classroom_id) || [];
+    arr.push(row.student_id);
+    enrolledByClassroom.set(row.classroom_id, arr);
+  }
+
   res.json({
     classrooms: classrooms.map((c: any) => ({
       id: c.id,
@@ -2897,8 +3487,21 @@ app.get('/api/teacher/dashboard', requireAuth, requireTenantContext(), requirePe
       description: c.description,
       materials: JSON.parse(c.materials_json || '[]'),
       studentCount: c.student_count,
+      enrolledStudentIds: enrolledByClassroom.get(c.id) || [],
     })),
     students,
+    assignments: assignmentsList.map((a: any) => ({
+      id: a.id,
+      classroomId: a.classroom_id,
+      classroomName: a.classroom_name,
+      title: a.title,
+      subject: a.subject,
+      dueDate: a.due_date,
+      maxPoints: a.max_points,
+      instructions: a.instructions,
+      submissionCount: a.submission_count,
+      createdAt: a.created_at,
+    })),
     submissions: submissions.map((s: any) => ({
       id: s.id,
       assignmentId: s.assignment_id,
@@ -2918,7 +3521,7 @@ app.get('/api/teacher/dashboard', requireAuth, requireTenantContext(), requirePe
   });
 });
 
-app.post('/api/teacher/classrooms', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+app.post('/api/teacher/classrooms', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
   const { name, subject, roomCode, academyZone, description } = req.body ?? {};
   if (!name || !subject) {
     res.status(400).json({ error: 'Classroom name and subject are required.' });
@@ -2930,10 +3533,51 @@ app.post('/api/teacher/classrooms', requireAuth, requireRole('teacher', 'admin')
     `INSERT INTO classrooms (id, school_id, teacher_id, name, subject, room_code, academy_zone, description, materials_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)`
   ).run(id, req.user!.schoolId, req.user!.sub, String(name).slice(0, 80), String(subject).slice(0, 50), String(roomCode ?? 'ACAD-101'), String(academyZone ?? 'East Wing Classrooms'), String(description ?? '').slice(0, 300), now);
+  logAudit({ actorId: req.user!.sub, actorRole: req.user!.role, schoolId: req.user!.schoolId, action: 'CLASSROOM_CREATED', resourceType: 'classroom', resourceId: id });
   res.status(201).json({ ok: true, id });
 });
 
-app.post('/api/teacher/assignments', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+app.post('/api/teacher/classrooms/:id/enroll', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
+  const { studentId } = req.body ?? {};
+  const cls = db
+    .prepare('SELECT id, name FROM classrooms WHERE id = ? AND school_id = ?')
+    .get(req.params.id, req.user!.schoolId) as { id: string; name: string } | undefined;
+  if (!cls) {
+    res.status(404).json({ error: 'Classroom not found in your school.' });
+    return;
+  }
+  const student = db
+    .prepare("SELECT id, display_name FROM users WHERE id = ? AND school_id = ? AND role = 'student' AND is_active = 1")
+    .get(String(studentId || ''), req.user!.schoolId) as { id: string; display_name: string } | undefined;
+  if (!student) {
+    res.status(400).json({ error: 'Valid student in your school is required.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id FROM enrollments WHERE classroom_id = ? AND student_id = ?')
+    .get(cls.id, student.id);
+  if (!existing) {
+    const now = new Date().toISOString();
+    db.prepare('INSERT INTO enrollments (id, classroom_id, student_id, enrolled_at) VALUES (?, ?, ?, ?)').run(
+      `enr-${crypto.randomUUID().slice(0, 8)}`,
+      cls.id,
+      student.id,
+      now
+    );
+    logAudit({
+      actorId: req.user!.sub,
+      actorRole: req.user!.role,
+      schoolId: req.user!.schoolId,
+      action: 'STUDENT_ENROLLED',
+      resourceType: 'classroom',
+      resourceId: cls.id,
+      details: { studentId: student.id },
+    });
+  }
+  res.json({ ok: true, classroomName: cls.name, studentName: student.display_name });
+});
+
+app.post('/api/teacher/assignments', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
   const { classroomId, title, instructions, subject, dueDate, maxPoints = 100, worksheetPrompt } = req.body ?? {};
   const cls = db.prepare('SELECT id, school_id FROM classrooms WHERE id = ? AND school_id = ?').get(classroomId, req.user!.schoolId);
   if (!cls || !title) {
@@ -2963,7 +3607,7 @@ app.post('/api/teacher/assignments', requireAuth, requireRole('teacher', 'admin'
   res.status(201).json({ ok: true, id });
 });
 
-app.post('/api/teacher/submissions/:id/feedback', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+app.post('/api/teacher/submissions/:id/feedback', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
   const sub = db
     .prepare(`SELECT s.id, s.student_id, a.school_id, a.title FROM submissions s JOIN assignments a ON a.id = s.assignment_id WHERE s.id = ? AND a.school_id = ?`)
     .get(req.params.id, req.user!.schoolId) as { id: string; student_id: string; school_id: string; title: string } | undefined;
@@ -2989,7 +3633,7 @@ app.post('/api/teacher/submissions/:id/feedback', requireAuth, requireRole('teac
   res.json({ ok: true });
 });
 
-app.post('/api/teacher/announcements', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+app.post('/api/teacher/announcements', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
   const { classroomId, audience = 'class', title, body, priority = 'normal' } = req.body ?? {};
   if (!title || !body) {
     res.status(400).json({ error: 'Title and message body are required.' });
@@ -3009,7 +3653,7 @@ app.post('/api/teacher/announcements', requireAuth, requireRole('teacher', 'admi
   res.status(201).json({ ok: true, id });
 });
 
-app.post('/api/teacher/schedule-exception', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+app.post('/api/teacher/schedule-exception', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
   const { targetStudentId, targetClassroomId, exceptionDate, exceptionType = 'room_change', title, notes, newLocation, substituteTeacher } = req.body ?? {};
   if (!title || !exceptionDate) {
     res.status(400).json({ error: 'Exception title and date are required.' });
@@ -3029,8 +3673,47 @@ app.post('/api/teacher/schedule-exception', requireAuth, requireRole('teacher', 
   res.status(201).json({ ok: true, id });
 });
 
+app.delete('/api/teacher/assignments/:id', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
+  const row = db
+    .prepare('SELECT id, title FROM assignments WHERE id = ? AND school_id = ?')
+    .get(req.params.id, req.user!.schoolId) as { id: string; title: string } | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Assignment not found in your school.' });
+    return;
+  }
+  db.prepare('DELETE FROM assignments WHERE id = ? AND school_id = ?').run(row.id, req.user!.schoolId);
+  logAudit({ actorId: req.user!.sub, actorRole: req.user!.role, schoolId: req.user!.schoolId, action: 'ASSIGNMENT_DELETED', resourceType: 'assignment', resourceId: row.id });
+  res.json({ ok: true, id: row.id });
+});
+
+app.delete('/api/teacher/announcements/:id', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
+  const row = db
+    .prepare('SELECT id FROM announcements WHERE id = ? AND school_id = ?')
+    .get(req.params.id, req.user!.schoolId) as { id: string } | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Announcement not found in your school.' });
+    return;
+  }
+  db.prepare('DELETE FROM announcements WHERE id = ? AND school_id = ?').run(row.id, req.user!.schoolId);
+  logAudit({ actorId: req.user!.sub, actorRole: req.user!.role, schoolId: req.user!.schoolId, action: 'ANNOUNCEMENT_DELETED', resourceType: 'announcement', resourceId: row.id });
+  res.json({ ok: true, id: row.id });
+});
+
+app.delete('/api/teacher/schedule-exception/:id', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
+  const row = db
+    .prepare('SELECT id FROM schedule_exceptions WHERE id = ? AND school_id = ?')
+    .get(req.params.id, req.user!.schoolId) as { id: string } | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Schedule exception not found in your school.' });
+    return;
+  }
+  db.prepare('DELETE FROM schedule_exceptions WHERE id = ? AND school_id = ?').run(row.id, req.user!.schoolId);
+  logAudit({ actorId: req.user!.sub, actorRole: req.user!.role, schoolId: req.user!.schoolId, action: 'SCHEDULE_EXCEPTION_DELETED', resourceType: 'schedule_exception', resourceId: row.id });
+  res.json({ ok: true, id: row.id });
+});
+
 // --- TEACHER ATTENDANCE VERIFICATION & SCHOOL ROSTER ---
-app.get('/api/teacher/attendance', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+app.get('/api/teacher/attendance', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
   const schoolId = req.user!.schoolId;
   const todayStr = new Date().toISOString().slice(0, 10);
   const roster = db
@@ -3061,7 +3744,7 @@ app.get('/api/teacher/attendance', requireAuth, requireRole('teacher', 'admin'),
   res.json({ today: todayStr, roster, logs });
 });
 
-app.patch('/api/teacher/attendance/:id', requireAuth, requireRole('teacher', 'admin'), (req: AuthedRequest, res) => {
+app.patch('/api/teacher/attendance/:id', requireAuth, requireRole('teacher', 'school', 'admin'), (req: AuthedRequest, res) => {
   const { status } = req.body ?? {};
   const row = db
     .prepare('SELECT * FROM attendance_logs WHERE id = ? AND school_id = ?')
@@ -3104,6 +3787,28 @@ app.get('/api/parent/dashboard', requireAuth, requireTenantContext(), requirePer
       )
       .all(l.student_id, l.student_id);
     const growthCount = (db.prepare('SELECT COUNT(*) as c FROM growth_records WHERE student_id = ?').get(l.student_id) as { c: number }).c;
+    const teachers = db
+      .prepare(
+        `SELECT DISTINCT u.id, u.display_name as displayName, c.subject, c.name as classroomName
+         FROM enrollments e
+         JOIN classrooms c ON c.id = e.classroom_id
+         JOIN users u ON u.id = c.teacher_id
+         WHERE e.student_id = ? AND c.school_id = ?`
+      )
+      .all(l.student_id, guardianSchoolId);
+    const readingStats = db
+      .prepare(
+        `SELECT COUNT(*) as booksStarted,
+                SUM(CASE WHEN completed_at IS NOT NULL THEN 1 ELSE 0 END) as booksCompleted,
+                COALESCE(SUM(pages_read), 0) as totalPagesRead
+         FROM student_reading_progress
+         WHERE student_id = ? AND school_id = ?`
+      )
+      .get(l.student_id, guardianSchoolId) as {
+      booksStarted: number;
+      booksCompleted: number | null;
+      totalPagesRead: number;
+    };
     return {
       relationshipId: l.id,
       studentId: l.student_id,
@@ -3119,6 +3824,12 @@ app.get('/api/parent/dashboard', requireAuth, requireTenantContext(), requirePer
         notifyScheduleChanges: Boolean(l.notify_schedule_changes),
       },
       schedule,
+      teachers,
+      readingSummary: {
+        booksStarted: Number(readingStats?.booksStarted || 0),
+        booksCompleted: Number(readingStats?.booksCompleted || 0),
+        totalPagesRead: Number(readingStats?.totalPagesRead || 0),
+      },
       assignments: l.grades_visible ? assignments : assignments.map((a: any) => ({ ...a, grade_display: null })),
       documentedGrowthCount: growthCount,
       attendanceSummary: getStudentAttendanceSummary(l.student_id),
@@ -3131,7 +3842,11 @@ app.get('/api/parent/dashboard', requireAuth, requireTenantContext(), requirePer
     .prepare(`SELECT a.*, u.display_name as author_name FROM announcements a JOIN users u ON u.id = a.author_id WHERE a.school_id = ? AND a.audience IN ('school','parents') ORDER BY a.created_at DESC LIMIT 12`)
     .all(req.tenant!.schoolId);
 
-  res.json({ children, announcements });
+  const upcomingExceptions = db
+    .prepare(`SELECT id, exception_date, exception_type, title, notes, new_location FROM schedule_exceptions WHERE school_id = ? ORDER BY exception_date DESC LIMIT 10`)
+    .all(req.tenant!.schoolId);
+
+  res.json({ children, announcements, upcomingExceptions });
 });
 
 app.put('/api/parent/preferences/:relationshipId', requireAuth, requireTenantContext(), requirePermission('parent:linked_students'), (req: AuthedRequest, res) => {
@@ -3154,6 +3869,53 @@ app.put('/api/parent/preferences/:relationshipId', requireAuth, requireTenantCon
   ).run(messagingAllowed ? 1 : 0, scheduleVisible ? 1 : 0, gradesVisible ? 1 : 0, notifyAnnouncements ? 1 : 0, notifyAssignments ? 1 : 0, notifyScheduleChanges ? 1 : 0, req.params.relationshipId);
   logAudit({ actorId: req.user!.sub, actorRole: 'parent', schoolId: req.tenant!.schoolId, action: 'GUARDIAN_PREFS_UPDATED', resourceType: 'guardian_relationship', resourceId: req.params.relationshipId });
   res.json({ ok: true });
+});
+
+app.post('/api/parent/link-student', requireAuth, requireTenantContext(), requirePermission('parent:linked_students'), rateLimit(20, 60_000), (req: AuthedRequest, res) => {
+  const { studentEmail, relationshipType = 'Parent / Guardian' } = req.body ?? {};
+  const cleanEmail = typeof studentEmail === 'string' ? studentEmail.trim().toLowerCase() : '';
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    res.status(400).json({ error: 'Please enter a valid student email address.' });
+    return;
+  }
+  const schoolId = req.tenant!.schoolId;
+  const student = db
+    .prepare("SELECT id, display_name, email FROM users WHERE lower(email) = lower(?) AND role = 'student' AND school_id = ? AND is_active = 1")
+    .get(cleanEmail, schoolId) as { id: string; display_name: string; email: string } | undefined;
+  if (!student) {
+    res.status(404).json({ error: 'No active student account with that email was found in your school.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id FROM guardian_relationships WHERE guardian_id = ? AND student_id = ?')
+    .get(req.user!.sub, student.id);
+  if (existing) {
+    res.status(409).json({ error: 'This student account is already linked to your parent portal.' });
+    return;
+  }
+  const relId = `gr-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  const safeRelType = typeof relationshipType === 'string' && relationshipType.trim() ? relationshipType.trim().slice(0, 40) : 'Parent / Guardian';
+  db.prepare(
+    `INSERT INTO guardian_relationships (id, guardian_id, student_id, relationship_type, consent_verified, messaging_allowed, schedule_visible, grades_visible, notify_announcements, notify_assignments, notify_schedule_changes, created_at)
+     VALUES (?, ?, ?, ?, 1, 1, 1, 1, 1, 1, 1, ?)`
+  ).run(relId, req.user!.sub, student.id, safeRelType, now);
+
+  const guardian = db.prepare('SELECT display_name, email FROM users WHERE id = ?').get(req.user!.sub) as { display_name?: string; email?: string } | undefined;
+  const guardianLabel = guardian?.display_name?.trim() || guardian?.email || 'Your Parent / Guardian';
+  db.prepare(
+    `INSERT INTO notifications (id, user_id, category, title, body, link_route, is_read, created_at)
+     VALUES (?, ?, 'system', ?, ?, 'settings', 0, ?)`
+  ).run(
+    `notif-link-${crypto.randomUUID().slice(0, 8)}`,
+    student.id,
+    'Parent / Guardian Account Linked',
+    `${guardianLabel} (${safeRelType}) is now connected to your school parent portal for schedule and progress updates. Private reflections and Mira Reflecta chats remain private.`,
+    now
+  );
+
+  logAudit({ actorId: req.user!.sub, actorRole: 'parent', schoolId, action: 'GUARDIAN_STUDENT_LINKED', resourceType: 'guardian_relationship', resourceId: relId, details: { studentId: student.id } });
+  res.status(201).json({ ok: true, relationshipId: relId, studentId: student.id, studentName: student.display_name || student.email });
 });
 
 // --- SECTION 29: ADMINISTRATOR PROJECT CONTROL CENTER ---
@@ -3351,6 +4113,66 @@ app.get('/api/admin/control-center', requireAuth, requireTenantContext(), requir
       executionResult: a.execution_result,
     })),
     reports,
+    schoolProfile: (() => {
+      const sc = db.prepare('SELECT id, name, calendar_name, policy_summary FROM schools WHERE id = ?').get(req.user!.schoolId) as any;
+      return sc
+        ? {
+            id: sc.id,
+            name: sc.name,
+            calendarName: sc.calendar_name,
+            policySummary: sc.policy_summary,
+          }
+        : null;
+    })(),
+    schoolMetrics: (() => {
+      const sid = req.user!.schoolId;
+      return {
+        students: (db.prepare("SELECT COUNT(*) as c FROM users WHERE school_id = ? AND role = 'student' AND is_active = 1").get(sid) as { c: number }).c,
+        teachers: (db.prepare("SELECT COUNT(*) as c FROM users WHERE school_id = ? AND role = 'teacher' AND is_active = 1").get(sid) as { c: number }).c,
+        parents: (db.prepare("SELECT COUNT(*) as c FROM users WHERE school_id = ? AND role = 'parent' AND is_active = 1").get(sid) as { c: number }).c,
+        classrooms: (db.prepare('SELECT COUNT(*) as c FROM classrooms WHERE school_id = ?').get(sid) as { c: number }).c,
+        assignments: (db.prepare('SELECT COUNT(*) as c FROM assignments WHERE school_id = ?').get(sid) as { c: number }).c,
+        libraryBooks: (db.prepare('SELECT COUNT(*) as c FROM library_books WHERE school_id = ?').get(sid) as { c: number }).c,
+        readingSessions: (db.prepare('SELECT COUNT(*) as c FROM student_reading_progress WHERE school_id = ?').get(sid) as { c: number }).c,
+        studentWorlds: (db.prepare('SELECT COUNT(*) as c FROM virtual_worlds vw JOIN users u ON u.id = vw.owner_student_id WHERE u.school_id = ?').get(sid) as { c: number }).c,
+        attendanceLogs: (db.prepare('SELECT COUNT(*) as c FROM attendance_logs WHERE school_id = ?').get(sid) as { c: number }).c,
+      };
+    })(),
+  });
+});
+
+app.put('/api/admin/school-profile', requireAuth, requireRole('school', 'admin'), (req: AuthedRequest, res) => {
+  const { name, calendarName, policySummary } = req.body ?? {};
+  const cleanName = String(name ?? '').trim().slice(0, 120);
+  if (cleanName.length < 2) {
+    res.status(400).json({ error: 'School name must be at least 2 characters.' });
+    return;
+  }
+  const cleanCalendar = String(calendarName ?? '2026-2027 Academy Calendar').trim().slice(0, 100);
+  const cleanPolicy = String(policySummary ?? 'Kindness, respect, and safety first.').trim().slice(0, 320);
+  db.prepare('UPDATE schools SET name = ?, calendar_name = ?, policy_summary = ? WHERE id = ?').run(
+    cleanName,
+    cleanCalendar,
+    cleanPolicy,
+    req.user!.schoolId
+  );
+  logAudit({
+    actorId: req.user!.sub,
+    actorRole: 'admin',
+    schoolId: req.user!.schoolId,
+    action: 'SCHOOL_PROFILE_UPDATED',
+    resourceType: 'school',
+    resourceId: req.user!.schoolId,
+    details: { name: cleanName, calendarName: cleanCalendar },
+  });
+  res.json({
+    ok: true,
+    schoolProfile: {
+      id: req.user!.schoolId,
+      name: cleanName,
+      calendarName: cleanCalendar,
+      policySummary: cleanPolicy,
+    },
   });
 });
 
@@ -3521,6 +4343,8 @@ app.get('/api/admin/reports/:id/csv', requireAuth, requireRole('admin'), (req, r
   res.send(lines.join('\n'));
 });
 
+registerGameAndSchoolRoutes(app);
+
 // Global production error handler (never leaks raw stack traces to clients)
 app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   DB_META.queryErrors += 1;
@@ -3531,17 +4355,90 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
 });
 
 // --- SERVER STARTUP (VITE MIDDLEWARE IN DEV, STATIC DIST IN PROD) ---
-const PORT = Number(process.env.PORT) || 3000;
+function resolveServerPort(): number {
+  const idx = process.argv.indexOf('--port');
+  if (idx !== -1 && process.argv[idx + 1]) {
+    const cliPort = Number(process.argv[idx + 1]);
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort < 65536) return cliPort;
+  }
+  const eqArg = process.argv.find((a) => a.startsWith('--port='));
+  if (eqArg) {
+    const cliPort = Number(eqArg.split('=')[1]);
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort < 65536) return cliPort;
+  }
+  if (process.env.NODE_ENV === 'production' && process.env.PORT) {
+    const envPort = Number(process.env.PORT);
+    if (Number.isInteger(envPort) && envPort > 0 && envPort < 65536) return envPort;
+  }
+  return 3000;
+}
+
+const PORT = resolveServerPort();
 
 async function startServer() {
+  // Ensure unmatched /api/* requests return a structured JSON 404 rather than falling through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+  // Serve visual assets in BOTH development and production builds
+  const srcAssetsDir = path.resolve(process.cwd(), 'src/assets');
+  if (fs.existsSync(srcAssetsDir)) {
+    app.use('/src/assets', express.static(srcAssetsDir, { maxAge: '1d' }));
+  }
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(process.cwd(), 'dist/index.html'));
   if (!isProd) {
+    // Prevent Vite middleware from opening an unreachable external WebSocket port (24678) behind reverse proxies
+    process.env.DISABLE_HMR = 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
         allowedHosts: true,
+        hmr: false,
+        ws: false,
       },
       appType: 'spa',
+    });
+    // Serve a clean no-WebSocket Vite client shim so reverse-proxied browsers never stall on port 24678
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(`
+const sheets = new Map();
+export function updateStyle(id, content) {
+  let style = sheets.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    document.head.appendChild(style);
+    sheets.set(id, style);
+  }
+  style.textContent = content;
+}
+export function removeStyle(id) {
+  const style = sheets.get(id);
+  if (style) {
+    style.remove();
+    sheets.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url) { return url; }
+export class ErrorOverlay extends HTMLElement {}
+`);
     });
     app.use(vite.middlewares);
   } else {

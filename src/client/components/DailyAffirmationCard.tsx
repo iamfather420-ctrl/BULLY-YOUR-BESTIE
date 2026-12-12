@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { speakNaturalVoice, stopNaturalVoice } from '../naturalVoice';
+import { handleSpotlightLeave, handleSpotlightMove, playUiTone, triggerCelebrationBurst } from '../interactionFx';
 import { AFFIRMATION_CATEGORY_LABELS } from '../../shared/gamification';
 import type {
   AffirmationCategory,
@@ -76,8 +77,9 @@ export const DailyAffirmationCard: React.FC<{
     });
   };
 
-  const handleClaim = async () => {
+  const handleClaim = async (ev?: React.MouseEvent<HTMLButtonElement>) => {
     if (!todayAff || claimedToday || claiming) return;
+    const anchor = ev?.currentTarget ?? null;
     setClaiming(true);
     setFeedback(null);
     try {
@@ -94,6 +96,8 @@ export const DailyAffirmationCard: React.FC<{
         }
       );
       setReflectionNote('');
+      playUiTone('success');
+      triggerCelebrationBurst(anchor, 'gold');
       const badgeNote =
         res.newlyUnlockedBadges && res.newlyUnlockedBadges.length > 0
           ? ` Unlocked new badge: ${res.newlyUnlockedBadges.join(', ')}!`
@@ -109,6 +113,7 @@ export const DailyAffirmationCard: React.FC<{
   };
 
   const handleToggleFavorite = async (aff: DailyAffirmation) => {
+    playUiTone('tap');
     try {
       await apiFetch(`/api/student/affirmations/${encodeURIComponent(aff.id)}/favorite`, {
         method: 'POST',
@@ -131,6 +136,8 @@ export const DailyAffirmationCard: React.FC<{
         body: JSON.stringify({ text: customText.trim(), category: customCategory }),
       });
       setCustomText('');
+      playUiTone('success');
+      triggerCelebrationBurst(null, 'sky');
       setFeedback('Saved your private personal affirmation!');
       await loadAffirmations();
       onClaimed?.();
@@ -168,7 +175,9 @@ export const DailyAffirmationCard: React.FC<{
     <>
       <section
         aria-label="Daily Affirmation"
-        className="bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-5 sm:p-6 flex flex-col justify-between gap-4"
+        onMouseMove={handleSpotlightMove}
+        onMouseLeave={handleSpotlightLeave}
+        className="byb-interactive-card bg-white dark:bg-[#0B1E47] rounded-3xl border border-slate-200 dark:border-sky-400/25 p-5 sm:p-6 flex flex-col justify-between gap-4"
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -237,7 +246,7 @@ export const DailyAffirmationCard: React.FC<{
             <button
               type="button"
               disabled={claiming}
-              onClick={handleClaim}
+              onClick={(e) => handleClaim(e)}
               className="px-4 py-2 rounded-xl byb-glossy-btn text-white text-xs font-bold whitespace-nowrap min-h-[42px]"
             >
               {claiming ? 'Claiming...' : 'Claim Daily Affirmation (+10 XP)'}

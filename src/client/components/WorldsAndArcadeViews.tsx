@@ -70,17 +70,22 @@ export const VirtualAcademyView: React.FC<{
   user: AuthUser;
   dashboard: StudentDashboardData | null;
   prefs: AccessibilityPrefs;
+  initialViewMode?: 'campus' | 'classroom' | 'map';
   onNavigate: (sec: AppSection) => void;
   onAskMira?: (prompt: string, subject: string) => void;
   onRefreshDashboard?: () => void;
-}> = ({ user, dashboard, prefs, onNavigate, onAskMira, onRefreshDashboard }) => {
+}> = ({ user, dashboard, prefs, initialViewMode, onNavigate, onAskMira, onRefreshDashboard }) => {
   const agendaRooms: TimetableEntry[] = dashboard?.timetable || [];
   const [activeIdx, setActiveIdx] = useState(0);
-  const [viewMode, setViewMode] = useState<'campus' | 'classroom' | 'map'>('campus');
+  const [viewMode, setViewMode] = useState<'campus' | 'classroom' | 'map'>(initialViewMode || 'campus');
   const [selectedLocId, setSelectedLocId] = useState<string>(ACADEMY_LOCATIONS[0].id);
   const [mapRefreshKey, setMapRefreshKey] = useState(0);
-  const [checkingIn, setCheckingIn] = useState(false);
-  const [checkInMsg, setCheckInMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialViewMode) {
+      setViewMode(initialViewMode);
+    }
+  }, [initialViewMode]);
 
   // Sync activeIdx safely when agenda changes
   useEffect(() => {
@@ -88,6 +93,13 @@ export const VirtualAcademyView: React.FC<{
       setActiveIdx(0);
     }
   }, [agendaRooms.length, activeIdx]);
+
+  const activeSchoolName = dashboard?.visionProfile?.realSchoolName?.trim() || user.realSchoolName?.trim() || user.schoolName;
+  const agendaSyncSignature = `${activeSchoolName}|${agendaRooms.map((r) => `${r.id}:${r.title}:${r.academyLocation}:${r.periodNum}`).join(';')}`;
+
+  useEffect(() => {
+    setMapRefreshKey((k) => k + 1);
+  }, [agendaSyncSignature]);
 
   const currentPeriod: TimetableEntry | null = agendaRooms[activeIdx] || null;
   const nextPeriod: TimetableEntry | null =
@@ -119,38 +131,19 @@ export const VirtualAcademyView: React.FC<{
     if (found >= 0) setActiveIdx(found);
   };
 
-  const checkInPeriod = async (periodId: string) => {
-    setCheckingIn(true);
-    setCheckInMsg(null);
-    try {
-      await apiFetch('/api/student/attendance/checkin', {
-        method: 'POST',
-        body: JSON.stringify({ timetableEntryId: periodId }),
-      });
-      setCheckInMsg('Period attendance checked in! +10 XP earned.');
-      setMapRefreshKey((k) => k + 1);
-      onRefreshDashboard?.();
-    } catch (err) {
-      setCheckInMsg(err instanceof Error ? err.message : 'Already checked in today.');
-      throw err;
-    } finally {
-      setCheckingIn(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div>
           <p className="text-xs font-semibold text-[#1D4ED8] dark:text-sky-300">
-            {user.schoolName} · Exact 3D Classrooms & Interactive Campus Map Built From Your Real Agenda
+            {activeSchoolName} · Exact 3D Classrooms & Interactive Campus Map Built From Your Real Agenda
           </p>
           <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
             {viewMode === 'classroom' && currentPeriod
               ? `Inside ${currentPeriod.academyLocation} — ${currentPeriod.title}`
               : viewMode === 'map'
-              ? `${user.schoolName} Interactive Campus Map`
-              : `${user.schoolName} 3D Campus`}
+              ? `${activeSchoolName} Interactive Campus Map`
+              : `${activeSchoolName} 3D Campus`}
           </h1>
         </div>
 
@@ -248,12 +241,6 @@ export const VirtualAcademyView: React.FC<{
         </div>
       )}
 
-      {checkInMsg && (
-        <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-700 text-xs font-medium text-emerald-800 dark:text-emerald-200">
-          {checkInMsg}
-        </div>
-      )}
-
       {viewMode === 'map' ? (
         <InteractiveCampusMap
           activePeriodId={currentPeriod?.id || null}
@@ -263,7 +250,6 @@ export const VirtualAcademyView: React.FC<{
             handleSelectPeriodById(periodId);
             setViewMode('classroom');
           }}
-          onCheckInPeriod={checkInPeriod}
           onAskMira={onAskMira}
           onEditAgenda={() => onNavigate('agenda')}
         />
@@ -284,12 +270,12 @@ export const VirtualAcademyView: React.FC<{
               onSelectPeriod={handleSelectPeriodById}
               onPortalActivate={(dest) => onNavigate(dest as AppSection)}
               avatarConfig={dashboard?.avatar}
-              schoolName={user.schoolName}
+              schoolName={activeSchoolName}
               visionStatement={dashboard?.visionProfile?.visionStatement}
               titleBadge={
                 viewMode === 'classroom' && currentPeriod
                   ? `Inside ${currentPeriod.academyLocation} · ${currentPeriod.title} · Live Smart Whiteboard`
-                  : `${user.schoolName} · Click Any Classroom or Blue Home Portal · WASD Walk`
+                  : `${activeSchoolName} · Click Any Classroom or Blue Home Portal · WASD Walk`
               }
             />
 
@@ -309,18 +295,27 @@ export const VirtualAcademyView: React.FC<{
                 <div className="flex flex-wrap gap-2 shrink-0">
                   {checkedPeriods.has(currentPeriod.periodNum) ? (
                     <span className="px-3.5 py-2.5 rounded-xl bg-emerald-100 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5 min-h-[42px]">
-                      <CheckCircle2 className="w-4 h-4" /> Checked In Today
+                      <CheckCircle2 className="w-4 h-4" /> Auto-Verified by Teacher Device
                     </span>
                   ) : (
-                    <button
-                      type="button"
-                      disabled={checkingIn}
-                      onClick={() => checkInPeriod(currentPeriod.id).catch(() => {})}
-                      className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap min-h-[42px]"
-                    >
-                      {checkingIn ? 'Checking In...' : 'Check In to Class (+10 XP)'}
-                    </button>
+                    <span className="px-3.5 py-2.5 rounded-xl bg-violet-100 dark:bg-violet-950/50 border border-violet-300 dark:border-violet-600/50 text-violet-900 dark:text-violet-200 text-xs font-semibold inline-flex items-center gap-1.5 min-h-[42px]">
+                      Auto-Attendance via Teacher Proximity
+                    </span>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('classroom-whiteboard')}
+                    className="px-3.5 py-2.5 rounded-xl border border-violet-400/50 text-violet-700 dark:text-violet-200 hover:bg-violet-50 dark:hover:bg-violet-950/40 text-xs font-semibold whitespace-nowrap min-h-[42px]"
+                  >
+                    Live Whiteboard
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('school-video-board')}
+                    className="px-3.5 py-2.5 rounded-xl border border-sky-400/50 text-sky-700 dark:text-sky-200 hover:bg-sky-50 dark:hover:bg-sky-950/40 text-xs font-semibold whitespace-nowrap min-h-[42px]"
+                  >
+                    School Video Board
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
@@ -332,13 +327,6 @@ export const VirtualAcademyView: React.FC<{
                     className="px-4 py-2.5 rounded-xl byb-glossy-btn text-white text-xs font-bold whitespace-nowrap min-h-[42px]"
                   >
                     Prep With Mira Reflecta
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('assignments')}
-                    className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-sky-400/30 text-xs font-semibold whitespace-nowrap min-h-[42px]"
-                  >
-                    Class Assignments
                   </button>
                 </div>
               </div>
@@ -450,12 +438,14 @@ type LoadedBedroom = DigitalBedroomState & {
 export const DigitalBedroomView: React.FC<{
   user: AuthUser;
   prefs: AccessibilityPrefs;
+  initialOwnerId?: string | null;
   onNavigate?: (sec: AppSection) => void;
+  onVisitWorld?: (worldId: string) => void;
   dashboard?: StudentDashboardData | null;
-}> = ({ user, prefs, onNavigate, dashboard }) => {
+}> = ({ user, prefs, initialOwnerId, onNavigate, onVisitWorld, dashboard }) => {
   const [room, setRoom] = useState<LoadedBedroom | null>(null);
   const [friends, setFriends] = useState<FriendConnection[]>([]);
-  const [viewingOwnerId, setViewingOwnerId] = useState<string>('me');
+  const [viewingOwnerId, setViewingOwnerId] = useState<string>(initialOwnerId || 'me');
   const [selectedObjId, setSelectedObjId] = useState<string | null>(null);
   const [newCollectible, setNewCollectible] = useState('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -488,11 +478,11 @@ export const DigitalBedroomView: React.FC<{
   };
 
   useEffect(() => {
-    loadRoom('me');
+    loadRoom(initialOwnerId || 'me');
     apiFetch<{ friends: FriendConnection[] }>('/api/friends')
       .then((res) => setFriends(res.friends.filter((f) => f.status === 'approved')))
       .catch(() => {});
-  }, []);
+  }, [initialOwnerId]);
 
   // Real-time SSE Presence & After-School Hangout subscription for active room
   useEffect(() => {
@@ -743,6 +733,22 @@ export const DigitalBedroomView: React.FC<{
             <>
               <button
                 type="button"
+                onClick={() => onNavigate('avatar-studio')}
+                className="px-3 py-2 rounded-lg byb-glossy-btn text-white text-xs font-semibold min-h-[40px] inline-flex items-center gap-1.5"
+              >
+                <Wand2 className="w-3.5 h-3.5" />
+                <span>3D Avatar & Outfits</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('shop-inventory')}
+                className="px-3 py-2 rounded-lg bg-violet-700 hover:bg-violet-600 text-white text-xs font-semibold min-h-[40px] inline-flex items-center gap-1.5"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Room Shop</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => onNavigate('virtual-academy')}
                 className="px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold min-h-[40px] inline-flex items-center gap-1.5"
               >
@@ -755,7 +761,7 @@ export const DigitalBedroomView: React.FC<{
                 className="px-3 py-2 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold min-h-[40px] inline-flex items-center gap-1.5"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Expand Into House & World</span>
+                <span>Expand House & World</span>
               </button>
             </>
           )}
@@ -768,7 +774,7 @@ export const DigitalBedroomView: React.FC<{
                 : 'border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
             }`}
           >
-            My Room ({user.displayName.split(' ')[0]})
+            My Room{user.displayName ? ` (${user.displayName.split(' ')[0]})` : ''}
           </button>
           {friends.map((f) => (
             <button
@@ -782,7 +788,7 @@ export const DigitalBedroomView: React.FC<{
               }`}
             >
               <Users className="w-3.5 h-3.5" />
-              <span>Visit {f.friendName.split(' ')[0]}</span>
+              <span>Visit {f.friendName ? f.friendName.split(' ')[0] : 'Bestie'}</span>
             </button>
           ))}
         </div>
@@ -813,14 +819,71 @@ export const DigitalBedroomView: React.FC<{
               avatarConfig={dashboard?.avatar}
               visitors={visitors}
               hostAvatar={{
-                displayName: room.ownerName || user.displayName,
+                displayName: room.ownerName || user.displayName || 'Student',
                 outfitColor: room.showcase?.ownerAvatar.outfitColor || dashboard?.avatar?.outfitColor || '#1D4ED8',
                 skinTone: room.showcase?.ownerAvatar.skinTone || dashboard?.avatar?.skinTone || '#D8A382',
                 hairColor: room.showcase?.ownerAvatar.hairColor || dashboard?.avatar?.hairColor || '#2D241E',
               }}
               achievementCount={room.showcase?.ownerAchievements.length ?? 3}
-              titleBadge={`${room.ownerName || user.displayName}’s Room · ${visitors.length || 1} In Room · Click Blue/Orange Wall Portals`}
+              titleBadge={`${room.ownerName || user.displayName ? `${room.ownerName || user.displayName}’s Room` : 'My Room'} · ${visitors.length || 1} In Room · Click Wardrobe, Furniture, or Portals`}
             />
+
+            {/* Contextual 3D Furniture Interaction Bar */}
+            {selectedObj && onNavigate && (
+              <div className="p-4 rounded-2xl bg-indigo-950/40 dark:bg-[#13183A] border border-violet-400/35 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-violet-300">
+                    Interactive Object Selected
+                  </div>
+                  <div className="text-sm font-bold text-slate-900 dark:text-white">{selectedObj.label}</div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(selectedObj.type === 'desk' || selectedObj.type === 'workbench') && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('assignments')}
+                      className="px-3 py-1.5 rounded-lg byb-glossy-btn text-white text-xs font-semibold"
+                    >
+                      Use Study Computer → Assignments
+                    </button>
+                  )}
+                  {(selectedObj.type === 'gaming_setup' || selectedObj.type === 'arcade_cabinet') && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('arcade')}
+                      className="px-3 py-1.5 rounded-lg byb-glossy-btn text-white text-xs font-semibold"
+                    >
+                      Power On Console → Digital Arcade
+                    </button>
+                  )}
+                  {(selectedObj.type === 'bookshelf' || selectedObj.type === 'trophy_shelf') && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(selectedObj.type === 'bookshelf' ? 'mira-library' : 'achievements')}
+                      className="px-3 py-1.5 rounded-lg byb-glossy-btn text-white text-xs font-semibold"
+                    >
+                      {selectedObj.type === 'bookshelf' ? 'Browse Mira’s Library' : 'Inspect Trophy Vault'}
+                    </button>
+                  )}
+                  {selectedObj.type === 'bed' && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('story-missions')}
+                      className="px-3 py-1.5 rounded-lg byb-glossy-btn text-white text-xs font-semibold"
+                    >
+                      Rest & Open Story Missions
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('avatar-studio')}
+                    className="px-3 py-1.5 rounded-lg border border-violet-400/40 text-violet-700 dark:text-violet-200 text-xs font-semibold"
+                  >
+                    Change Outfit at Mirror
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Owner Achievements, Earned Badges & Trophy Shelf (Visible to Visiting Friends!) */}
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
@@ -837,13 +900,20 @@ export const DigitalBedroomView: React.FC<{
                     <div className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-900 dark:text-white">
                       <Trophy className="w-4 h-4 text-amber-500" />
                       <span>
-                        {isOwner ? 'My Trophy Shelf & Achievements' : `${room.ownerName}’s Trophy Shelf & Achievements`}
+                        {isOwner ? 'My Trophy Shelf & Achievements' : `${room.ownerName || 'Bestie'}’s Trophy Shelf & Achievements`}
                       </span>
                     </div>
-                    {room.showcase?.ownerWorldSummary.primaryWorldName && onNavigate && (
+                    {room.showcase?.ownerWorldSummary.primaryWorldName && (onVisitWorld || onNavigate) && (
                       <button
                         type="button"
-                        onClick={() => onNavigate('my-world')}
+                        onClick={() => {
+                          const wid = room.showcase?.ownerWorldSummary.primaryWorldId;
+                          if (wid && onVisitWorld) {
+                            onVisitWorld(wid);
+                          } else {
+                            onNavigate?.('my-world');
+                          }
+                        }}
                         className="text-xs font-semibold text-orange-600 dark:text-orange-400 hover:underline"
                       >
                         Explore {room.showcase.ownerWorldSummary.primaryWorldName} →
@@ -947,7 +1017,7 @@ export const DigitalBedroomView: React.FC<{
                         className="w-3 h-3 rounded-sm shrink-0"
                         style={{ backgroundColor: v.outfitColor }}
                       />
-                      <span className="font-semibold text-slate-800 dark:text-white">{v.displayName}</span>
+                      <span className="font-semibold text-slate-800 dark:text-white">{v.displayName || 'Student'}</span>
                       <span className="text-slate-500">· {v.statusNote}</span>
                     </div>
                   ))}
@@ -1025,7 +1095,7 @@ export const DigitalBedroomView: React.FC<{
                     type="text"
                     value={guestbookDraft}
                     onChange={(e) => setGuestbookDraft(e.target.value)}
-                    placeholder={`Sign ${isOwner ? 'your' : `${room.ownerName}’s`} kindness guestbook (e.g., Awesome trophy wall!)`}
+                    placeholder={`Sign ${isOwner ? 'your' : `${room.ownerName || 'Bestie'}’s`} kindness guestbook (e.g., Awesome trophy wall!)`}
                     maxLength={220}
                     className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
                   />
@@ -1056,7 +1126,7 @@ export const DigitalBedroomView: React.FC<{
                           className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="font-bold text-slate-900 dark:text-white">{gb.authorName}</span>
+                            <span className="font-bold text-slate-900 dark:text-white">{gb.authorName || 'Student'}</span>
                             <span className="text-[10px] font-mono uppercase text-[#1D4ED8] dark:text-sky-300">
                               {gb.sticker}
                             </span>
@@ -1267,10 +1337,10 @@ export const DigitalBedroomView: React.FC<{
             ) : (
               <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
                 <div className="text-base font-bold text-slate-900 dark:text-white">
-                  After-School Visit: {room.ownerName}’s Room
+                  After-School Visit: {room.ownerName || 'Bestie'}’s Room
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  You are hanging out live in {room.ownerName}’s Digital Bedroom! Explore their 3D furniture layout,
+                  You are hanging out live in {room.ownerName || 'Bestie'}’s Digital Bedroom! Explore their 3D furniture layout,
                   admire their earned trophies, wave hello, or sign their kindness guestbook. Private journals, grades,
                   and Mira Reflecta conversations stay strictly protected.
                 </p>
@@ -1286,10 +1356,17 @@ export const DigitalBedroomView: React.FC<{
                     </button>
                     <button
                       type="button"
-                      onClick={() => onNavigate('my-world')}
+                      onClick={() => {
+                        const wid = room.showcase?.ownerWorldSummary.primaryWorldId;
+                        if (wid && onVisitWorld) {
+                          onVisitWorld(wid);
+                        } else {
+                          onNavigate('my-world');
+                        }
+                      }}
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold min-h-[42px]"
                     >
-                      Visit {room.ownerName}’s Creative World →
+                      Visit {room.ownerName || 'Bestie'}’s Creative World →
                     </button>
                   </div>
                 )}
@@ -1414,10 +1491,11 @@ const EXPANSION_BLUEPRINTS: Array<{
 export const WorldsAndBuilderView: React.FC<{
   mode: 'my-world' | 'world-builder';
   prefs: AccessibilityPrefs;
+  initialWorldId?: string | null;
   onNavigate: (sec: AppSection) => void;
   user?: AuthUser;
   dashboard?: StudentDashboardData | null;
-}> = ({ mode, prefs, onNavigate, user, dashboard }) => {
+}> = ({ mode, prefs, initialWorldId, onNavigate, user, dashboard }) => {
   const [myWorlds, setMyWorlds] = useState<VirtualWorld[]>([]);
   const [friendWorlds, setFriendWorlds] = useState<VirtualWorld[]>([]);
   const [activeWorld, setActiveWorld] = useState<VirtualWorld | null>(null);
@@ -1429,14 +1507,32 @@ export const WorldsAndBuilderView: React.FC<{
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  const loadWorlds = async () => {
+  const loadWorlds = async (targetWorldId?: string | null) => {
     try {
       const res = await apiFetch<{ myWorlds: VirtualWorld[]; friendWorlds: VirtualWorld[] }>('/api/worlds');
       setMyWorlds(res.myWorlds);
       setFriendWorlds(res.friendWorlds);
+      const wantedId = targetWorldId ?? initialWorldId;
+      if (wantedId) {
+        const mine = res.myWorlds.find((w) => w.id === wantedId);
+        if (mine) {
+          setActiveWorld(mine);
+          setIsOwner(true);
+          setSelectedObjId(mine.objects[0]?.id ?? null);
+          return;
+        }
+        const friend = res.friendWorlds.find((w) => w.id === wantedId);
+        if (friend) {
+          setActiveWorld(friend);
+          setIsOwner(false);
+          setSelectedObjId(null);
+          return;
+        }
+      }
       if (!activeWorld && res.myWorlds[0]) {
         setActiveWorld(res.myWorlds[0]);
         setIsOwner(true);
+        setSelectedObjId(res.myWorlds[0].objects[0]?.id ?? null);
       }
     } catch {
       // handled gracefully
@@ -1444,8 +1540,8 @@ export const WorldsAndBuilderView: React.FC<{
   };
 
   useEffect(() => {
-    loadWorlds();
-  }, []);
+    loadWorlds(initialWorldId);
+  }, [initialWorldId]);
 
   const hasBothPortals = Boolean(
     activeWorld?.objects.some((o) => o.type === 'portal_blue') &&
@@ -1725,7 +1821,8 @@ export const WorldsAndBuilderView: React.FC<{
                 : 'bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
             }`}
           >
-            Friend: {fw.ownerName?.split(' ')[0]}’s {fw.name}
+            Friend: {fw.ownerName ? `${fw.ownerName.split(' ')[0]}’s ` : ''}
+            {fw.name}
           </button>
         ))}
       </div>
@@ -1748,7 +1845,9 @@ export const WorldsAndBuilderView: React.FC<{
               connectedBedroom={{
                 wallColor: '#F4EFE6',
                 floorStyle: 'oak',
-                ownerName: isOwner ? user?.displayName?.split(' ')[0] : activeWorld.ownerName?.split(' ')[0],
+                ownerName: isOwner
+                  ? user?.displayName?.split(' ')[0] || undefined
+                  : activeWorld.ownerName?.split(' ')[0] || undefined,
               }}
               warpTrigger={warpTrigger}
               titleBadge={`${activeWorld.name} · ${activeWorld.objects.length} Blocks · Bedroom Core Connected`}
@@ -1759,7 +1858,7 @@ export const WorldsAndBuilderView: React.FC<{
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3.5">
               <div className="flex items-center justify-between">
                 <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                  {isOwner ? 'World & Modular Builder' : `Visiting ${activeWorld.ownerName}`}
+                  {isOwner ? 'World & Modular Builder' : `Visiting ${activeWorld.ownerName || 'Friend'}`}
                 </h2>
                 {isOwner && (
                   <button
@@ -1791,12 +1890,17 @@ export const WorldsAndBuilderView: React.FC<{
                       <label className="block text-xs text-slate-500 mb-1">World Type (10)</label>
                       <select
                         value={activeWorld.worldType}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const nextType = e.target.value as VirtualWorld['worldType'];
+                          const meta = WORLD_TYPES.find((wt) => wt.id === nextType);
                           setActiveWorld({
                             ...activeWorld,
-                            worldType: e.target.value as VirtualWorld['worldType'],
-                          })
-                        }
+                            worldType: nextType,
+                          });
+                          setStatusMsg(
+                            `Switched world style to ${meta?.label || nextType}. Click "+ Add Signature Prop" below or Save World!`
+                          );
+                        }}
                         className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
                       >
                         {WORLD_TYPES.map((wt) => (
@@ -1824,6 +1928,20 @@ export const WorldsAndBuilderView: React.FC<{
                       </select>
                     </div>
                   </div>
+                  {(() => {
+                    const wt = WORLD_TYPES.find((w) => w.id === activeWorld.worldType);
+                    const sigObj = wt ? WORLD_OBJECTS.find((o) => o.type === wt.defaultObj) : null;
+                    if (!wt || !sigObj) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => addWorldObj(sigObj)}
+                        className="w-full px-3 py-2 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-[#1D4ED8] dark:text-sky-300 text-xs font-semibold hover:bg-blue-100 dark:hover:bg-blue-950/60"
+                      >
+                        + Add {wt.label} Signature Prop ({sigObj.label})
+                      </button>
+                    );
+                  })()}
                   <div>
                     <label className="block text-xs text-slate-500 mb-1">World Privacy</label>
                     <select
@@ -1961,7 +2079,7 @@ export const WorldsAndBuilderView: React.FC<{
               ) : (
                 <div className="space-y-3">
                   <p className="text-sm text-slate-600 dark:text-slate-300">
-                    Exploring {activeWorld.ownerName}’s expanded house & world! Walk around with WASD, warp through their Blue & Orange Portals, or click their Bedroom Core to step inside.
+                    Exploring {activeWorld.ownerName || 'Bestie'}’s expanded house & world! Walk around with WASD, warp through their Blue & Orange Portals, or click their Bedroom Core to step inside.
                   </p>
                   {hasBothPortals && (
                     <button
@@ -2805,7 +2923,7 @@ export const DigitalArcadeView: React.FC<{ user: AuthUser; onRefreshDashboard?: 
   }, []);
 
   const recordScore = async (gameKey: ArcadeGameKey, score: number) => {
-    if (user.role !== 'student') return;
+    if (user.role !== 'student' && user.role !== 'guest') return;
     try {
       const res = await apiFetch<{ ok: boolean; newlyUnlockedBadges?: string[] }>('/api/arcade/score', {
         method: 'POST',
@@ -2987,17 +3105,26 @@ const WEEKLY_UNLOCK_CHOICES = [
   { key: 'botanical-greenhouse', title: 'Botanical Greenhouse Pack', desc: 'Sunlit ferns & garden planters for your Treehouse.' },
 ];
 
+const BESTIE_GOAL_TEMPLATES: Array<{ title: string; goalType: BestieSharedGoal['goalType'] }> = [
+  { title: 'Review homework planner together before 4 PM', goalType: 'study' },
+  { title: 'Give 3 genuine compliments to classmates this week', goalType: 'kindness' },
+  { title: 'Build a linked Blue & Orange Portal courtyard together', goalType: 'creative' },
+  { title: 'Check into every class period on time for 5 days', goalType: 'habit' },
+];
+
 export const FriendsAndBestieView: React.FC<{
   mode: 'friends' | 'bestie-accountability' | 'achievements';
   user: AuthUser;
   dashboardAchievements: AchievementItem[];
   onRefreshDashboard: () => void;
   onNavigate: (sec: AppSection) => void;
+  onVisitFriendRoom?: (friendStudentId: string) => void;
   onOpenSafetyReport: () => void;
-}> = ({ mode, user, dashboardAchievements, onRefreshDashboard, onNavigate, onOpenSafetyReport }) => {
+}> = ({ mode, user, dashboardAchievements, onRefreshDashboard, onNavigate, onVisitFriendRoom, onOpenSafetyReport }) => {
   const [friends, setFriends] = useState<FriendConnection[]>([]);
   const [peers, setPeers] = useState<Array<{ id: string; display_name: string; grade: string }>>([]);
   const [goals, setGoals] = useState<BestieSharedGoal[]>([]);
+  const [goalFilter, setGoalFilter] = useState<'all' | 'active' | 'completed'>('all');
   const [goalTitle, setGoalTitle] = useState('');
   const [goalType, setGoalType] = useState<BestieSharedGoal['goalType']>('kindness');
   const [partnerId, setPartnerId] = useState('');
@@ -3005,7 +3132,7 @@ export const FriendsAndBestieView: React.FC<{
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadSocial = () => {
-    if (user.role !== 'student') return;
+    if (user.role !== 'student' && user.role !== 'guest') return;
     apiFetch<{
       friends: FriendConnection[];
       schoolPeers: Array<{ id: string; display_name: string; grade: string }>;
@@ -3030,10 +3157,37 @@ export const FriendsAndBestieView: React.FC<{
         method: 'POST',
         body: JSON.stringify({ friendStudentId, action }),
       });
-      setNotice(`Friend preference updated (${action}).`);
+      setNotice(
+        action === 'approve'
+          ? 'Classmate approved! You can now visit each other’s Digital Bedrooms and Creative Worlds.'
+          : action === 'block'
+          ? 'Friend connection blocked and room access paused.'
+          : 'Friend request sent.'
+      );
       loadSocial();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Unable to update friend preference.');
+    }
+  };
+
+  const toggleFriendPermission = async (
+    f: FriendConnection,
+    key: keyof FriendConnection['permissions']
+  ) => {
+    const nextPerms = { ...f.permissions, [key]: !f.permissions[key] };
+    try {
+      await apiFetch(`/api/friends/${f.friendStudentId}/permissions`, {
+        method: 'PUT',
+        body: JSON.stringify(nextPerms),
+      });
+      setFriends((prev) =>
+        prev.map((item) =>
+          item.friendStudentId === f.friendStudentId ? { ...item, permissions: nextPerms } : item
+        )
+      );
+      setNotice(`Updated permissions for ${f.friendName || 'Bestie'}.`);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to update friend permissions.');
     }
   };
 
@@ -3051,6 +3205,25 @@ export const FriendsAndBestieView: React.FC<{
       onRefreshDashboard();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Unable to create Bestie goal.');
+    }
+  };
+
+  const toggleGoalStatus = async (goal: BestieSharedGoal) => {
+    const nextStatus = goal.status === 'completed' ? 'active' : 'completed';
+    try {
+      await apiFetch(`/api/bestie-goals/${goal.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      setNotice(
+        nextStatus === 'completed'
+          ? `Celebration! "${goal.title}" marked complete.`
+          : `"${goal.title}" reopened as active.`
+      );
+      loadSocial();
+      onRefreshDashboard();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to update goal status.');
     }
   };
 
@@ -3183,13 +3356,38 @@ export const FriendsAndBestieView: React.FC<{
   }
 
   if (mode === 'bestie-accountability') {
+    const filteredGoals = goals.filter((g) => goalFilter === 'all' || g.status === goalFilter);
     return (
       <div className="space-y-6">
-        <div>
-          <p className="text-xs text-slate-500">
-            Help Each Other Become Better Without Tearing Each Other Down · Zero Public Rankings or Shaming
-          </p>
-          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">Bestie Accountability</h1>
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+          <div>
+            <p className="text-xs text-slate-500">
+              Help Each Other Become Better Without Tearing Each Other Down · Zero Public Rankings or Shaming
+            </p>
+            <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">Bestie Accountability</h1>
+          </div>
+          <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#081738] border border-slate-200 dark:border-sky-400/20">
+            {(
+              [
+                ['all', `All (${goals.length})`],
+                ['active', `Active (${goals.filter((g) => g.status === 'active').length})`],
+                ['completed', `Completed (${goals.filter((g) => g.status === 'completed').length})`],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setGoalFilter(key)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold min-h-[34px] ${
+                  goalFilter === key
+                    ? 'byb-glossy-btn text-white'
+                    : 'text-slate-600 dark:text-blue-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {notice && (
@@ -3204,6 +3402,24 @@ export const FriendsAndBestieView: React.FC<{
             className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4 h-fit"
           >
             <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">Start a Shared Goal</h2>
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-slate-500">Quick-Pick Goal Ideas</div>
+              <div className="flex flex-wrap gap-1.5">
+                {BESTIE_GOAL_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.title}
+                    type="button"
+                    onClick={() => {
+                      setGoalTitle(tpl.title);
+                      setGoalType(tpl.goalType);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 text-[11px] text-slate-700 dark:text-slate-200 text-left"
+                  >
+                    + {tpl.title}
+                  </button>
+                ))}
+              </div>
+            </div>
             <div>
               <label className="block text-xs font-medium text-slate-500 mb-1">Goal Title</label>
               <input
@@ -3242,7 +3458,7 @@ export const FriendsAndBestieView: React.FC<{
                     .filter((f) => f.status === 'approved')
                     .map((f) => (
                       <option key={f.friendStudentId} value={f.friendStudentId}>
-                        {f.friendName}
+                        {f.friendName || 'Bestie'}
                       </option>
                     ))}
                 </select>
@@ -3257,51 +3473,84 @@ export const FriendsAndBestieView: React.FC<{
           </form>
 
           <div className="lg:col-span-7 space-y-4">
-            {goals.map((g) => (
-              <div
-                key={g.id}
-                className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="text-xs text-slate-500">
-                      {g.goalType} · {g.creatorName}
-                      {g.partnerName ? ` + ${g.partnerName}` : ''}
-                    </div>
-                    <h3 className="font-display text-base font-bold text-slate-900 dark:text-white mt-0.5">{g.title}</h3>
-                  </div>
-                  <HeartHandshake className="w-5 h-5 text-emerald-600 shrink-0" />
-                </div>
-
-                {g.encouragements.length > 0 && (
-                  <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-                    {g.encouragements.map((enc, idx) => (
-                      <div key={idx} className="text-xs bg-slate-50 dark:bg-slate-800/70 p-2.5 rounded-lg">
-                        <span className="font-semibold text-slate-900 dark:text-white">{enc.fromName}:</span>{' '}
-                        <span className="text-slate-700 dark:text-slate-300">{enc.message}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="flex gap-2 pt-1">
-                  <input
-                    type="text"
-                    value={encourageMap[g.id] || ''}
-                    onChange={(e) => setEncourageMap((prev) => ({ ...prev, [g.id]: e.target.value }))}
-                    placeholder="Send a kind, specific encouragement note..."
-                    className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
-                  />
+            {filteredGoals.length === 0 ? (
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-6 text-center space-y-2">
+                <p className="text-sm text-slate-600 dark:text-slate-300">
+                  {goalFilter === 'completed'
+                    ? 'No completed Bestie goals yet — mark an active goal complete when you hit your milestone!'
+                    : 'No Bestie goals here yet. Pick an idea on the left to start one!'}
+                </p>
+                {goalFilter !== 'all' && (
                   <button
                     type="button"
-                    onClick={() => sendEncouragement(g.id)}
-                    className="px-3.5 py-2 rounded-lg bg-emerald-700 text-white text-xs font-medium min-h-[40px]"
+                    onClick={() => setGoalFilter('all')}
+                    className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold"
                   >
-                    Encourage
+                    Show All Goals ({goals.length})
                   </button>
-                </div>
+                )}
               </div>
-            ))}
+            ) : (
+              filteredGoals.map((g) => (
+                <div
+                  key={g.id}
+                  className={`rounded-2xl border p-5 space-y-3 ${
+                    g.status === 'completed'
+                      ? 'bg-emerald-50/40 dark:bg-emerald-950/20 border-emerald-300 dark:border-emerald-800'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-xs text-slate-500 capitalize">
+                        {g.goalType} · {g.status} · {g.creatorName || 'Student'}
+                        {g.partnerName ? ` + ${g.partnerName}` : ''}
+                      </div>
+                      <h3 className="font-display text-base font-bold text-slate-900 dark:text-white mt-0.5">{g.title}</h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleGoalStatus(g)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0 min-h-[34px] ${
+                        g.status === 'completed'
+                          ? 'border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                          : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                      }`}
+                    >
+                      {g.status === 'completed' ? 'Reopen' : 'Mark Complete'}
+                    </button>
+                  </div>
+
+                  {g.encouragements.length > 0 && (
+                    <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      {g.encouragements.map((enc, idx) => (
+                        <div key={idx} className="text-xs bg-slate-50 dark:bg-slate-800/70 p-2.5 rounded-lg">
+                          <span className="font-semibold text-slate-900 dark:text-white">{enc.fromName || 'Bestie'}:</span>{' '}
+                          <span className="text-slate-700 dark:text-slate-300">{enc.message}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={encourageMap[g.id] || ''}
+                      onChange={(e) => setEncourageMap((prev) => ({ ...prev, [g.id]: e.target.value }))}
+                      placeholder="Send a kind, specific encouragement note..."
+                      className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[40px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => sendEncouragement(g.id)}
+                      className="px-3.5 py-2 rounded-lg bg-emerald-700 text-white text-xs font-medium min-h-[40px]"
+                    >
+                      Encourage
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         </div>
       </div>
@@ -3346,43 +3595,78 @@ export const FriendsAndBestieView: React.FC<{
               {friends.map((f) => (
                 <div
                   key={f.id}
-                  className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3"
                 >
-                  <div>
-                    <div className="font-semibold text-sm text-slate-900 dark:text-white">
-                      {f.friendName} · {f.friendGrade || 'Student'}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="font-semibold text-sm text-slate-900 dark:text-white">
+                        {f.friendName || 'Bestie'} · {f.friendGrade || 'Student'}
+                      </div>
+                      <div className="text-xs text-slate-500 mt-0.5 capitalize">
+                        Status: {f.status} · Click any permission below to toggle access
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-500 mt-0.5">
-                      Status: {f.status} · Room Visits: {f.permissions.allowRoomVisit ? 'On' : 'Off'} · Co-op Games:{' '}
-                      {f.permissions.allowCoopGames ? 'On' : 'Off'}
+                    <div className="flex flex-wrap gap-2">
+                      {f.status === 'approved' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onVisitFriendRoom
+                              ? onVisitFriendRoom(f.friendStudentId)
+                              : onNavigate('digital-bedroom')
+                          }
+                          className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold min-h-[36px]"
+                        >
+                          Visit {f.friendName ? `${f.friendName.split(' ')[0]}’s` : 'Bestie’s'} Room
+                        </button>
+                      )}
+                      {f.status !== 'blocked' ? (
+                        <button
+                          type="button"
+                          onClick={() => updateFriend(f.friendStudentId, 'block')}
+                          className="px-3 py-1.5 rounded-lg border border-red-300 text-red-700 dark:text-red-400 text-xs font-medium min-h-[36px]"
+                        >
+                          Block
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => updateFriend(f.friendStudentId, 'approve')}
+                          className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-medium min-h-[36px]"
+                        >
+                          Re-Approve
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('digital-bedroom')}
-                      className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium min-h-[36px]"
-                    >
-                      Visit Room
-                    </button>
-                    {f.status !== 'blocked' ? (
-                      <button
-                        type="button"
-                        onClick={() => updateFriend(f.friendStudentId, 'block')}
-                        className="px-3 py-1.5 rounded-lg border border-red-300 text-red-700 dark:text-red-400 text-xs font-medium min-h-[36px]"
-                      >
-                        Block
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => updateFriend(f.friendStudentId, 'approve')}
-                        className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-medium min-h-[36px]"
-                      >
-                        Re-Approve
-                      </button>
-                    )}
-                  </div>
+                  {f.status === 'approved' && (
+                    <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      {(
+                        [
+                          ['allowRoomVisit', 'Room Visits'],
+                          ['allowWorldVisit', 'World Visits'],
+                          ['allowCoopGames', 'Co-op Games'],
+                          ['allowSharedGoals', 'Shared Goals'],
+                        ] as const
+                      ).map(([permKey, permLabel]) => {
+                        const enabled = f.permissions[permKey];
+                        return (
+                          <button
+                            key={permKey}
+                            type="button"
+                            onClick={() => toggleFriendPermission(f, permKey)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                              enabled
+                                ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-300 dark:border-blue-700 text-[#1D4ED8] dark:text-sky-300'
+                                : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500'
+                            }`}
+                          >
+                            {permLabel}: {enabled ? 'On' : 'Off'}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

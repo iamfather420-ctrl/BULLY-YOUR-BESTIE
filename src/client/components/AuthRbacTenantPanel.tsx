@@ -55,6 +55,12 @@ export const AuthRbacTenantPanel: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [createdKeyOnce, setCreatedKeyOnce] = useState<{ apiKey: string; name: string; keyPrefix: string } | null>(
     null
   );
+  const [issuedResetToken, setIssuedResetToken] = useState<{
+    email: string;
+    resetToken: string;
+    expiresAt: string;
+  } | null>(null);
+  const [resetBusyId, setResetBusyId] = useState<string | null>(null);
 
   // Live directory test output
   const [directoryPreview, setDirectoryPreview] = useState<string | null>(null);
@@ -104,7 +110,7 @@ export const AuthRbacTenantPanel: React.FC<{ user: AuthUser }> = ({ user }) => {
         }),
       });
       setFeedback(
-        `Updated ${targetUser.displayName} to "${nextRole}" and revoked ${res.revokedSessions} active session(s).`
+        `Updated ${targetUser.displayName || targetUser.email} to "${nextRole}" and revoked ${res.revokedSessions} active session(s).`
       );
       await loadAll();
     } catch (err) {
@@ -130,13 +136,48 @@ export const AuthRbacTenantPanel: React.FC<{ user: AuthUser }> = ({ user }) => {
         }),
       });
       setFeedback(
-        `${targetUser.displayName} is now ${nextActive ? 'ACTIVE' : 'DISABLED'}${
+        `${targetUser.displayName || targetUser.email} is now ${nextActive ? 'ACTIVE' : 'DISABLED'}${
           res.revokedSessions ? ` (${res.revokedSessions} active sessions revoked)` : ''
         }.`
       );
       await loadAll();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to change user status.');
+    }
+  };
+
+  const handleIssuePasswordReset = async (u: TenantUserSummary) => {
+    setErrorMsg(null);
+    setFeedback(null);
+    setIssuedResetToken(null);
+    setResetBusyId(u.id);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        resetToken: string;
+        expiresAt: string;
+        revokedSessions: number;
+      }>(`/api/admin/users/${u.id}/password-reset-token`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: `Admin password recovery issued for ${u.email}`,
+          ttlMinutes: 30,
+          requireResetImmediately: true,
+        }),
+      });
+      setIssuedResetToken({
+        email: u.email,
+        resetToken: res.resetToken,
+        expiresAt: res.expiresAt,
+      });
+      setFeedback(
+        `Issued single-use 30-minute password recovery token for ${u.email} (revoked ${res.revokedSessions} session(s)).`
+      );
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to issue password reset token.');
+    } finally {
+      setResetBusyId(null);
     }
   };
 
@@ -292,6 +333,37 @@ export const AuthRbacTenantPanel: React.FC<{ user: AuthUser }> = ({ user }) => {
             {errorMsg}
           </div>
         )}
+        {issuedResetToken && (
+          <div className="p-4 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-300 dark:border-sky-700 text-xs space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-bold text-sky-950 dark:text-sky-100 inline-flex items-center gap-1.5">
+                <KeyRound className="w-4 h-4 text-sky-500" />
+                One-Time Password Recovery Token for {issuedResetToken.email}
+              </span>
+              <span className="font-mono text-[11px] text-sky-700 dark:text-sky-300">
+                Expires {new Date(issuedResetToken.expiresAt).toLocaleTimeString()}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="flex-1 px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800 font-mono text-xs text-slate-900 dark:text-sky-200 break-all">
+                {issuedResetToken.resetToken}
+              </code>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(issuedResetToken.resetToken).catch(() => {});
+                  setFeedback(`Copied recovery token for ${issuedResetToken.email} to clipboard.`);
+                }}
+                className="px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold inline-flex items-center gap-1"
+              >
+                <Copy className="w-3.5 h-3.5" /> Copy Token
+              </button>
+            </div>
+            <p className="text-[11px] text-sky-800 dark:text-sky-300">
+              Share this single-use token securely with the account holder. They can enter it under “Have a password recovery token?” on the sign-in screen.
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Current Tenant Policy Card */}
@@ -397,21 +469,23 @@ export const AuthRbacTenantPanel: React.FC<{ user: AuthUser }> = ({ user }) => {
               {tenantUsers.map((u) => (
                 <tr key={u.id} className="border-b border-slate-100 dark:border-slate-800/60">
                   <td className="py-2.5 pr-3">
-                    <div className="font-semibold text-slate-900 dark:text-white">{u.displayName}</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">{u.displayName || 'Unclaimed Account'}</div>
                     <div className="font-mono text-[11px] text-slate-500">{u.email}</div>
                   </td>
                   <td className="py-2.5 pr-3">
                     <select
-                      aria-label={`Role for ${u.displayName}`}
+                      aria-label={`Role for ${u.displayName || u.email}`}
                       value={u.role}
-                      disabled={u.id === user.id}
+                      disabled={u.id === user.id || u.role === 'guest'}
                       onChange={(e) => handleRoleChange(u, e.target.value as UserRole)}
                       className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs disabled:opacity-50"
                     >
                       <option value="student">student</option>
                       <option value="teacher">teacher</option>
                       <option value="parent">parent</option>
+                      <option value="school">school</option>
                       <option value="admin">admin</option>
+                      {u.role === 'guest' && <option value="guest">guest</option>}
                     </select>
                   </td>
                   <td className="py-2.5 pr-3 font-mono">
@@ -424,13 +498,26 @@ export const AuthRbacTenantPanel: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <td className="py-2.5 pr-3 font-mono tabular-nums">{u.activeSessions}</td>
                   <td className="py-2.5">
                     {u.id !== user.id ? (
-                      <button
-                        type="button"
-                        onClick={() => handleToggleUserStatus(u)}
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-                      >
-                        {u.isActive ? 'Disable & Revoke' : 'Re-Activate'}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleUserStatus(u)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          {u.isActive ? 'Disable & Revoke' : 'Re-Activate'}
+                        </button>
+                        {u.isActive && u.role !== 'guest' && (
+                          <button
+                            type="button"
+                            disabled={resetBusyId === u.id}
+                            onClick={() => handleIssuePasswordReset(u)}
+                            className="px-2.5 py-1.5 rounded-lg border border-sky-400/50 text-sky-700 dark:text-sky-300 text-xs font-medium hover:bg-sky-50 dark:hover:bg-sky-950/40 inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            {resetBusyId === u.id ? 'Issuing...' : 'Issue Reset Token'}
+                          </button>
+                        )}
+                      </div>
                     ) : (
                       <span className="text-slate-400 font-mono">Current Admin</span>
                     )}

@@ -17,6 +17,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { apiFetch } from '../api';
+import { playUiTone, triggerCelebrationBurst } from '../interactionFx';
 import type { CampusMapData, CampusMapEdge, CampusMapNode, CampusRouteResult } from '../../shared/types';
 
 function formatWalkTime(seconds: number): string {
@@ -57,6 +58,8 @@ export const InteractiveCampusMap: React.FC<{
   const [query, setQuery] = useState('');
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [hoveredEdge, setHoveredEdge] = useState<CampusMapEdge | null>(null);
   const [checkingInId, setCheckingInId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const dragRef = useRef<{ active: boolean; startX: number; startY: number; origX: number; origY: number }>({
@@ -78,11 +81,19 @@ export const InteractiveCampusMap: React.FC<{
       setMapData(data);
       setActiveRoute(data.activeRoute ?? null);
 
-      const defaultFrom = activePeriodId || data.currentPeriodId || data.nodes.find((n) => n.kind === 'agenda_room')?.id || 'zone-quad';
-      const defaultTo = data.nextPeriodId || data.nodes.find((n) => n.kind === 'agenda_room' && n.id !== defaultFrom)?.id || 'zone-library';
+      const agendaNodes = data.nodes.filter((n) => n.kind === 'agenda_room');
+      const defaultFrom = activePeriodId || data.currentPeriodId || agendaNodes[0]?.id || 'zone-quad';
+      const fromIdx = agendaNodes.findIndex((n) => n.id === defaultFrom);
+      const nextAgendaAfterFrom =
+        fromIdx >= 0 && agendaNodes.length > 1 ? agendaNodes[(fromIdx + 1) % agendaNodes.length]?.id : null;
+      const defaultTo =
+        (data.nextPeriodId && data.nextPeriodId !== defaultFrom ? data.nextPeriodId : null) ||
+        nextAgendaAfterFrom ||
+        agendaNodes.find((n) => n.id !== defaultFrom)?.id ||
+        'zone-library';
 
       setRouteFromId((prev) => (prev && data.nodes.some((n) => n.id === prev) ? prev : defaultFrom));
-      setRouteToId((prev) => (prev && data.nodes.some((n) => n.id === prev) ? prev : defaultTo));
+      setRouteToId((prev) => (prev && prev !== defaultFrom && data.nodes.some((n) => n.id === prev) ? prev : defaultTo));
       setSelectedId((prev) => (prev && data.nodes.some((n) => n.id === prev) ? prev : defaultFrom));
     } catch {
       // handled cleanly
@@ -201,6 +212,7 @@ export const InteractiveCampusMap: React.FC<{
   }, [activeRoute]);
 
   const focusNode = (node: CampusMapNode) => {
+    playUiTone('tap');
     setSelectedId(node.id);
     if (node.kind === 'agenda_room') {
       onSelectPeriod?.(node.id);
@@ -212,6 +224,7 @@ export const InteractiveCampusMap: React.FC<{
 
   const resetNextClassRoute = () => {
     if (!mapData) return;
+    playUiTone('tap');
     if (mapData.currentPeriodId) setRouteFromId(mapData.currentPeriodId);
     if (mapData.nextPeriodId) setRouteToId(mapData.nextPeriodId);
     setFeedback('Route reset to your next scheduled class transition.');
@@ -219,6 +232,7 @@ export const InteractiveCampusMap: React.FC<{
   };
 
   const toggleWalkwayBlocked = (edge: CampusMapEdge) => {
+    playUiTone('tap');
     setCustomBlockedEdges((prev) => {
       const exists = prev.includes(edge.id);
       const next = exists ? prev.filter((id) => id !== edge.id) : [...prev, edge.id];
@@ -232,12 +246,15 @@ export const InteractiveCampusMap: React.FC<{
     });
   };
 
-  const handleCheckIn = async (node: CampusMapNode) => {
+  const handleCheckIn = async (node: CampusMapNode, ev?: React.MouseEvent<HTMLButtonElement>) => {
     if (!onCheckInPeriod || node.kind !== 'agenda_room') return;
+    const anchor = ev?.currentTarget ?? null;
     setCheckingInId(node.id);
     setFeedback(null);
     try {
       await onCheckInPeriod(node.id);
+      playUiTone('success');
+      triggerCelebrationBurst(anchor, 'emerald');
       setFeedback(`Checked in for ${node.title}! +15 XP added.`);
       await loadMap();
     } catch {
@@ -524,12 +541,15 @@ export const InteractiveCampusMap: React.FC<{
                 const b = nodeById.get(edge.to);
                 if (!a || !b) return null;
                 const isOnRoute = activeEdgeSet.has(edge.id);
+                const isHoveredEdge = hoveredEdge?.id === edge.id;
                 const midX = (a.x + b.x) / 2;
                 const midY = (a.y + b.y) / 2;
 
                 return (
                   <g
                     key={edge.id}
+                    onMouseEnter={() => setHoveredEdge(edge)}
+                    onMouseLeave={() => setHoveredEdge((curr) => (curr?.id === edge.id ? null : curr))}
                     onClick={(e) => {
                       e.stopPropagation();
                       toggleWalkwayBlocked(edge);
@@ -555,6 +575,8 @@ export const InteractiveCampusMap: React.FC<{
                       stroke={
                         edge.blocked
                           ? '#EF4444'
+                          : isHoveredEdge
+                          ? '#0EA5E9'
                           : isOnRoute
                           ? '#10B981'
                           : !edge.accessible && accessibleOnly
@@ -563,10 +585,20 @@ export const InteractiveCampusMap: React.FC<{
                           ? '#94A3B8'
                           : '#CBD5E1'
                       }
-                      strokeWidth={edge.blocked ? 3.5 : isOnRoute ? 6 : edge.walkwayType === 'courtyard_ring' ? 4 : 3}
+                      strokeWidth={
+                        isHoveredEdge
+                          ? 6.5
+                          : edge.blocked
+                          ? 3.5
+                          : isOnRoute
+                          ? 6
+                          : edge.walkwayType === 'courtyard_ring'
+                          ? 4
+                          : 3
+                      }
                       strokeDasharray={edge.blocked ? '5 4' : !edge.accessible && accessibleOnly ? '3 5' : undefined}
                       strokeLinecap="round"
-                      opacity={edge.blocked ? 0.9 : isOnRoute ? 0.95 : !edge.accessible && accessibleOnly ? 0.5 : 0.72}
+                      opacity={edge.blocked ? 0.9 : isHoveredEdge || isOnRoute ? 0.98 : !edge.accessible && accessibleOnly ? 0.5 : 0.72}
                     />
                     {/* Blocked walkway barrier icon */}
                     {edge.blocked && (
@@ -580,9 +612,18 @@ export const InteractiveCampusMap: React.FC<{
                 );
               })}
 
-              {/* Highlighted Shortest-Path Polyline along Connected Walkways */}
+              {/* Highlighted Shortest-Path Polyline along Connected Walkways with live directional flow */}
               {routePolylinePoints && (
                 <g>
+                  <polyline
+                    points={routePolylinePoints}
+                    fill="none"
+                    stroke="#34D399"
+                    strokeWidth="7.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    opacity="0.24"
+                  />
                   <polyline
                     points={routePolylinePoints}
                     fill="none"
@@ -592,6 +633,7 @@ export const InteractiveCampusMap: React.FC<{
                     strokeLinecap="round"
                     strokeLinejoin="round"
                     markerEnd="url(#route-arrow)"
+                    className="byb-route-flow"
                   />
                 </g>
               )}
@@ -618,6 +660,7 @@ export const InteractiveCampusMap: React.FC<{
               {navigableNodes.map((node) => {
                 const isVisible = filteredNodes.some((f) => f.id === node.id);
                 const isSelected = selectedNode?.id === node.id;
+                const isHovered = hoveredNodeId === node.id;
                 const isStart = routeFromId === node.id;
                 const isDest = routeToId === node.id;
                 const isClass = node.kind === 'agenda_room';
@@ -627,6 +670,8 @@ export const InteractiveCampusMap: React.FC<{
                   <g
                     key={node.id}
                     transform={`translate(${node.x}, ${node.y})`}
+                    onMouseEnter={() => setHoveredNodeId(node.id)}
+                    onMouseLeave={() => setHoveredNodeId((curr) => (curr === node.id ? null : curr))}
                     onClick={(e) => {
                       e.stopPropagation();
                       focusNode(node);
@@ -634,9 +679,9 @@ export const InteractiveCampusMap: React.FC<{
                     className="cursor-pointer transition-opacity"
                     opacity={isVisible ? 1 : 0.28}
                   >
-                    {(isSelected || isStart || isDest) && (
+                    {(isSelected || isStart || isDest || isHovered) && (
                       <circle
-                        r={radius + 7}
+                        r={radius + (isHovered && !isSelected ? 9 : 7)}
                         fill="none"
                         stroke={
                           node.isBlocked
@@ -645,10 +690,13 @@ export const InteractiveCampusMap: React.FC<{
                             ? '#10B981'
                             : isStart
                             ? '#1D4ED8'
+                            : isHovered
+                            ? '#0EA5E9'
                             : '#6366F1'
                         }
-                        strokeWidth="3"
+                        strokeWidth={isHovered ? '2.5' : '3'}
                         strokeDasharray={isDest ? '5 3' : undefined}
+                        opacity={isHovered && !isSelected && !isStart && !isDest ? 0.85 : 1}
                       />
                     )}
 
@@ -732,6 +780,20 @@ export const InteractiveCampusMap: React.FC<{
               })}
             </g>
           </svg>
+
+          {/* Live Walkway Hover Readout */}
+          {hoveredEdge && (
+            <div className="absolute bottom-12 left-3 z-10 px-3 py-1.5 rounded-xl bg-slate-900/92 text-white text-xs flex items-center gap-2 shadow-lg pointer-events-none">
+              <span
+                className="w-2 h-2 rounded-sm shrink-0"
+                style={{ backgroundColor: hoveredEdge.blocked ? '#EF4444' : '#38BDF8' }}
+              />
+              <span>
+                <strong>{hoveredEdge.walkwayName}</strong> · {hoveredEdge.distanceMeters}m ·{' '}
+                {hoveredEdge.blocked ? 'Closed (click to reopen)' : 'Open (click to test detour)'}
+              </span>
+            </div>
+          )}
 
           {/* Bottom Map Legend */}
           <div className="px-4 py-2.5 bg-white/90 dark:bg-slate-900/90 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
@@ -900,16 +962,22 @@ export const InteractiveCampusMap: React.FC<{
                   </button>
                 )}
 
-                {selectedNode.kind === 'agenda_room' && onCheckInPeriod && !selectedNode.checkedInToday && !selectedNode.isBlocked && (
-                  <button
-                    type="button"
-                    disabled={checkingInId === selectedNode.id}
-                    onClick={() => handleCheckIn(selectedNode)}
-                    className="w-full px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-60 flex items-center justify-center gap-1.5"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    {checkingInId === selectedNode.id ? 'Checking In...' : 'Check In Now (+15 XP)'}
-                  </button>
+                {selectedNode.kind === 'agenda_room' && !selectedNode.checkedInToday && !selectedNode.isBlocked && (
+                  onCheckInPeriod ? (
+                    <button
+                      type="button"
+                      disabled={checkingInId === selectedNode.id}
+                      onClick={(e) => handleCheckIn(selectedNode, e)}
+                      className="byb-tactile-btn w-full px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-60 flex items-center justify-center gap-1.5"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      {checkingInId === selectedNode.id ? 'Checking In...' : 'Check In Now (+15 XP)'}
+                    </button>
+                  ) : (
+                    <div className="w-full px-3.5 py-2 rounded-xl bg-violet-50 dark:bg-violet-950/40 border border-violet-300 dark:border-violet-700 text-violet-900 dark:text-violet-200 text-xs font-semibold text-center">
+                      Auto-Attendance via Teacher Proximity Device
+                    </div>
+                  )
                 )}
 
                 {onAskMira && (

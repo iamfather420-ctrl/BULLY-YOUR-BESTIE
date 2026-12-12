@@ -49,10 +49,10 @@ export function getLibraryCuratorStatus(userId: string, schoolId: string, role: 
   if (row && row.can_curate_library === 1) {
     return { canCurate: true, curatorTitle: row.title };
   }
-  if (role === 'admin' || role === 'teacher') {
+  if (role === 'admin' || role === 'school' || role === 'teacher') {
     return {
       canCurate: true,
-      curatorTitle: role === 'admin' ? 'School Administrator' : 'Classroom Educator',
+      curatorTitle: role === 'admin' ? 'App Admin' : role === 'school' ? 'School Director' : 'Classroom Educator',
     };
   }
   return { canCurate: false, curatorTitle: null };
@@ -348,7 +348,7 @@ export function createLibraryRouter(): express.Router {
       now
     );
 
-    if (firstTimeCompletion && req.user!.role === 'student') {
+    if (firstTimeCompletion && (req.user!.role === 'student' || req.user!.role === 'guest')) {
       db.prepare(
         `INSERT INTO growth_records (id, student_id, category, title, evidence_type, evidence_id, timeframe_tag, documented_at)
          VALUES (?, ?, 'Literacy & Reading', ?, 'library_book', ?, '30-day', ?)`

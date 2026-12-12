@@ -1,4 +1,5 @@
 let memoryToken: string | null = null;
+let unauthorizedHandler: ((message: string) => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   memoryToken = token;
@@ -8,37 +9,67 @@ export function getAuthToken(): string | null {
   return memoryToken;
 }
 
+export function setUnauthorizedHandler(handler: ((message: string) => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+const AUTH_FORM_PATHS = [
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/admin-claim',
+  '/api/auth/password-reset/complete',
+  '/api/auth/guest',
+  '/api/auth/me',
+];
+
 export async function apiFetch<T = any>(
   url: string,
-  options: RequestInit = {}
+  options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<T> {
+  const { timeoutMs, ...fetchOptions } = options;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'X-Requested-With': 'byb-client',
-    ...(options.headers as Record<string, string> | undefined),
+    ...(fetchOptions.headers as Record<string, string> | undefined),
   };
   if (memoryToken) {
     headers.Authorization = `Bearer ${memoryToken}`;
   }
-  const res = await fetch(url, { credentials: 'same-origin', ...options, headers });
-  const contentType = res.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    if (!res.ok) {
-      throw new Error(`Request failed (${res.status})`);
+  const controller = typeof timeoutMs === 'number' && timeoutMs > 0 ? new AbortController() : null;
+  const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(url, {
+      credentials: 'same-origin',
+      ...fetchOptions,
+      headers,
+      signal: controller ? controller.signal : fetchOptions.signal,
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      if (!res.ok) {
+        throw new Error(`Request failed (${res.status})`);
+      }
+      return (await res.text()) as unknown as T;
     }
-    return (await res.text()) as unknown as T;
+    const data = await res.json();
+    if (!res.ok) {
+      const msg = data?.error || `Request failed (${res.status})`;
+      if (res.status === 401 && !AUTH_FORM_PATHS.some((p) => url.startsWith(p))) {
+        memoryToken = null;
+        unauthorizedHandler?.(msg);
+      }
+      const err = new Error(msg) as Error & {
+        status?: number;
+        payload?: any;
+      };
+      err.status = res.status;
+      err.payload = data;
+      throw err;
+    }
+    return data as T;
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
   }
-  const data = await res.json();
-  if (!res.ok) {
-    const err = new Error(data?.error || `Request failed (${res.status})`) as Error & {
-      status?: number;
-      payload?: any;
-    };
-    err.status = res.status;
-    err.payload = data;
-    throw err;
-  }
-  return data as T;
 }
 
 // Offline study materials & draft cache (strictly non-auth, non-secret local cache)

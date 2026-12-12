@@ -2,24 +2,36 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BookOpen,
+  Building2,
+  Calendar,
   CheckCircle2,
   ClipboardCheck,
+  Copy,
   Database,
   Download,
   FileSpreadsheet,
+  KeyRound,
   Lock,
+  MessageSquare,
   Play,
+  Plus,
   Printer,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Sliders,
   Trash2,
+  UserPlus,
   Users,
 } from 'lucide-react';
-import { apiFetch, getAuthToken } from '../api';
+import { apiFetch, getAuthToken, setAuthToken } from '../api';
+import { handleSpotlightLeave, handleSpotlightMove, playUiTone } from '../interactionFx';
 import type {
   AcceptanceTestResult,
   AccessibilityPrefs,
+  AppAdminConfig,
+  AppSection,
   ApprovalRequest,
   AuthUser,
   FeatureInventoryItem,
@@ -30,6 +42,11 @@ import { TeacherProximityAttendancePanel } from './ProximityAttendancePanel';
 import { ParentGpsVisibilityPanel, StudentLocationTransparencyCard } from './ParentGpsPanel';
 import { AdminSafeguardingGovernancePanel, EmergencyRecoveryPanel } from './EmergencyRecoveryPanel';
 import { AuthRbacTenantPanel } from './AuthRbacTenantPanel';
+import {
+  ClassroomWhiteboardView,
+  SchoolVideoBoardView,
+  TeacherVideoLessonStudioPanel,
+} from './GameSystemsViews';
 
 /* ============================================================================
  * 1. TEACHER & SCHOOL PORTAL
@@ -38,7 +55,17 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [data, setData] = useState<any>(null);
   const [attendanceData, setAttendanceData] = useState<{ today: string; roster: any[]; logs: any[] } | null>(null);
   const [tab, setTab] = useState<
-    'classrooms' | 'proximity' | 'emergency' | 'assignments' | 'submissions' | 'attendance' | 'announcements' | 'exceptions'
+    | 'classrooms'
+    | 'video-studio'
+    | 'whiteboard'
+    | 'video-board'
+    | 'proximity'
+    | 'emergency'
+    | 'assignments'
+    | 'submissions'
+    | 'attendance'
+    | 'announcements'
+    | 'exceptions'
   >('classrooms');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -66,6 +93,9 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [excType, setExcType] = useState('room_change');
   const [excNotes, setExcNotes] = useState('');
   const [excLoc, setExcLoc] = useState('');
+  const [enrollPick, setEnrollPick] = useState<Record<string, string>>({});
+  const [subFilter, setSubFilter] = useState<'all' | 'pending' | 'returned'>('all');
+  const [subSearch, setSubSearch] = useState('');
 
   const loadTeacher = async () => {
     try {
@@ -189,12 +219,58 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
         method: 'PATCH',
         body: JSON.stringify({ status }),
       });
+      playUiTone('tap');
       setStatusMsg(`Attendance entry marked "${status}" and teacher verification saved.`);
       loadTeacher();
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Unable to verify attendance entry.');
     }
   };
+
+  const enrollStudent = async (classroomId: string) => {
+    const studentId = enrollPick[classroomId];
+    if (!studentId) return;
+    try {
+      const res = await apiFetch<{ classroomName: string; studentName: string }>(
+        `/api/teacher/classrooms/${classroomId}/enroll`,
+        { method: 'POST', body: JSON.stringify({ studentId }) }
+      );
+      playUiTone('nav');
+      setStatusMsg(`Enrolled ${res.studentName} in ${res.classroomName}.`);
+      setEnrollPick((p) => ({ ...p, [classroomId]: '' }));
+      loadTeacher();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Unable to enroll student.');
+    }
+  };
+
+  const deleteTeacherResource = async (kind: 'assignments' | 'announcements' | 'schedule-exception', id: string, label: string) => {
+    try {
+      await apiFetch(`/api/teacher/${kind}/${id}`, { method: 'DELETE' });
+      playUiTone('tap');
+      setStatusMsg(`Removed ${label}.`);
+      loadTeacher();
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : `Unable to remove ${label}.`);
+    }
+  };
+
+  const teacherAssignments: any[] = data.assignments || [];
+  const pendingGradingCount = (data.submissions || []).filter((s: any) => !s.feedback).length;
+  const verifiedCheckinsCount = (attendanceData?.logs || []).filter((l: any) => l.verifiedBy).length;
+  const filteredSubmissions = (data.submissions || []).filter((s: any) => {
+    if (subFilter === 'pending' && s.feedback) return false;
+    if (subFilter === 'returned' && !s.feedback) return false;
+    const q = subSearch.trim().toLowerCase();
+    if (q) {
+      return (
+        String(s.studentName || '').toLowerCase().includes(q) ||
+        String(s.assignmentTitle || '').toLowerCase().includes(q) ||
+        String(s.subject || '').toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
 
   return (
     <div className="space-y-6">
@@ -205,11 +281,37 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
         <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">Teacher & School Portal</h1>
       </div>
 
+      {/* Live School-Scoped Teacher KPI Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        {[
+          { label: 'Active Classrooms', value: data.classrooms.length, accent: 'text-[#1D4ED8] dark:text-sky-400' },
+          { label: 'School Students', value: (data.students || []).length, accent: 'text-slate-900 dark:text-white' },
+          { label: 'Published Assignments', value: teacherAssignments.length, accent: 'text-slate-900 dark:text-white' },
+          {
+            label: 'Pending Grading',
+            value: pendingGradingCount,
+            accent: pendingGradingCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400',
+          },
+          { label: 'Verified Check-Ins', value: verifiedCheckinsCount, accent: 'text-emerald-700 dark:text-emerald-400' },
+        ].map((kpi) => (
+          <div
+            key={kpi.label}
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4"
+          >
+            <div className="text-xs text-slate-500">{kpi.label}</div>
+            <div className={`font-mono text-2xl font-bold mt-1 tabular-nums ${kpi.accent}`}>{kpi.value}</div>
+          </div>
+        ))}
+      </div>
+
       <div className="flex flex-wrap gap-2">
         {(
           [
             ['classrooms', `Classrooms (${data.classrooms.length})`],
-            ['proximity', 'Proximity Attendance (BLE)'],
+            ['video-studio', 'AI Video Lesson Studio'],
+            ['whiteboard', 'Interactive Whiteboard'],
+            ['video-board', 'School Video Board'],
+            ['proximity', 'Auto Proximity Attendance'],
             ['emergency', 'Emergency Recovery'],
             ['assignments', 'Post Assignment'],
             ['submissions', `Submissions & Grading (${data.submissions.length})`],
@@ -222,12 +324,12 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
             key={k}
             type="button"
             onClick={() => setTab(k)}
-            className={`px-4 py-2 rounded-lg text-xs font-medium min-h-[40px] ${
+            className={`px-4 py-2 rounded-lg text-xs font-semibold min-h-[40px] ${
               tab === k
                 ? k === 'emergency'
                   ? 'bg-rose-700 text-white'
-                  : 'bg-[#1D4ED8] text-white'
-                : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700'
+                  : 'byb-glossy-btn text-white'
+                : 'bg-white dark:bg-[#0D1330] border border-slate-200 dark:border-violet-400/25 text-slate-700 dark:text-indigo-200'
             }`}
           >
             {label}
@@ -244,18 +346,71 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
       {tab === 'classrooms' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-7 space-y-3">
-            {data.classrooms.map((c: any) => (
-              <div
-                key={c.id}
-                className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5"
-              >
-                <div className="text-xs text-slate-500">
-                  {c.subject} · {c.roomCode} · {c.studentCount} Enrolled Students
+            {data.classrooms.map((c: any) => {
+              const enrolledIds: string[] = c.enrolledStudentIds || [];
+              const enrolledStudents = (data.students || []).filter((st: any) => enrolledIds.includes(st.id));
+              const availableToEnroll = (data.students || []).filter((st: any) => !enrolledIds.includes(st.id));
+              return (
+                <div
+                  key={c.id}
+                  className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="text-xs text-slate-500">
+                        {c.subject} · {c.roomCode} · <span className="font-mono tabular-nums">{c.studentCount}</span> Enrolled Students
+                      </div>
+                      <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white mt-0.5">{c.name}</h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAsgClassId(c.id);
+                        setAsgSubject(c.subject);
+                        setTab('assignments');
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium hover:border-[#1D4ED8] min-h-[34px]"
+                    >
+                      Post Assignment →
+                    </button>
+                  </div>
+                  <p className="text-sm text-slate-600 dark:text-slate-300">{c.description}</p>
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                    <div className="text-[11px] font-semibold text-slate-500">
+                      Roster:{' '}
+                      {enrolledStudents.length > 0
+                        ? enrolledStudents.map((s: any) => `${s.display_name}${s.grade ? ` (${s.grade})` : ''}`).join(', ')
+                        : 'No students enrolled yet'}
+                    </div>
+                    {availableToEnroll.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        <select
+                          aria-label={`Enroll student in ${c.name}`}
+                          value={enrollPick[c.id] || ''}
+                          onChange={(e) => setEnrollPick((p) => ({ ...p, [c.id]: e.target.value }))}
+                          className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[36px]"
+                        >
+                          <option value="">Select school student to enroll…</option>
+                          {availableToEnroll.map((st: any) => (
+                            <option key={st.id} value={st.id}>
+                              {st.display_name} ({st.grade || 'Student'})
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!enrollPick[c.id]}
+                          onClick={() => enrollStudent(c.id)}
+                          className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1 min-h-[36px]"
+                        >
+                          <UserPlus className="w-3.5 h-3.5" /> Enroll
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
-                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white mt-0.5">{c.name}</h2>
-                <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">{c.description}</p>
-              </div>
-            ))}
+              );
+            })}
           </div>
           <form
             onSubmit={createClassroom}
@@ -309,84 +464,158 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
       {tab === 'emergency' && <EmergencyRecoveryPanel user={user} schoolStudents={data.students || []} />}
 
       {tab === 'assignments' && (
-        <form
-          onSubmit={createAssignment}
-          className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4 max-w-2xl"
-        >
-          <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-            Publish Assignment & Digital Worksheet
-          </h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">Classroom</label>
-              <select
-                value={asgClassId}
-                onChange={(e) => setAsgClassId(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
-              >
-                {data.classrooms.map((c: any) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <form
+            onSubmit={createAssignment}
+            className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4 h-fit"
+          >
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+              Publish Assignment & Digital Worksheet
+            </h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Classroom</label>
+                <select
+                  value={asgClassId}
+                  onChange={(e) => setAsgClassId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
+                >
+                  {data.classrooms.map((c: any) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Due Date</label>
+                <input
+                  type="date"
+                  value={asgDue}
+                  onChange={(e) => setAsgDue(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
+                />
+              </div>
             </div>
-            <div>
-              <label className="block text-xs text-slate-500 mb-1">Due Date</label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <input
-                type="date"
-                value={asgDue}
-                onChange={(e) => setAsgDue(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
+                type="text"
+                required
+                value={asgTitle}
+                onChange={(e) => setAsgTitle(e.target.value)}
+                placeholder="Assignment Title"
+                className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
+              />
+              <input
+                type="text"
+                value={asgSubject}
+                onChange={(e) => setAsgSubject(e.target.value)}
+                placeholder="Subject"
+                className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
               />
             </div>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <input
-              type="text"
-              required
-              value={asgTitle}
-              onChange={(e) => setAsgTitle(e.target.value)}
-              placeholder="Assignment Title"
-              className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
+            <textarea
+              rows={3}
+              value={asgInstr}
+              onChange={(e) => setAsgInstr(e.target.value)}
+              placeholder="Clear student-friendly instructions..."
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
             />
             <input
               type="text"
-              value={asgSubject}
-              onChange={(e) => setAsgSubject(e.target.value)}
-              placeholder="Subject"
-              className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
+              value={asgPrompt}
+              onChange={(e) => setAsgPrompt(e.target.value)}
+              placeholder="Optional interactive worksheet question"
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
             />
+            <button
+              type="submit"
+              className="w-full px-5 py-2.5 rounded-lg bg-[#1D4ED8] text-white text-sm font-medium min-h-[44px]"
+            >
+              Publish Assignment & Notify Class
+            </button>
+          </form>
+
+          <div className="lg:col-span-7 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Published Assignments ({teacherAssignments.length})
+              </h2>
+            </div>
+            {teacherAssignments.length === 0 ? (
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-6 text-sm text-slate-500">
+                No assignments published yet. Create your first classroom assignment on the left.
+              </div>
+            ) : (
+              teacherAssignments.map((a: any) => (
+                <div
+                  key={a.id}
+                  className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3"
+                >
+                  <div className="space-y-1">
+                    <div className="text-xs text-slate-500">
+                      {a.classroomName} · {a.subject} · Due <span className="font-mono">{a.dueDate}</span> ·{' '}
+                      <span className="font-mono font-semibold text-[#1D4ED8] dark:text-sky-400">
+                        {a.submissionCount} {a.submissionCount === 1 ? 'submission' : 'submissions'}
+                      </span>
+                    </div>
+                    <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">{a.title}</h3>
+                    {a.instructions && (
+                      <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2">{a.instructions}</p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => deleteTeacherResource('assignments', a.id, `assignment "${a.title}"`)}
+                    className="px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-800 text-red-700 dark:text-red-400 text-xs font-medium inline-flex items-center gap-1 shrink-0 min-h-[34px]"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Remove
+                  </button>
+                </div>
+              ))
+            )}
           </div>
-          <textarea
-            rows={3}
-            value={asgInstr}
-            onChange={(e) => setAsgInstr(e.target.value)}
-            placeholder="Clear student-friendly instructions..."
-            className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
-          />
-          <input
-            type="text"
-            value={asgPrompt}
-            onChange={(e) => setAsgPrompt(e.target.value)}
-            placeholder="Optional interactive worksheet question"
-            className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
-          />
-          <button
-            type="submit"
-            className="px-5 py-2.5 rounded-lg bg-[#1D4ED8] text-white text-sm font-medium min-h-[44px]"
-          >
-            Publish Assignment & Notify Class
-          </button>
-        </form>
+        </div>
       )}
 
       {tab === 'submissions' && (
         <div className="space-y-4">
-          {data.submissions.length === 0 ? (
-            <p className="text-sm text-slate-500">No student submissions yet.</p>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 w-fit">
+              {(
+                [
+                  ['all', `All (${data.submissions.length})`],
+                  ['pending', `Needs Grading (${pendingGradingCount})`],
+                  ['returned', `Returned (${data.submissions.length - pendingGradingCount})`],
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setSubFilter(k)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold min-h-[34px] ${
+                    subFilter === k ? 'bg-[#1D4ED8] text-white' : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            <input
+              type="search"
+              value={subSearch}
+              onChange={(e) => setSubSearch(e.target.value)}
+              placeholder="Filter by student, assignment, or subject..."
+              className="sm:w-72 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[38px]"
+            />
+          </div>
+
+          {filteredSubmissions.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-6 text-sm text-slate-500">
+              No student submissions match the current filter.
+            </div>
           ) : (
-            data.submissions.map((s: any) => (
+            filteredSubmissions.map((s: any) => (
               <div
                 key={s.id}
                 className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3"
@@ -401,7 +630,7 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
                     </h3>
                   </div>
                   {s.feedback && (
-                    <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                    <span className="text-xs font-mono font-semibold text-emerald-700 dark:text-emerald-400">
                       Returned: {s.feedback.gradeDisplay}
                     </span>
                   )}
@@ -409,6 +638,29 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
                 <p className="text-sm text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/70 p-3 rounded-xl">
                   {s.contentText || 'Worksheet answers submitted.'}
                 </p>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-slate-500 font-medium">Quick Rubric:</span>
+                  {[
+                    { grade: '100/100', note: 'Exemplary thinking and clear step-by-step work!' },
+                    { grade: '90/100', note: 'Strong effort and accurate reasoning. Keep it up!' },
+                    { grade: '80/100', note: 'Good progress—double-check your second step and try a quick reflection.' },
+                    { grade: 'Revise', note: 'Great start! Let’s review this together or ask Mira for a hint.' },
+                  ].map((preset) => (
+                    <button
+                      key={preset.grade}
+                      type="button"
+                      onClick={() =>
+                        setFbDrafts((p) => ({
+                          ...p,
+                          [s.id]: { comment: preset.note, grade: preset.grade },
+                        }))
+                      }
+                      className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 hover:border-[#1D4ED8] text-slate-700 dark:text-slate-200"
+                    >
+                      {preset.grade}
+                    </button>
+                  ))}
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                   <input
                     type="text"
@@ -588,12 +840,25 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
           </form>
           <div className="lg:col-span-7 space-y-3">
             {data.announcements.map((a: any) => (
-              <div key={a.id} className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4">
-                <div className="text-xs text-slate-500">
-                  {a.audience} · {a.author_name} · {a.created_at.slice(0, 10)}
+              <div
+                key={a.id}
+                className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-start justify-between gap-3"
+              >
+                <div>
+                  <div className="text-xs text-slate-500">
+                    {a.audience} · {a.author_name} · <span className="font-mono">{a.created_at.slice(0, 10)}</span>
+                  </div>
+                  <div className="font-semibold text-sm text-slate-900 dark:text-white mt-0.5">{a.title}</div>
+                  <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">{a.body}</p>
                 </div>
-                <div className="font-semibold text-sm text-slate-900 dark:text-white mt-0.5">{a.title}</div>
-                <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">{a.body}</p>
+                <button
+                  type="button"
+                  onClick={() => deleteTeacherResource('announcements', a.id, `announcement "${a.title}"`)}
+                  aria-label={`Delete announcement ${a.title}`}
+                  className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-red-400 hover:text-red-600 shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
               </div>
             ))}
           </div>
@@ -655,16 +920,450 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
           </form>
           <div className="lg:col-span-7 space-y-3">
             {data.exceptions.map((ex: any) => (
-              <div key={ex.id} className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4">
-                <div className="text-xs font-mono text-amber-700 dark:text-amber-400">
-                  {ex.exception_date} · {ex.exception_type}
+              <div
+                key={ex.id}
+                className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-start justify-between gap-3"
+              >
+                <div>
+                  <div className="text-xs font-mono text-amber-700 dark:text-amber-400">
+                    {ex.exception_date} · {ex.exception_type}
+                  </div>
+                  <div className="font-semibold text-sm text-slate-900 dark:text-white mt-0.5">{ex.title}</div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">{ex.notes}</p>
                 </div>
-                <div className="font-semibold text-sm text-slate-900 dark:text-white mt-0.5">{ex.title}</div>
-                <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">{ex.notes}</p>
+                <button
+                  type="button"
+                  onClick={() => deleteTeacherResource('schedule-exception', ex.id, `schedule exception "${ex.title}"`)}
+                  aria-label={`Delete schedule exception ${ex.title}`}
+                  className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-red-400 hover:text-red-600 shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
               </div>
             ))}
           </div>
         </div>
+      )}
+      {tab === 'video-studio' && (
+        <TeacherVideoLessonStudioPanel user={user} classrooms={data.classrooms || []} onRefreshDashboard={loadTeacher} />
+      )}
+
+      {tab === 'whiteboard' && <ClassroomWhiteboardView user={user} />}
+
+      {tab === 'video-board' && <SchoolVideoBoardView user={user} />}
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 1B. DEDICATED SCHOOL PORTAL (Principal / Campus Management Role)
+ * ========================================================================== */
+export const SchoolPortalView: React.FC<{
+  user: AuthUser;
+  onSchoolUpdated?: (schoolName: string) => void;
+}> = ({ user, onSchoolUpdated }) => {
+  const [portal, setPortal] = useState<any>(null);
+  const [tab, setTab] = useState<'overview' | 'video-board' | 'whiteboards' | 'video-lessons' | 'proximity' | 'emergency'>('overview');
+  const [schoolName, setSchoolName] = useState('');
+  const [calendarName, setCalendarName] = useState('');
+  const [policySummary, setPolicySummary] = useState('');
+  const [clsName, setClsName] = useState('');
+  const [clsSubject, setClsSubject] = useState('Mathematics');
+  const [clsRoom, setClsRoom] = useState('Room 205');
+  const [clsZone, setClsZone] = useState('Academic Wing');
+  const [annTitle, setAnnTitle] = useState('');
+  const [annBody, setAnnBody] = useState('');
+  const [annAudience, setAnnAudience] = useState<'school' | 'parents' | 'students' | 'teachers'>('school');
+  const [msg, setMsg] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const loadSchoolPortal = async () => {
+    try {
+      const res = await apiFetch<any>('/api/school/portal');
+      setPortal(res);
+      if (res.school) {
+        setSchoolName(res.school.name || '');
+        setCalendarName(res.school.calendarName || '');
+        setPolicySummary(res.school.policySummary || '');
+      }
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : 'Unable to load School Portal.');
+    }
+  };
+
+  useEffect(() => {
+    loadSchoolPortal();
+  }, []);
+
+  const saveSchoolSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (schoolName.trim().length < 2) return;
+    setSaving(true);
+    setMsg(null);
+    try {
+      const res = await apiFetch<{ schoolProfile: { name: string } }>('/api/admin/school-profile', {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: schoolName.trim(),
+          calendarName: calendarName.trim(),
+          policySummary: policySummary.trim(),
+        }),
+      });
+      onSchoolUpdated?.(res.schoolProfile.name);
+      setMsg(`Updated campus profile to "${res.schoolProfile.name}".`);
+      await loadSchoolPortal();
+    } catch (e2) {
+      setMsg(e2 instanceof Error ? e2.message : 'Unable to save school profile.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const createSchoolClassroom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (clsName.trim().length < 2) return;
+    setMsg(null);
+    try {
+      await apiFetch('/api/teacher/classrooms', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: clsName.trim(),
+          subject: clsSubject.trim() || 'General',
+          roomCode: clsRoom.trim() || 'Room 101',
+          academyZone: clsZone.trim() || 'Main Hall',
+        }),
+      });
+      setClsName('');
+      playUiTone('success');
+      setMsg(`Created classroom "${clsName.trim()}".`);
+      await loadSchoolPortal();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Unable to create classroom.');
+    }
+  };
+
+  const postSchoolAnnouncement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (annTitle.trim().length < 2 || annBody.trim().length < 3) return;
+    setMsg(null);
+    try {
+      await apiFetch('/api/teacher/announcements', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: annTitle.trim(),
+          body: annBody.trim(),
+          audience: annAudience,
+        }),
+      });
+      setAnnTitle('');
+      setAnnBody('');
+      playUiTone('success');
+      setMsg('Published school announcement.');
+      await loadSchoolPortal();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Unable to publish announcement.');
+    }
+  };
+
+  const deleteSchoolAnnouncement = async (id: string) => {
+    try {
+      await apiFetch(`/api/teacher/announcements/${id}`, { method: 'DELETE' });
+      setMsg('Announcement removed.');
+      await loadSchoolPortal();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Unable to delete announcement.');
+    }
+  };
+
+  if (!portal) {
+    return <div className="p-8 text-sm text-indigo-200">Loading School Portal...</div>;
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <p className="text-xs font-semibold text-violet-400">
+            Dedicated School Administration Portal · Campus Operations, Video Board & Classroom Oversight
+          </p>
+          <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
+            {portal.school?.name || user.schoolName} — School Portal
+          </h1>
+        </div>
+        {portal.school?.joinCode && (
+          <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl byb-glass-panel text-xs">
+            <span className="text-slate-500 dark:text-indigo-200">School Join Code:</span>
+            <code className="font-mono font-bold text-violet-700 dark:text-sky-300">{portal.school.joinCode}</code>
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(portal.school.joinCode).catch(() => {});
+                setMsg(`Copied school join code "${portal.school.joinCode}".`);
+              }}
+              className="p-1.5 rounded-lg border border-violet-400/30 hover:bg-violet-500/15 text-violet-600 dark:text-sky-300"
+              title="Copy school join code"
+            >
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Campus KPI Grid (bound to live portal.metrics) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        {[
+          { label: 'Students', value: portal.metrics?.students ?? 0 },
+          { label: 'Teachers', value: portal.metrics?.teachers ?? 0 },
+          { label: 'Classrooms', value: portal.metrics?.classrooms ?? 0 },
+          { label: 'Video Broadcasts', value: portal.metrics?.videoBoardCount ?? 0 },
+          { label: 'Video Lessons', value: portal.metrics?.videoLessonsCount ?? 0 },
+          { label: 'Open Safety Reports', value: portal.metrics?.openReports ?? 0 },
+        ].map((kpi) => (
+          <div
+            key={kpi.label}
+            onMouseMove={handleSpotlightMove}
+            onMouseLeave={handleSpotlightLeave}
+            className="byb-glass-panel byb-interactive-card rounded-2xl p-4"
+          >
+            <div className="text-[11px] text-slate-500 dark:text-indigo-200/80">{kpi.label}</div>
+            <div className="font-mono text-2xl font-extrabold text-slate-900 dark:text-white mt-1 tabular-nums">
+              {kpi.value}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        {(
+          [
+            ['overview', 'Campus Profile & Directory'],
+            ['video-board', 'School Video Board'],
+            ['whiteboards', 'Classroom Whiteboards'],
+            ['video-lessons', 'Teacher Video Lessons'],
+            ['proximity', 'Auto-Proximity Attendance'],
+            ['emergency', 'Emergency Recovery'],
+          ] as const
+        ).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            onClick={() => setTab(k)}
+            className={`px-4 py-2 rounded-xl text-xs font-semibold min-h-[40px] ${
+              tab === k
+                ? k === 'emergency'
+                  ? 'bg-rose-700 text-white'
+                  : 'byb-glossy-btn text-white'
+                : 'bg-white dark:bg-[#0D1330] border border-slate-200 dark:border-violet-400/25 text-slate-700 dark:text-indigo-200'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {msg && (
+        <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-400/40 text-xs text-emerald-800 dark:text-emerald-200">
+          {msg}
+        </div>
+      )}
+
+      {tab === 'overview' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-5 space-y-4">
+            <form onSubmit={saveSchoolSettings} className="byb-glass-panel rounded-2xl p-5 space-y-3">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Building2 className="w-4 h-4 text-violet-400" />
+                Official School Profile
+              </h2>
+              <div>
+                <label className="block text-xs text-slate-500 dark:text-indigo-200 mb-1">School Name</label>
+                <input
+                  type="text"
+                  required
+                  value={schoolName}
+                  onChange={(e) => setSchoolName(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-sm min-h-[40px]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 dark:text-indigo-200 mb-1">Academic Calendar</label>
+                <input
+                  type="text"
+                  value={calendarName}
+                  onChange={(e) => setCalendarName(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-sm min-h-[40px]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 dark:text-indigo-200 mb-1">Campus Safety & Attendance Policy</label>
+                <textarea
+                  rows={3}
+                  value={policySummary}
+                  onChange={(e) => setPolicySummary(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-xs"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={saving}
+                className="w-full py-2.5 rounded-xl byb-glossy-btn text-white text-xs font-bold min-h-[42px]"
+              >
+                {saving ? 'Saving Campus Profile...' : 'Save Official School Profile'}
+              </button>
+            </form>
+
+            <form onSubmit={postSchoolAnnouncement} className="byb-glass-panel rounded-2xl p-5 space-y-3">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Plus className="w-4 h-4 text-sky-400" />
+                Post School Announcement
+              </h2>
+              <input
+                type="text"
+                required
+                value={annTitle}
+                onChange={(e) => setAnnTitle(e.target.value)}
+                placeholder="Announcement headline (e.g., Family STEM Night Friday)"
+                className="w-full px-3 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-xs min-h-[40px]"
+              />
+              <textarea
+                rows={2}
+                required
+                value={annBody}
+                onChange={(e) => setAnnBody(e.target.value)}
+                placeholder="Details for families, students, or staff..."
+                className="w-full px-3 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-xs"
+              />
+              <div className="flex gap-2">
+                <select
+                  value={annAudience}
+                  onChange={(e) => setAnnAudience(e.target.value as any)}
+                  className="px-3 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-xs min-h-[40px]"
+                >
+                  <option value="school">Whole School</option>
+                  <option value="parents">Parents & Families</option>
+                  <option value="students">Students</option>
+                  <option value="teachers">Faculty & Staff</option>
+                </select>
+                <button
+                  type="submit"
+                  className="flex-1 py-2 rounded-xl byb-glossy-btn text-white text-xs font-bold min-h-[40px]"
+                >
+                  Publish Announcement
+                </button>
+              </div>
+              {(portal.announcements || []).length > 0 && (
+                <div className="pt-2 border-t border-slate-200 dark:border-violet-400/20 space-y-2 max-h-56 overflow-y-auto">
+                  {(portal.announcements || []).map((a: any) => (
+                    <div key={a.id} className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#0B0F26] text-xs flex items-start justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-slate-900 dark:text-white">{a.title}</div>
+                        <p className="text-slate-600 dark:text-indigo-200/80 mt-0.5">{a.body}</p>
+                        <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                          Audience: {a.audience} · {a.author_name || 'School Staff'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => deleteSchoolAnnouncement(a.id)}
+                        className="p-1 text-slate-400 hover:text-rose-500"
+                        title="Remove announcement"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </form>
+          </div>
+
+          <div className="lg:col-span-7 space-y-4">
+            <div className="byb-glass-panel rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Active Classrooms ({(portal.classrooms || []).length})
+                </h2>
+              </div>
+              <form onSubmit={createSchoolClassroom} className="grid grid-cols-1 sm:grid-cols-4 gap-2 pb-2 border-b border-slate-200 dark:border-violet-400/20">
+                <input
+                  type="text"
+                  required
+                  value={clsName}
+                  onChange={(e) => setClsName(e.target.value)}
+                  placeholder="New classroom name"
+                  className="sm:col-span-2 px-3 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-xs min-h-[38px]"
+                />
+                <input
+                  type="text"
+                  value={clsSubject}
+                  onChange={(e) => setClsSubject(e.target.value)}
+                  placeholder="Subject"
+                  className="px-3 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-xs min-h-[38px]"
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-2 rounded-xl byb-glossy-btn text-white text-xs font-bold min-h-[38px]"
+                >
+                  + Add Class
+                </button>
+              </form>
+              {(portal.classrooms || []).length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-indigo-200/75">
+                  No classrooms configured yet. Create your first classroom above to unlock live whiteboards, video lessons, and proximity attendance.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {(portal.classrooms || []).map((c: any) => (
+                    <div key={c.id} className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#0B0F26] border border-violet-400/20 text-xs">
+                      <div className="font-mono text-violet-400 text-[11px]">{c.room_code} · {c.subject}</div>
+                      <div className="font-bold text-sm text-slate-900 dark:text-white mt-0.5">{c.name}</div>
+                      <div className="text-slate-500 dark:text-indigo-200/75 mt-1">
+                        Teacher: {c.teacher_name || 'Assigned Teacher'} · {c.student_count ?? 0} enrolled
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="byb-glass-panel rounded-2xl p-5 space-y-3">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Campus Faculty & Staff ({(portal.teachers || []).length})
+              </h2>
+              {(portal.teachers || []).length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-indigo-200/75">
+                  No teachers registered under this school yet. Share your School Join Code so teachers can register directly into your campus.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-200 dark:divide-violet-400/15 text-xs">
+                  {(portal.teachers || []).map((t: any) => (
+                    <div key={t.id} className="py-2 flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900 dark:text-white">{t.display_name || 'Faculty Account'}</span>
+                      <span className="font-mono text-slate-500 dark:text-indigo-200/75">{t.email}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'video-board' && <SchoolVideoBoardView user={user} />}
+      {tab === 'whiteboards' && <ClassroomWhiteboardView user={user} />}
+      {tab === 'video-lessons' && (
+        <TeacherVideoLessonStudioPanel user={user} classrooms={portal.classrooms || []} onRefreshDashboard={loadSchoolPortal} />
+      )}
+      {tab === 'proximity' && <TeacherProximityAttendancePanel onUpdated={loadSchoolPortal} />}
+      {tab === 'emergency' && (
+        <EmergencyRecoveryPanel
+          user={user}
+          schoolStudents={(portal.students || []).map((s: any) => ({
+            id: s.id,
+            displayName: s.display_name || s.email,
+            grade: 'Student',
+          }))}
+        />
       )}
     </div>
   );
@@ -673,22 +1372,52 @@ export const TeacherPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
 /* ============================================================================
  * 2. PARENT & GUARDIAN PORTAL (STRICT PRIVACY BOUNDARIES)
  * ========================================================================== */
-export const ParentPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
-  const [data, setData] = useState<{ children: any[]; announcements: any[] } | null>(null);
+export const ParentPortalView: React.FC<{ user: AuthUser; onNavigate?: (sec: AppSection) => void }> = ({
+  user,
+  onNavigate,
+}) => {
+  const [data, setData] = useState<{ children: any[]; announcements: any[]; upcomingExceptions?: any[] } | null>(null);
+  const [parentTab, setParentTab] = useState<'overview' | 'academics' | 'gps' | 'safeguarding'>('overview');
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [linkEmail, setLinkEmail] = useState('');
+  const [linkRelation, setLinkRelation] = useState('Parent / Guardian');
+  const [linking, setLinking] = useState(false);
 
   const loadParent = async () => {
     try {
-      const res = await apiFetch<{ children: any[]; announcements: any[] }>('/api/parent/dashboard');
+      const res = await apiFetch<{ children: any[]; announcements: any[]; upcomingExceptions?: any[] }>(
+        '/api/parent/dashboard'
+      );
       setData(res);
-    } catch {
-      // ignore
+    } catch (err) {
+      setSavedMsg(err instanceof Error ? err.message : 'Unable to load Parent & Guardian Portal.');
     }
   };
 
   useEffect(() => {
     loadParent();
   }, []);
+
+  const handleLinkStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!linkEmail.trim()) return;
+    setLinking(true);
+    setSavedMsg(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; studentName: string }>('/api/parent/link-student', {
+        method: 'POST',
+        body: JSON.stringify({ studentEmail: linkEmail.trim(), relationshipType: linkRelation }),
+      });
+      setLinkEmail('');
+      playUiTone('success');
+      setSavedMsg(`Linked ${res.studentName} to your Parent & Guardian Portal.`);
+      await loadParent();
+    } catch (err) {
+      setSavedMsg(err instanceof Error ? err.message : 'Unable to link student account.');
+    } finally {
+      setLinking(false);
+    }
+  };
 
   const toggleSetting = async (child: any, key: string) => {
     const next = { ...child.settings, [key]: !child.settings[key] };
@@ -697,7 +1426,8 @@ export const ParentPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
         method: 'PUT',
         body: JSON.stringify(next),
       });
-      setSavedMsg(`Updated family privacy & notification preferences for ${child.studentName}.`);
+      playUiTone('tap');
+      setSavedMsg(`Updated family privacy & notification preferences for ${child.studentName || 'your student'}.`);
       loadParent();
     } catch (err) {
       setSavedMsg(err instanceof Error ? err.message : 'Unable to update family privacy preferences.');
@@ -710,11 +1440,52 @@ export const ParentPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   return (
     <div className="space-y-6">
-      <div>
-        <p className="text-xs text-slate-500">
-          {user.schoolName} · Verified Guardian Account · Child Privacy & Trust Boundaries Enforced
-        </p>
-        <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">Parent & Guardian Portal</h1>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <p className="text-xs text-slate-500">
+            {user.schoolName} · Verified Guardian Account · Child Privacy & Trust Boundaries Enforced
+          </p>
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">Parent & Guardian Portal</h1>
+        </div>
+        {onNavigate && (
+          <button
+            type="button"
+            onClick={() => onNavigate('messages')}
+            className="px-4 py-2 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold inline-flex items-center gap-1.5 min-h-[40px] self-start sm:self-auto"
+          >
+            <MessageSquare className="w-3.5 h-3.5" /> Message Teacher / School
+          </button>
+        )}
+      </div>
+
+      {/* Structured 4-Tab Family Workspace */}
+      <div className="flex flex-wrap gap-2">
+        {(
+          [
+            ['overview', 'Overview & Privacy Controls'],
+            ['academics', 'Schedule, Reading & Assignments'],
+            ['gps', 'Safe Zones & Location Consent'],
+            ['safeguarding', 'Emergency & Safeguarding'],
+          ] as const
+        ).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            onClick={() => {
+              playUiTone('tap');
+              setParentTab(k);
+            }}
+            className={`px-4 py-2 rounded-lg text-xs font-semibold min-h-[40px] ${
+              parentTab === k
+                ? k === 'safeguarding'
+                  ? 'bg-rose-700 text-white'
+                  : 'bg-[#1D4ED8] text-white'
+                : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
       {savedMsg && (
@@ -723,115 +1494,306 @@ export const ParentPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
       )}
 
-      {data.children.map((ch) => (
-        <div
-          key={ch.relationshipId}
-          className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-5"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
-            <div>
-              <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">{ch.studentName}</h2>
+      {parentTab === 'overview' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleLinkStudent}
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 flex flex-col md:flex-row md:items-end gap-3"
+          >
+            <div className="flex-1">
+              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                Link a Child / Student Account ({user.schoolName})
+              </label>
+              <input
+                type="email"
+                required
+                value={linkEmail}
+                onChange={(e) => setLinkEmail(e.target.value)}
+                placeholder="Enter your child's school email address..."
+                className="w-full px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
+              />
+            </div>
+            <div className="sm:w-48">
+              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Relationship</label>
+              <select
+                value={linkRelation}
+                onChange={(e) => setLinkRelation(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm min-h-[42px]"
+              >
+                <option value="Parent / Guardian">Parent / Guardian</option>
+                <option value="Mother">Mother</option>
+                <option value="Father">Father</option>
+                <option value="Legal Guardian">Legal Guardian</option>
+              </select>
+            </div>
+            <button
+              type="submit"
+              disabled={linking}
+              className="px-4 py-2.5 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 min-h-[42px] whitespace-nowrap disabled:opacity-60"
+            >
+              <UserPlus className="w-4 h-4" />
+              {linking ? 'Linking...' : 'Link Student'}
+            </button>
+          </form>
+
+          {data.children.length === 0 && (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+              <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                No student accounts linked yet.
+              </div>
               <p className="text-xs text-slate-500">
-                {ch.grade} · Relationship: {ch.relationshipType} · Documented Growth Milestones:{' '}
-                <span className="font-mono font-semibold text-slate-900 dark:text-white">{ch.documentedGrowthCount}</span>
+                Enter your child’s school email above to connect their timetable, attendance milestones, and authorized classroom updates while keeping private reflections and Mira Reflecta chats protected.
               </p>
+              {data.announcements.length > 0 && (
+                <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white">School Announcements</h3>
+                  {data.announcements.map((ann) => (
+                    <div key={ann.id} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs">
+                      <div className="font-semibold text-slate-900 dark:text-white">{ann.title}</div>
+                      <p className="text-slate-600 dark:text-slate-300 mt-0.5">{ann.body}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            <div className="grid grid-cols-3 gap-2 text-xs">
-              <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70">
-                <div className="text-slate-500">Attendance Streak</div>
-                <div className="font-mono font-bold text-slate-900 dark:text-white">
-                  {ch.attendanceSummary?.currentStreak ?? 0}d · Lvl {ch.attendanceSummary?.level ?? 1}
+          )}
+
+          {data.children.map((ch) => (
+          <div
+            key={ch.relationshipId}
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-5"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+                  {ch.studentName || 'Linked Student'}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {ch.grade} · Relationship: {ch.relationshipType} · Documented Growth Milestones:{' '}
+                  <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                    {ch.documentedGrowthCount}
+                  </span>
+                </p>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70">
+                  <div className="text-slate-500">Attendance Streak</div>
+                  <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                    {ch.attendanceSummary?.currentStreak ?? 0}d · Lvl {ch.attendanceSummary?.level ?? 1}
+                  </div>
+                </div>
+                <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70">
+                  <div className="text-slate-500">Total Check-Ins</div>
+                  <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                    {ch.attendanceSummary?.totalCheckins ?? 0}
+                  </div>
+                </div>
+                <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70">
+                  <div className="text-slate-500">Active SMART Goals</div>
+                  <div className="font-mono font-bold text-[#1D4ED8] dark:text-sky-400 tabular-nums">
+                    {ch.activeSmartGoalsCount ?? 0}
+                  </div>
+                </div>
+                <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70">
+                  <div className="text-slate-500">Library Reading</div>
+                  <div className="font-mono font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                    {ch.readingSummary?.booksStarted ?? 0} books · {ch.readingSummary?.totalPagesRead ?? 0}p
+                  </div>
                 </div>
               </div>
-              <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70">
-                <div className="text-slate-500">Total Check-Ins</div>
-                <div className="font-mono font-bold text-slate-900 dark:text-white">
-                  {ch.attendanceSummary?.totalCheckins ?? 0}
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-xs text-blue-950 dark:text-blue-100 flex items-start gap-2">
+              <Lock className="w-4 h-4 shrink-0 mt-0.5 text-[#1D4ED8]" />
+              <span>{ch.privacyBoundaryNotice}</span>
+            </div>
+
+            {/* Child's Classroom Teachers */}
+            {Array.isArray(ch.teachers) && ch.teachers.length > 0 && (
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-2">
+                  Classroom Teachers & Direct School Contact
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {ch.teachers.map((t: any, idx: number) => (
+                    <div
+                      key={`${t.id}-${idx}`}
+                      className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900 dark:text-white truncate">
+                          {t.displayName || 'Classroom Teacher'}
+                        </div>
+                        <div className="text-slate-500 truncate">
+                          {t.subject} · {t.classroomName}
+                        </div>
+                      </div>
+                      {onNavigate && (
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('messages')}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-[11px] font-semibold shrink-0"
+                        >
+                          Message
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
               </div>
-              <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70">
-                <div className="text-slate-500">Active SMART Goals</div>
-                <div className="font-mono font-bold text-[#1D4ED8] dark:text-sky-400">
-                  {ch.activeSmartGoalsCount ?? 0}
-                </div>
+            )}
+
+            {/* Guardian Controls */}
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-2.5">
+                Authorized Communication & Notification Controls
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {(
+                  [
+                    ['messagingAllowed', 'Three-Way Messaging Enabled'],
+                    ['scheduleVisible', 'Show Timetable Overview'],
+                    ['gradesVisible', 'Show Authorized Teacher Grades'],
+                    ['notifyAnnouncements', 'School Announcement Alerts'],
+                    ['notifyAssignments', 'Assignment Due Reminders'],
+                    ['notifyScheduleChanges', 'Schedule Exception Alerts'],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => toggleSetting(ch, k)}
+                    className={`flex items-center justify-between p-3 rounded-xl border text-xs font-medium min-h-[44px] ${
+                      ch.settings[k]
+                        ? 'border-emerald-600 bg-emerald-50/50 dark:bg-emerald-950/20 text-slate-900 dark:text-white'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-500'
+                    }`}
+                  >
+                    <span>{label}</span>
+                    <span className="font-mono">{ch.settings[k] ? 'ON' : 'OFF'}</span>
+                  </button>
+                ))}
               </div>
             </div>
-          </div>
 
-          <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-xs text-blue-950 dark:text-blue-100 flex items-start gap-2">
-            <Lock className="w-4 h-4 shrink-0 mt-0.5 text-[#1D4ED8]" />
-            <span>{ch.privacyBoundaryNotice}</span>
-          </div>
-
-          {/* Guardian Controls */}
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-2.5">
-              Authorized Communication & Notification Controls
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-              {(
-                [
-                  ['messagingAllowed', 'Three-Way Messaging Enabled'],
-                  ['scheduleVisible', 'Show Timetable Overview'],
-                  ['gradesVisible', 'Show Authorized Teacher Grades'],
-                  ['notifyAnnouncements', 'School Announcement Alerts'],
-                  ['notifyAssignments', 'Assignment Due Reminders'],
-                  ['notifyScheduleChanges', 'Schedule Exception Alerts'],
-                ] as const
-              ).map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => toggleSetting(ch, k)}
-                  className={`flex items-center justify-between p-3 rounded-xl border text-xs font-medium min-h-[44px] ${
-                    ch.settings[k]
-                      ? 'border-emerald-600 bg-emerald-50/50 dark:bg-emerald-950/20 text-slate-900 dark:text-white'
-                      : 'border-slate-200 dark:border-slate-700 text-slate-500'
-                  }`}
-                >
-                  <span>{label}</span>
-                  <span className="font-mono">{ch.settings[k] ? 'ON' : 'OFF'}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            <div className="space-y-2">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Assignments & Authorized Feedback</h3>
-              {ch.assignments.map((a: any, idx: number) => (
-                <div key={idx} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs flex justify-between gap-2">
-                  <div>
-                    <div className="font-semibold text-slate-900 dark:text-white">{a.title}</div>
-                    <div className="text-slate-500">
-                      {a.subject} · Due {a.due_date}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <div className="space-y-2">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Assignments & Authorized Feedback</h3>
+                {ch.assignments.map((a: any, idx: number) => (
+                  <div key={idx} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs flex justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-slate-900 dark:text-white">{a.title}</div>
+                      <div className="text-slate-500">
+                        {a.subject} · Due {a.due_date}
+                      </div>
+                    </div>
+                    <div className="text-right font-mono">
+                      <div>{a.submission_status || 'pending'}</div>
+                      {a.grade_display && <div className="text-emerald-700 dark:text-emerald-400">{a.grade_display}</div>}
                     </div>
                   </div>
-                  <div className="text-right font-mono">
-                    <div>{a.submission_status || 'pending'}</div>
-                    {a.grade_display && <div className="text-emerald-700 dark:text-emerald-400">{a.grade_display}</div>}
+                ))}
+              </div>
+              <div className="space-y-2">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">School Announcements</h3>
+                {data.announcements.map((ann) => (
+                  <div key={ann.id} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs">
+                    <div className="font-semibold text-slate-900 dark:text-white">{ann.title}</div>
+                    <p className="text-slate-600 dark:text-slate-300 mt-0.5">{ann.body}</p>
                   </div>
-                </div>
-              ))}
-            </div>
-            <div className="space-y-2">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">School Announcements</h3>
-              {data.announcements.map((ann) => (
-                <div key={ann.id} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs">
-                  <div className="font-semibold text-slate-900 dark:text-white">{ann.title}</div>
-                  <p className="text-slate-600 dark:text-slate-300 mt-0.5">{ann.body}</p>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           </div>
+        ))}
         </div>
-      ))}
+      )}
 
-      {/* Separate Parent & Guardian GPS Visibility System */}
-      <ParentGpsVisibilityPanel />
+      {parentTab === 'academics' && (
+        <div className="space-y-6">
+          {data.children.length === 0 && (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 text-xs text-slate-500">
+              Link a student account on the Overview tab to view their timetable, reading progress, and authorized assignments.
+            </div>
+          )}
+          {data.children.map((ch) => (
+            <div
+              key={ch.relationshipId}
+              className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                  {ch.studentName || 'Linked Student'} — Schedule, Assignments & Reading Progress
+                </h2>
+                <div className="inline-flex items-center gap-2 text-xs font-mono text-emerald-700 dark:text-emerald-400">
+                  <BookOpen className="w-4 h-4" />
+                  <span>
+                    {ch.readingSummary?.booksStarted ?? 0} Books Opened · {ch.readingSummary?.booksCompleted ?? 0} Completed ·{' '}
+                    {ch.readingSummary?.totalPagesRead ?? 0} Pages Read
+                  </span>
+                </div>
+              </div>
 
-      {/* Guardian Emergency Safeguarding Alerts (Only Shown For Verified Linked Children) */}
-      <EmergencyRecoveryPanel user={user} />
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="space-y-2">
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <Calendar className="w-4 h-4 text-[#1D4ED8]" /> Daily Class Timetable
+                  </h3>
+                  {!ch.settings.scheduleVisible ? (
+                    <p className="text-xs text-slate-500 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                      Timetable overview is currently toggled OFF in your Privacy Controls.
+                    </p>
+                  ) : ch.schedule.length === 0 ? (
+                    <p className="text-xs text-slate-500">No timetable periods recorded yet.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {ch.schedule.slice(0, 8).map((slot: any, idx: number) => (
+                        <div
+                          key={idx}
+                          className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs flex items-center justify-between gap-2"
+                        >
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">{slot.title}</div>
+                            <div className="text-slate-500">{slot.academy_location || 'Campus'}</div>
+                          </div>
+                          <span className="font-mono text-slate-600 dark:text-slate-300 shrink-0 tabular-nums">
+                            {slot.start_time}–{slot.end_time}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Upcoming Schedule Exceptions & School Notices
+                  </h3>
+                  {(data.upcomingExceptions || []).length === 0 ? (
+                    <p className="text-xs text-slate-500 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+                      No temporary schedule exceptions posted for {user.schoolName}.
+                    </p>
+                  ) : (
+                    (data.upcomingExceptions || []).map((ex: any) => (
+                      <div key={ex.id} className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800 text-xs">
+                        <div className="font-mono text-amber-800 dark:text-amber-300">
+                          {ex.exception_date} · {ex.exception_type}
+                        </div>
+                        <div className="font-semibold text-slate-900 dark:text-white mt-0.5">{ex.title}</div>
+                        {ex.notes && <p className="text-slate-600 dark:text-slate-300 mt-0.5">{ex.notes}</p>}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {parentTab === 'gps' && <ParentGpsVisibilityPanel />}
+
+      {parentTab === 'safeguarding' && <EmergencyRecoveryPanel user={user} />}
     </div>
   );
 };
@@ -839,9 +1801,14 @@ export const ParentPortalView: React.FC<{ user: AuthUser }> = ({ user }) => {
 /* ============================================================================
  * 3. SECTION 29 — ADMINISTRATOR PROJECT CONTROL CENTER (TRUTH-FIRST)
  * ========================================================================== */
-export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) => {
+export const AdminControlCenterView: React.FC<{
+  user: AuthUser;
+  onSchoolUpdated?: (schoolName: string) => void;
+  onAppConfigUpdated?: (cfg: AppAdminConfig) => void;
+}> = ({ user, onSchoolUpdated, onAppConfigUpdated }) => {
   const [data, setData] = useState<any>(null);
   const [tab, setTab] = useState<
+    | 'app-studio'
     | 'overview'
     | 'auth-rbac'
     | 'tests'
@@ -853,12 +1820,20 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
     | 'issues'
     | 'approvals'
     | 'reports'
-  >('overview');
+  >('app-studio');
   const [expandedFeat, setExpandedFeat] = useState<string | null>(null);
+  const [featureSearch, setFeatureSearch] = useState('');
+  const [activitySearch, setActivitySearch] = useState('');
+  const [schoolNameDraft, setSchoolNameDraft] = useState('');
+  const [calendarDraft, setCalendarDraft] = useState('');
+  const [policyDraft, setPolicyDraft] = useState('');
+  const [savingSchool, setSavingSchool] = useState(false);
   const [testFilter, setTestFilter] = useState<'all' | 'acceptance' | 'reporting' | 'FAIL' | 'BLOCKED'>('all');
   const [runningTests, setRunningTests] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
+  const [appConfig, setAppConfig] = useState<AppAdminConfig | null>(null);
+  const [savingAppConfig, setSavingAppConfig] = useState(false);
 
   // Add Issue form
   const [issDesc, setIssDesc] = useState('');
@@ -867,10 +1842,69 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
 
   const loadControlCenter = async () => {
     try {
-      const res = await apiFetch('/api/admin/control-center');
+      const [res, cfgRes] = await Promise.all([
+        apiFetch<any>('/api/admin/control-center'),
+        apiFetch<{ config: AppAdminConfig }>('/api/app-admin/config').catch(() => null),
+      ]);
       setData(res);
+      if (cfgRes?.config) setAppConfig(cfgRes.config);
+      if (res.schoolProfile) {
+        setSchoolNameDraft(res.schoolProfile.name || '');
+        setCalendarDraft(res.schoolProfile.calendarName || '');
+        setPolicyDraft(res.schoolProfile.policySummary || '');
+      }
     } catch (err) {
       setBanner(err instanceof Error ? err.message : 'Unable to load Control Center.');
+    }
+  };
+
+  const saveAppAdminConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appConfig) return;
+    setSavingAppConfig(true);
+    setBanner(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; config?: AppAdminConfig }>('/api/app-admin/config', {
+        method: 'PUT',
+        body: JSON.stringify(appConfig),
+      });
+      const updated = res.config || appConfig;
+      setAppConfig(updated);
+      onAppConfigUpdated?.(updated);
+      playUiTone('success');
+      setBanner('App Admin live edits saved and published across all portals!');
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Unable to save App Admin configuration.');
+    } finally {
+      setSavingAppConfig(false);
+    }
+  };
+
+  const saveSchoolProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (schoolNameDraft.trim().length < 2) return;
+    setSavingSchool(true);
+    setBanner(null);
+    try {
+      const res = await apiFetch<{ schoolProfile: { name: string; calendarName: string; policySummary: string } }>(
+        '/api/admin/school-profile',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            name: schoolNameDraft.trim(),
+            calendarName: calendarDraft.trim(),
+            policySummary: policyDraft.trim(),
+          }),
+        }
+      );
+      playUiTone('nav');
+      onSchoolUpdated?.(res.schoolProfile.name);
+      setBanner(`School profile updated to "${res.schoolProfile.name}" (${res.schoolProfile.calendarName}).`);
+      await loadControlCenter();
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Unable to save school profile.');
+    } finally {
+      setSavingSchool(false);
     }
   };
 
@@ -981,20 +2015,46 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
 
   const downloadCsv = async (reportId: string) => {
     const token = getAuthToken();
-    const res = await fetch(`/api/admin/reports/${reportId}/csv`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (!res.ok) return;
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${reportId}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const headers: Record<string, string> = { 'X-Requested-With': 'byb-client' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`/api/admin/reports/${reportId}/csv`, {
+        credentials: 'same-origin',
+        headers,
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setBanner(body.error || `Unable to download CSV report (HTTP ${res.status}).`);
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${reportId}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setBanner(`Downloaded CSV export for ${reportId}.`);
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Unable to download CSV report.');
+    }
   };
 
   if (!data) {
+    if (banner) {
+      return (
+        <div className="p-6 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700 text-sm text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-3">
+          <span>{banner}</span>
+          <button
+            type="button"
+            onClick={() => void loadControlCenter()}
+            className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
     return <div className="p-8 text-sm text-slate-500">Loading Administrator Project Control Center...</div>;
   }
 
@@ -1067,15 +2127,19 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
             {data.summary.verifiedFeatures} verified · {data.summary.passedTests}/{data.summary.totalTests} tests PASS
           </div>
         </div>
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5">
-          <div className="text-xs text-slate-500">Open Issues & Approvals</div>
+        <button
+          type="button"
+          onClick={() => setTab('issues')}
+          className="text-left bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 hover:border-amber-400/60 transition-colors p-5"
+        >
+          <div className="text-xs text-slate-500">Launch Checklist &amp; Approvals</div>
           <div className="font-mono text-3xl font-bold text-amber-700 dark:text-amber-400 mt-1 tabular-nums">
             {data.summary.openIssues} / {data.summary.requiresApproval}
           </div>
           <div className="text-xs text-slate-500 mt-1">
-            {data.summary.openCriticalOrHighIssues} Critical/High · {data.summary.unresolvedSafetyReports} Safety Queue
+            {data.summary.openCriticalOrHighIssues} High · {data.summary.unresolvedSafetyReports} Safety Queue · Click to view
           </div>
-        </div>
+        </button>
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5">
           <div className="text-xs text-slate-500">Mira AI Provider Status</div>
           <div className="font-display text-lg font-bold text-slate-900 dark:text-white mt-2">
@@ -1095,9 +2159,10 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
       )}
 
       {/* Control Center Tabs */}
-      <div className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-3 print:hidden">
+      <div className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-violet-500/25 pb-3 print:hidden">
         {(
           [
+            ['app-studio', 'App Admin Studio (Owner Edits)'],
             ['overview', 'Overview & Features'],
             ['auth-rbac', 'Auth, RBAC & Tenants'],
             ['tests', `Tests (${data.summary.totalTests})`],
@@ -1115,10 +2180,10 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
             key={k}
             type="button"
             onClick={() => setTab(k)}
-            className={`px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap min-h-[38px] ${
+            className={`px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap min-h-[38px] ${
               tab === k
-                ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
-                : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                ? 'byb-glossy-btn text-white'
+                : 'bg-white dark:bg-[#0D1330] border border-slate-200 dark:border-violet-400/25 text-slate-700 dark:text-indigo-200'
             }`}
           >
             {label}
@@ -1126,8 +2191,199 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
         ))}
       </div>
 
+      {tab === 'app-studio' && appConfig && (
+        <form onSubmit={saveAppAdminConfig} className="byb-glass-panel rounded-2xl p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-violet-400">
+                App Owner Live Configuration · Exclusively Authorized for {user.email}
+              </div>
+              <h2 className="font-display text-xl font-extrabold text-slate-900 dark:text-white">
+                App Admin Studio — Live Edits, Updates & Feature Flags
+              </h2>
+            </div>
+            <button
+              type="submit"
+              disabled={savingAppConfig}
+              className="px-5 py-2.5 rounded-xl byb-glossy-btn text-white text-xs font-bold min-h-[42px]"
+            >
+              {savingAppConfig ? 'Publishing Live Edits...' : 'Save & Publish App Changes'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-500 dark:text-indigo-200 mb-1">Application Name</label>
+              <input
+                type="text"
+                value={appConfig.appName}
+                onChange={(e) => setAppConfig({ ...appConfig, appName: e.target.value })}
+                className="w-full px-3.5 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-sm min-h-[42px]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-500 dark:text-indigo-200 mb-1">Visual Theme Preset</label>
+              <select
+                value={appConfig.accentTheme}
+                onChange={(e) => setAppConfig({ ...appConfig, accentTheme: e.target.value as AppAdminConfig['accentTheme'] })}
+                className="w-full px-3.5 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-sm min-h-[42px]"
+              >
+                <option value="obsidian-violet">Obsidian Violet (Console Edition)</option>
+                <option value="royal-indigo">Royal Indigo & Electric Sky</option>
+                <option value="emerald-horizon">Emerald Horizon</option>
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-semibold text-slate-500 dark:text-indigo-200 mb-1">Global Tagline</label>
+              <input
+                type="text"
+                value={appConfig.tagline}
+                onChange={(e) => setAppConfig({ ...appConfig, tagline: e.target.value })}
+                className="w-full px-3.5 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-sm min-h-[42px]"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-semibold text-slate-500 dark:text-indigo-200 mb-1">Global Announcement / Hero Banner</label>
+              <input
+                type="text"
+                value={appConfig.heroBannerNote}
+                onChange={(e) => setAppConfig({ ...appConfig, heroBannerNote: e.target.value })}
+                className="w-full px-3.5 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-sm min-h-[42px]"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-semibold text-slate-500 dark:text-indigo-200 mb-1">Optional Maintenance / Update Notice</label>
+              <input
+                type="text"
+                value={appConfig.maintenanceNotice}
+                onChange={(e) => setAppConfig({ ...appConfig, maintenanceNotice: e.target.value })}
+                placeholder="Leave blank when running normally..."
+                className="w-full px-3.5 py-2 rounded-xl border border-violet-400/30 bg-white dark:bg-[#0B0F26] text-sm min-h-[42px]"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-2.5 pt-2 border-t border-violet-400/20">
+            <div className="text-xs font-bold text-slate-700 dark:text-indigo-200">Live Feature Toggles</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+              {(
+                [
+                  ['avatarStudioEnabled', '3D Avatar & Multi-Outfit Studio'],
+                  ['schoolVideoBoardEnabled', 'School Video Board Broadcasts'],
+                  ['classroomWhiteboardEnabled', 'Interactive Classroom Whiteboards'],
+                  ['teacherVideoStudioEnabled', 'Teacher AI Video Lesson Studio'],
+                  ['guestDemoEnabled', 'Guest Demo Explorer Account'],
+                  ['autoProximityAttendanceOnly', 'Automatic Teacher-Device Attendance Only'],
+                ] as const
+              ).map(([flagKey, label]) => (
+                <label
+                  key={flagKey}
+                  className="p-3 rounded-xl bg-slate-50 dark:bg-[#0B0F26] border border-violet-400/20 flex items-center justify-between gap-2 cursor-pointer"
+                >
+                  <span className="font-medium text-slate-800 dark:text-indigo-100">{label}</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(appConfig.featureFlags[flagKey])}
+                    onChange={(e) =>
+                      setAppConfig({
+                        ...appConfig,
+                        featureFlags: { ...appConfig.featureFlags, [flagKey]: e.target.checked },
+                      })
+                    }
+                  />
+                </label>
+              ))}
+            </div>
+          </div>
+          <div className="text-[11px] font-mono text-slate-500 dark:text-indigo-200/70">
+            Last updated: {appConfig.updatedAt} by {appConfig.updatedBy}
+          </div>
+        </form>
+      )}
+
       {tab === 'overview' && (
         <div className="space-y-6">
+          {/* Live School Profile & Campus Metrics */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <form
+              onSubmit={saveSchoolProfile}
+              className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3"
+            >
+              <div className="flex items-center gap-2">
+                <Building2 className="w-4 h-4 text-[#1D4ED8]" />
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  School Campus Profile
+                </h2>
+              </div>
+              <p className="text-xs text-slate-500">
+                Customize your school name, calendar label, and campus safety motto across portals.
+              </p>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">School Name</label>
+                <input
+                  type="text"
+                  required
+                  value={schoolNameDraft}
+                  onChange={(e) => setSchoolNameDraft(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[38px]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Academic Calendar</label>
+                <input
+                  type="text"
+                  value={calendarDraft}
+                  onChange={(e) => setCalendarDraft(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[38px]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Campus Kindness & Safety Motto</label>
+                <input
+                  type="text"
+                  value={policyDraft}
+                  onChange={(e) => setPolicyDraft(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[38px]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingSchool}
+                className="w-full py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold min-h-[40px]"
+              >
+                {savingSchool ? 'Saving School Profile…' : 'Save School Profile'}
+              </button>
+            </form>
+
+            {data.schoolMetrics && (
+              <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Live School Campus Totals (SQLite Verified)
+                </h2>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+                  {[
+                    ['Active Students', data.schoolMetrics.students],
+                    ['Teachers & Staff', data.schoolMetrics.teachers],
+                    ['Verified Guardians', data.schoolMetrics.parents],
+                    ['Classrooms', data.schoolMetrics.classrooms],
+                    ['Published Assignments', data.schoolMetrics.assignments],
+                    ['Library Books', data.schoolMetrics.libraryBooks],
+                    ['Reading Progress Logs', data.schoolMetrics.readingSessions],
+                    ['3D Student Worlds', data.schoolMetrics.studentWorlds],
+                    ['Attendance Check-Ins', data.schoolMetrics.attendanceLogs],
+                  ].map(([lbl, val]) => (
+                    <div key={String(lbl)} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70">
+                      <div className="text-slate-500">{lbl}</div>
+                      <div className="font-mono text-xl font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
+                        {val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5">
             <h2 className="font-display text-base font-bold mb-3">Phase Completion Breakdown</h2>
             <div className="overflow-x-auto">
@@ -1155,11 +2411,33 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
           </div>
 
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-            <h2 className="font-display text-base font-bold">
-              Feature-by-Feature Inventory ({data.features.length} Tracked Subsystems)
-            </h2>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <h2 className="font-display text-base font-bold">
+                Feature-by-Feature Inventory ({data.features.length} Tracked Subsystems)
+              </h2>
+              <div className="relative sm:w-64">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="search"
+                  value={featureSearch}
+                  onChange={(e) => setFeatureSearch(e.target.value)}
+                  placeholder="Filter subsystems..."
+                  className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[36px]"
+                />
+              </div>
+            </div>
             <div className="space-y-2">
-              {(data.features as FeatureInventoryItem[]).map((f) => {
+              {(data.features as FeatureInventoryItem[])
+                .filter((f) => {
+                  const q = featureSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    f.featureName.toLowerCase().includes(q) ||
+                    f.phase.toLowerCase().includes(q) ||
+                    f.status.toLowerCase().includes(q)
+                  );
+                })
+                .map((f) => {
                 const open = expandedFeat === f.id;
                 return (
                   <div key={f.id} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5">
@@ -1288,19 +2566,38 @@ export const AdminControlCenterView: React.FC<{ user: AuthUser }> = ({ user }) =
 
       {tab === 'activity' && (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-          <h2 className="font-display text-base font-bold">Append-Only Development & Operational Activity Log</h2>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h2 className="font-display text-base font-bold">Append-Only Development & Operational Activity Log</h2>
+            <input
+              type="search"
+              value={activitySearch}
+              onChange={(e) => setActivitySearch(e.target.value)}
+              placeholder="Search event type, actor, or details..."
+              className="sm:w-64 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[36px]"
+            />
+          </div>
           <div className="space-y-2">
-            {data.activity.map((ev: any) => (
-              <div key={ev.id} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs flex justify-between gap-4">
-                <div>
-                  <span className="font-mono font-semibold text-[#1D4ED8] dark:text-sky-400">{ev.event_type}</span>{' '}
-                  <span className="text-slate-800 dark:text-slate-200">{ev.description}</span>
+            {data.activity
+              .filter((ev: any) => {
+                const q = activitySearch.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  String(ev.event_type || '').toLowerCase().includes(q) ||
+                  String(ev.description || '').toLowerCase().includes(q) ||
+                  String(ev.actor || '').toLowerCase().includes(q)
+                );
+              })
+              .map((ev: any) => (
+                <div key={ev.id} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs flex justify-between gap-4">
+                  <div>
+                    <span className="font-mono font-semibold text-[#1D4ED8] dark:text-sky-400">{ev.event_type}</span>{' '}
+                    <span className="text-slate-800 dark:text-slate-200">{ev.description}</span>
+                  </div>
+                  <div className="font-mono text-slate-500 shrink-0">
+                    {ev.actor} · {String(ev.created_at).slice(0, 19).replace('T', ' ')}
+                  </div>
                 </div>
-                <div className="font-mono text-slate-500 shrink-0">
-                  {ev.actor} · {String(ev.created_at).slice(0, 19).replace('T', ' ')}
-                </div>
-              </div>
-            ))}
+              ))}
           </div>
         </div>
       )}
@@ -1595,16 +2892,81 @@ export const SettingsAndSafetyView: React.FC<{
   user: AuthUser;
   prefs: AccessibilityPrefs;
   onUpdatePrefs: (next: AccessibilityPrefs) => void;
-}> = ({ user, prefs, onUpdatePrefs }) => {
+  onUserUpdated?: (updated: AuthUser) => void;
+}> = ({ user, prefs, onUpdatePrefs, onUserUpdated }) => {
   const [cat, setCat] = useState('bullying');
   const [desc, setDesc] = useState('');
   const [safetyMsg, setSafetyMsg] = useState<string | null>(null);
   const [privacyMsg, setPrivacyMsg] = useState<string | null>(null);
+  const [profileName, setProfileName] = useState(user.displayName || '');
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileMsg, setProfileMsg] = useState<string | null>(null);
+  const [curPwd, setCurPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmPwd, setConfirmPwd] = useState('');
+  const [pwdSaving, setPwdSaving] = useState(false);
+  const [pwdMsg, setPwdMsg] = useState<string | null>(null);
+  const [pwdErr, setPwdErr] = useState<string | null>(null);
+
+  const changeAccountPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdMsg(null);
+    setPwdErr(null);
+    if (newPwd.length < 8) {
+      setPwdErr('New password must be at least 8 characters long.');
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      setPwdErr('New passwords do not match.');
+      return;
+    }
+    setPwdSaving(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; token?: string; revokedSessions?: number }>('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword: curPwd, newPassword: newPwd }),
+      });
+      if (res.token) setAuthToken(res.token);
+      setCurPwd('');
+      setNewPwd('');
+      setConfirmPwd('');
+      playUiTone('success');
+      setPwdMsg('Password updated securely. Other devices have been signed out.');
+    } catch (err) {
+      setPwdErr(err instanceof Error ? err.message : 'Unable to change password.');
+    } finally {
+      setPwdSaving(false);
+    }
+  };
+
+  const saveProfileName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (user.role === 'guest') return;
+    if (profileName.trim().length < 2) {
+      setProfileMsg('Please enter your real name (at least 2 characters).');
+      return;
+    }
+    setProfileSaving(true);
+    setProfileMsg(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; user: AuthUser }>('/api/auth/profile', {
+        method: 'PATCH',
+        body: JSON.stringify({ displayName: profileName.trim() }),
+      });
+      onUserUpdated?.(res.user);
+      setProfileName(res.user.displayName || '');
+      setProfileMsg('Your account name has been saved.');
+    } catch (err) {
+      setProfileMsg(err instanceof Error ? err.message : 'Unable to update account name.');
+    } finally {
+      setProfileSaving(false);
+    }
+  };
 
   const savePrefs = async (patch: Partial<AccessibilityPrefs>) => {
     const next = { ...prefs, ...patch };
     onUpdatePrefs(next);
-    if (user.role === 'student') {
+    if (user.role === 'student' || user.role === 'guest') {
       try {
         await apiFetch('/api/student/accessibility', { method: 'PUT', body: JSON.stringify(next) });
       } catch {
@@ -1675,13 +3037,112 @@ export const SettingsAndSafetyView: React.FC<{
               Your Profile · {user.schoolName} · {user.role.toUpperCase()}
             </p>
             <h1 className="font-display text-2xl font-extrabold text-slate-900 dark:text-white">
-              {user.displayName} — Account & Safety Settings
+              {user.displayName ? `${user.displayName} — Account & Safety Settings` : 'Account & Safety Settings'}
             </h1>
           </div>
         </div>
         <div className="text-xs text-slate-500 dark:text-blue-200/80">
           Accessibility, Comfort, Safeguarding & Honest Privacy Controls
         </div>
+      </div>
+
+      {/* Real Account Identity & Name Card */}
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">Account Identity</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Names are only displayed when a real person is signed into their account.
+            </p>
+          </div>
+          <span className="text-xs font-mono px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-sky-300">
+            {user.role === 'guest' ? 'Guest Demo Sandbox' : user.email}
+          </span>
+        </div>
+
+        {user.role === 'guest' ? (
+          <p className="text-sm text-slate-600 dark:text-slate-300">
+            You are currently in a sandboxed <strong>Guest Demo</strong> session. No personal name is attached to Guest Demo accounts. Create an account or sign in to save your real profile.
+          </p>
+        ) : (
+          <form onSubmit={saveProfileName} className="flex flex-col sm:flex-row gap-3 items-start sm:items-end">
+            <div className="flex-1 w-full">
+              <label htmlFor="byb-profile-name" className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                Your Real Name
+              </label>
+              <input
+                id="byb-profile-name"
+                type="text"
+                required
+                minLength={2}
+                maxLength={80}
+                value={profileName}
+                onChange={(e) => setProfileName(e.target.value)}
+                placeholder="Enter your real name"
+                className="w-full px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm min-h-[44px]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={profileSaving}
+              className="px-5 py-2.5 rounded-xl byb-glossy-btn text-white text-sm font-semibold min-h-[44px] whitespace-nowrap disabled:opacity-60"
+            >
+              {profileSaving ? 'Saving...' : 'Save Name'}
+            </button>
+          </form>
+        )}
+        {profileMsg && (
+          <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">{profileMsg}</p>
+        )}
+
+        {user.role !== 'guest' && (
+          <form
+            onSubmit={changeAccountPassword}
+            className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3"
+          >
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+              <KeyRound className="w-4 h-4 text-[#1D4ED8]" />
+              <span>Change Account Password</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <input
+                type="password"
+                required
+                value={curPwd}
+                onChange={(e) => setCurPwd(e.target.value)}
+                placeholder="Current password"
+                className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[42px]"
+              />
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={newPwd}
+                onChange={(e) => setNewPwd(e.target.value)}
+                placeholder="New password (8+ chars, letter + number/symbol)"
+                className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[42px]"
+              />
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={confirmPwd}
+                onChange={(e) => setConfirmPwd(e.target.value)}
+                placeholder="Confirm new password"
+                className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs min-h-[42px]"
+              />
+            </div>
+            {pwdMsg && <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">{pwdMsg}</p>}
+            {pwdErr && <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{pwdErr}</p>}
+            <button
+              type="submit"
+              disabled={pwdSaving}
+              className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[40px] disabled:opacity-60"
+            >
+              {pwdSaving ? 'Updating Password...' : 'Update Password'}
+            </button>
+          </form>
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

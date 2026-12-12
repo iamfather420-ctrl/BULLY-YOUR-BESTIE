@@ -28,33 +28,377 @@
   }
 }
 
-/* Signature Bully Your Bestie midnight royal-blue canvas & glossy surfaces */
+/* Next-Generation Bully Your Bestie Obsidian Violet & Royal-Indigo Console-Game Canvas */
 .dark .byb-royal-canvas {
   background:
-    radial-gradient(circle at 18% 12%, rgba(37, 99, 235, 0.28), transparent 44%),
-    radial-gradient(circle at 86% 8%, rgba(56, 189, 248, 0.16), transparent 36%),
-    linear-gradient(180deg, #061128 0%, #091A3E 52%, #06122B 100%);
+    radial-gradient(circle at 16% 8%, rgba(124, 58, 237, 0.24), transparent 44%),
+    radial-gradient(circle at 86% 12%, rgba(59, 130, 246, 0.20), transparent 40%),
+    radial-gradient(circle at 50% 92%, rgba(79, 70, 229, 0.14), transparent 48%),
+    linear-gradient(180deg, #070816 0%, #0B1026 52%, #070B1E 100%);
 }
 
 .byb-royal-canvas {
-  background: linear-gradient(180deg, #F3F7FE 0%, #EAF1FC 100%);
+  background:
+    radial-gradient(circle at 15% 5%, rgba(124, 58, 237, 0.08), transparent 40%),
+    radial-gradient(circle at 88% 8%, rgba(37, 99, 235, 0.08), transparent 42%),
+    linear-gradient(180deg, #F5F6FC 0%, #ECEFF9 100%);
+}
+
+/* Layered Console-Grade Translucent Glass Panels (never applied over WebGL canvas) */
+.byb-glass-panel {
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(99, 102, 241, 0.18);
+  box-shadow:
+    0 12px 32px -12px rgba(15, 23, 42, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.dark .byb-glass-panel {
+  background: linear-gradient(165deg, rgba(19, 24, 54, 0.92) 0%, rgba(12, 16, 39, 0.96) 100%);
+  border: 1px solid rgba(139, 92, 246, 0.28);
+  box-shadow:
+    0 18px 40px -16px rgba(4, 6, 22, 0.82),
+    inset 0 1px 0 rgba(196, 181, 253, 0.14);
 }
 
 .byb-glossy-btn {
-  background: linear-gradient(180deg, #3B82F6 0%, #1D4ED8 60%, #1E40AF 100%);
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(135deg, #6366F1 0%, #4F46E5 52%, #2563EB 100%);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.35),
-    0 6px 18px rgba(29, 78, 216, 0.35);
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 8px 22px -4px rgba(79, 70, 229, 0.45);
+  transition:
+    transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    filter 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.byb-glossy-btn::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 22%, rgba(255, 255, 255, 0.28) 50%, transparent 78%);
+  transform: translateX(-130%);
+  transition: transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
 }
 
 .byb-glossy-btn:hover {
-  background: linear-gradient(180deg, #60A5FA 0%, #2563EB 60%, #1D4ED8 100%);
+  background: linear-gradient(135deg, #818CF8 0%, #6366F1 52%, #3B82F6 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.46),
+    0 12px 28px -4px rgba(99, 102, 241, 0.52);
+  transform: translateY(-1px);
+}
+
+.byb-glossy-btn:hover::after {
+  transform: translateX(130%);
+}
+
+.byb-glossy-btn:active {
+  transform: translateY(0) scale(0.975);
+}
+
+/* Live App Admin Accent Themes */
+.dark [data-accent-theme="royal-indigo"].byb-royal-canvas,
+.dark [data-accent-theme="royal-indigo"] .byb-royal-canvas {
+  background:
+    radial-gradient(circle at 14% 10%, rgba(37, 99, 235, 0.28), transparent 46%),
+    radial-gradient(circle at 86% 14%, rgba(14, 165, 233, 0.22), transparent 42%),
+    radial-gradient(circle at 50% 90%, rgba(29, 78, 216, 0.18), transparent 48%),
+    linear-gradient(180deg, #050C24 0%, #0A1840 52%, #06102B 100%);
+}
+[data-accent-theme="royal-indigo"] .byb-glossy-btn {
+  background: linear-gradient(135deg, #2563EB 0%, #1D4ED8 52%, #0284C7 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 8px 22px -4px rgba(37, 99, 235, 0.45);
+}
+[data-accent-theme="royal-indigo"] .byb-glossy-btn:hover {
+  background: linear-gradient(135deg, #3B82F6 0%, #2563EB 52%, #0EA5E9 100%);
+}
+
+.dark [data-accent-theme="emerald-horizon"].byb-royal-canvas,
+.dark [data-accent-theme="emerald-horizon"] .byb-royal-canvas {
+  background:
+    radial-gradient(circle at 16% 8%, rgba(16, 185, 129, 0.24), transparent 46%),
+    radial-gradient(circle at 86% 12%, rgba(20, 184, 166, 0.20), transparent 42%),
+    radial-gradient(circle at 50% 92%, rgba(6, 95, 70, 0.18), transparent 48%),
+    linear-gradient(180deg, #041513 0%, #07221E 52%, #041715 100%);
+}
+[data-accent-theme="emerald-horizon"] .byb-glossy-btn {
+  background: linear-gradient(135deg, #10B981 0%, #059669 52%, #0D9488 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 8px 22px -4px rgba(5, 150, 105, 0.45);
+}
+[data-accent-theme="emerald-horizon"] .byb-glossy-btn:hover {
+  background: linear-gradient(135deg, #34D399 0%, #10B981 52%, #14B8A6 100%);
 }
 
 .byb-metallic-text {
-  background: linear-gradient(180deg, #FFFFFF 0%, #DBEAFE 55%, #93C5FD 100%);
+  background: linear-gradient(180deg, #FFFFFF 0%, #E0E7FF 52%, #A5B4FC 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
+}
+
+/* Pointer-responsive tactile card with silky hover elevation & particle sheen */
+.byb-interactive-card {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  will-change: transform;
+  transform: perspective(900px) translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg) scale(1);
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Pointer-following radial specular spotlight + soft violet/sky bloom */
+.byb-interactive-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(
+      170px circle at var(--mx, 50%) var(--my, 50%),
+      rgba(224, 231, 255, 0.22),
+      transparent 62%
+    ),
+    radial-gradient(
+      360px circle at var(--mx, 50%) var(--my, 50%),
+      rgba(139, 92, 246, 0.22),
+      rgba(56, 189, 248, 0.08) 44%,
+      transparent 72%
+    );
+  opacity: 0;
+  transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Diagonal luminous glass & micro-particle sheen sweep */
+.byb-interactive-card::after {
+  content: '';
+  position: absolute;
+  inset: -25% -60%;
+  background:
+    radial-gradient(2.5px 2.5px at 26% 32%, rgba(255, 255, 255, 0.95) 0%, transparent 100%),
+    radial-gradient(2px 2px at 41% 64%, rgba(196, 181, 253, 0.92) 0%, transparent 100%),
+    radial-gradient(2.5px 2.5px at 52% 24%, rgba(125, 211, 252, 0.95) 0%, transparent 100%),
+    radial-gradient(1.8px 1.8px at 63% 71%, rgba(255, 255, 255, 0.9) 0%, transparent 100%),
+    radial-gradient(2.2px 2.2px at 74% 42%, rgba(253, 224, 71, 0.85) 0%, transparent 100%),
+    radial-gradient(1.8px 1.8px at 34% 48%, rgba(165, 180, 252, 0.9) 0%, transparent 100%),
+    radial-gradient(2px 2px at 58% 54%, rgba(255, 255, 255, 0.88) 0%, transparent 100%),
+    linear-gradient(
+      112deg,
+      transparent 34%,
+      rgba(196, 181, 253, 0.09) 44%,
+      rgba(255, 255, 255, 0.24) 50%,
+      rgba(125, 211, 252, 0.12) 56%,
+      transparent 66%
+    );
+  opacity: 0;
+  transform: translate3d(-62%, 0, 0);
+  transition:
+    transform 820ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 300ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.byb-interactive-card:hover {
+  transform: perspective(900px) translate3d(0, -6px, 0) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) scale(1.012);
+  box-shadow:
+    0 22px 44px -16px rgba(15, 23, 42, 0.28),
+    0 8px 18px -8px rgba(79, 70, 229, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+.dark .byb-interactive-card:hover {
+  box-shadow:
+    0 26px 52px -16px rgba(4, 6, 24, 0.88),
+    0 10px 28px -8px rgba(124, 58, 237, 0.42),
+    0 0 0 1px rgba(167, 139, 250, 0.35),
+    inset 0 1px 0 rgba(224, 231, 255, 0.24);
+}
+
+.byb-interactive-card:hover::before {
+  opacity: 1;
+}
+
+.byb-interactive-card:hover::after {
+  opacity: 1;
+  transform: translate3d(62%, 0, 0);
+}
+
+.byb-interactive-card:active {
+  transform: perspective(900px) translate3d(0, -1px, 0) scale(0.992);
+  transition-duration: 130ms;
+}
+
+/* Subtle GPU-composited hover sheen micro-particle motes */
+@keyframes bybSheenMoteFloat {
+  0% {
+    opacity: 0;
+    transform: translate3d(-50%, -50%, 0) scale(0.35);
+  }
+  22% {
+    opacity: 0.95;
+    transform: translate3d(calc(-50% + var(--mdx, 0px) * 0.25), calc(-50% + var(--mdy, -16px) * 0.25), 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(calc(-50% + var(--mdx, 0px)), calc(-50% + var(--mdy, -26px)), 0) scale(0.15);
+  }
+}
+
+.byb-sheen-mote {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  z-index: 4;
+  will-change: transform, opacity;
+  box-shadow: 0 0 8px 1px currentColor;
+  animation: bybSheenMoteFloat 760ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Crisp sidebar nav glide */
+.byb-nav-item {
+  transition:
+    transform 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.byb-nav-item:hover:not(.byb-glossy-btn) {
+  transform: translateX(3px);
+}
+
+.byb-nav-item:active {
+  transform: scale(0.985);
+}
+
+/* Tactile outline/secondary button response */
+.byb-tactile-btn {
+  transition:
+    transform 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.byb-tactile-btn:hover {
+  transform: translateY(-1px);
+}
+
+.byb-tactile-btn:active {
+  transform: translateY(0) scale(0.975);
+}
+
+/* Crisp section entrance choreography (compositor-only, 180ms) */
+@keyframes bybSectionEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.byb-section-enter {
+  animation: bybSectionEnter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Luminous progress bar glide */
+@keyframes bybProgressSheen {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(220%);
+  }
+}
+
+.byb-progress-fill {
+  position: relative;
+  overflow: hidden;
+  transition: width 320ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.byb-progress-fill::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.4), transparent);
+  animation: bybProgressSheen 2.4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+/* Animated directional flow for active shortest-path SVG route on Campus Map */
+@keyframes bybRouteFlow {
+  from {
+    stroke-dashoffset: 32;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.byb-route-flow {
+  animation: bybRouteFlow 1.15s linear infinite;
+}
+
+/* GPU micro-celebration burst particles */
+.byb-burst-host {
+  position: fixed;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  z-index: 9999;
+}
+
+@keyframes bybBurstRing {
+  0% {
+    opacity: 0.9;
+    transform: translate(-50%, -50%) scale(0.25);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(2.4);
+  }
+}
+
+.byb-burst-ring {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  border: 2.5px solid #FACC15;
+  animation: bybBurstRing 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes bybBurstDot {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 0px))) scale(0.25);
+  }
+}
+
+.byb-burst-dot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 9999px;
+  animation: bybBurstDot 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 /* Accessibility text scale classes */
@@ -89,6 +433,23 @@ html.reduce-motion *::after {
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .byb-section-enter,
+  .byb-progress-fill::after,
+  .byb-route-flow,
+  .byb-burst-ring,
+  .byb-burst-dot,
+  .byb-sheen-mote {
+    animation: none !important;
+  }
+  .byb-interactive-card:hover {
+    transform: none !important;
+  }
+  .byb-interactive-card::after {
+    transition: none !important;
+  }
 }
 
 @media print {

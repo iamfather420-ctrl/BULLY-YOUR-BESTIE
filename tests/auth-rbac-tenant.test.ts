@@ -335,12 +335,12 @@ describe('Suite 2 — RBAC Matrix & Role-Specific Permission Enforcement', () =>
     assert.equal((await reqJson('GET', '/api/teacher/dashboard', { token: parent.token })).status, 403);
     assert.equal((await reqJson('GET', '/api/rbac/matrix', { token: parent.token })).status, 403);
 
-    // Admin matrix succeeds and includes all 4 roles
+    // Admin matrix succeeds and includes all 6 streamlined roles
     const matrixRes = await reqJson<{ roles: any[] }>('GET', '/api/rbac/matrix', { token: admin.token });
     assert.equal(matrixRes.status, 200);
     assert.deepEqual(
       matrixRes.data.roles.map((r) => r.roleKey).sort(),
-      ['admin', 'parent', 'student', 'teacher']
+      ['admin', 'guest', 'parent', 'school', 'student', 'teacher']
     );
   });
 });

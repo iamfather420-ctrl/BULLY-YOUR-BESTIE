@@ -73,7 +73,7 @@ export function canVisitStudentRoom(
     .prepare('SELECT id, school_id, display_name, role FROM users WHERE id = ?')
     .get(ownerId) as { id: string; school_id: string; display_name: string; role: string } | undefined;
 
-  if (!owner || owner.role !== 'student') {
+  if (!owner || (owner.role !== 'student' && owner.role !== 'guest')) {
     return { allowed: false, reason: 'Digital bedroom owner not found.' };
   }
   if (owner.school_id !== viewerSchoolId) {
@@ -592,14 +592,18 @@ export function createHangoutAndArcadeRouter(): express.Router {
       createdAt: r.created_at,
     }));
 
-    const canManage = req.user!.role === 'admin' || req.user!.role === 'teacher' || req.user!.role === 'parent';
+    const canManage =
+      req.user!.role === 'admin' ||
+      req.user!.role === 'school' ||
+      req.user!.role === 'teacher' ||
+      req.user!.role === 'parent';
     res.json({ apps, canManage });
   });
 
   router.post(
     '/api/arcade/play-catalog',
     requireAuth,
-    requireRole('admin', 'teacher', 'parent'),
+    requireRole('admin', 'school', 'teacher', 'parent'),
     (req: AuthedRequest, res) => {
       const { title, developer, category, ageRating, description, playUrl, terminalGameKey, accentColor } =
         req.body ?? {};
@@ -692,7 +696,7 @@ export function createHangoutAndArcadeRouter(): express.Router {
   router.delete(
     '/api/arcade/play-catalog/:id',
     requireAuth,
-    requireRole('admin', 'teacher', 'parent'),
+    requireRole('admin', 'school', 'teacher', 'parent'),
     (req: AuthedRequest, res) => {
       const info = db
         .prepare('DELETE FROM arcade_play_apps WHERE id = ? AND school_id = ?')

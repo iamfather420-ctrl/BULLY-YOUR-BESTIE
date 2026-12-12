@@ -148,11 +148,20 @@ describe('E2E Suite 2 — Agenda, Campus Map, Attendance & Homework Loop', () =>
     assert.equal(mapRes.status, 200, mapRes.text);
     assert.ok(mapRes.json.nodes.some((n: any) => n.id === periodId));
 
-    const checkin = await api('POST', '/api/student/attendance/checkin', {
+    // Manual student self-claim attendance XP must be blocked (403); attendance is automatic via teacher-device proximity
+    const blockedSelfCheckin = await api('POST', '/api/student/attendance/checkin', {
       token: studentToken,
       body: { timetableEntryId: periodId },
     });
-    assert.equal(checkin.status, 201, checkin.text);
+    assert.equal(blockedSelfCheckin.status, 403, blockedSelfCheckin.text);
+
+    // Teacher automatic proximity scan records classroom attendance automatically without student manual claim
+    const autoScan = await api('POST', '/api/proximity/teacher/auto-detect', {
+      token: teacherToken,
+      body: { classroomId: 'class-math-5a' },
+    });
+    assert.equal(autoScan.status, 200, autoScan.text);
+    assert.ok((autoScan.json.verifiedCount ?? 0) >= 1, 'Auto proximity scan should verify enrolled student(s)');
 
     // Submit assignment & verify teacher can grade it
     const dash = await api('GET', '/api/student/dashboard', { token: studentToken });

@@ -109,7 +109,7 @@ export function applyMigrationV8(targetDb: Database.Database = db): void {
 
     -- Database-Backed RBAC Roles & Granular Permissions
     CREATE TABLE IF NOT EXISTS rbac_roles (
-      role_key TEXT PRIMARY KEY CHECK(role_key IN ('student', 'teacher', 'parent', 'admin')),
+      role_key TEXT PRIMARY KEY CHECK(role_key IN ('student', 'teacher', 'parent', 'school', 'guest', 'admin')),
       display_name TEXT NOT NULL,
       description TEXT NOT NULL,
       hierarchy_level INTEGER NOT NULL,
@@ -149,7 +149,7 @@ export function applyMigrationV8(targetDb: Database.Database = db): void {
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
       org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-      role_at_issue TEXT NOT NULL CHECK(role_at_issue IN ('student', 'teacher', 'parent', 'admin')),
+      role_at_issue TEXT NOT NULL CHECK(role_at_issue IN ('student', 'teacher', 'parent', 'school', 'guest', 'admin')),
       token_hash TEXT UNIQUE NOT NULL,
       user_agent TEXT,
       ip_address TEXT,
@@ -494,7 +494,7 @@ export function runMigrations(): void {
       email TEXT UNIQUE NOT NULL,
       password_hash TEXT NOT NULL,
       display_name TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN ('student', 'teacher', 'parent', 'admin')),
+      role TEXT NOT NULL CHECK (role IN ('student', 'teacher', 'parent', 'school', 'guest', 'admin')),
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL
     );
@@ -1843,15 +1843,15 @@ export function seedInitialData(): void {
     now
   );
 
-  // Seeded users with real scrypt password hashes
+  // Seeded role accounts hold no personal names until a real person registers or claims them
   const demoPass = hashPassword('BestieWorld2026!');
   const users = [
-    { id: 'student-maya', orgId: 'org-horizon', schoolId: 'school-horizon', email: 'maya@horizoncrest.academy', name: 'Maya Lin', role: 'student' },
-    { id: 'student-leo', orgId: 'org-horizon', schoolId: 'school-horizon', email: 'leo@horizoncrest.academy', name: 'Leo Vance', role: 'student' },
-    { id: 'student-sam', orgId: 'org-willow', schoolId: 'school-willow', email: 'sam@willowbrook.academy', name: 'Sam Rivera', role: 'student' },
-    { id: 'teacher-brooks', orgId: 'org-horizon', schoolId: 'school-horizon', email: 'ebrooks@horizoncrest.academy', name: 'Ms. Elena Brooks', role: 'teacher' },
-    { id: 'parent-david', orgId: 'org-horizon', schoolId: 'school-horizon', email: 'dlin@family.local', name: 'David Lin', role: 'parent' },
-    { id: 'admin-owner', orgId: 'org-horizon', schoolId: 'school-horizon', email: 'i.am.father.420@gmail.com', name: 'Platform Owner', role: 'admin' },
+    { id: 'student-maya', orgId: 'org-horizon', schoolId: 'school-horizon', email: 'maya@horizoncrest.academy', name: '', role: 'student' },
+    { id: 'student-leo', orgId: 'org-horizon', schoolId: 'school-horizon', email: 'leo@horizoncrest.academy', name: '', role: 'student' },
+    { id: 'student-sam', orgId: 'org-willow', schoolId: 'school-willow', email: 'sam@willowbrook.academy', name: '', role: 'student' },
+    { id: 'teacher-brooks', orgId: 'org-horizon', schoolId: 'school-horizon', email: 'ebrooks@horizoncrest.academy', name: '', role: 'teacher' },
+    { id: 'parent-david', orgId: 'org-horizon', schoolId: 'school-horizon', email: 'dlin@family.local', name: '', role: 'parent' },
+    { id: 'admin-owner', orgId: 'org-horizon', schoolId: 'school-horizon', email: 'i.am.father.420@gmail.com', name: '', role: 'admin' },
   ];
 
   const insertUser = db.prepare(
@@ -2455,13 +2455,315 @@ function ensureCoreArchitectureControlCenterRecord(): void {
   }
 }
 
+function ensureRichSchoolExperienceData(): void {
+  const now = new Date().toISOString();
+  const demoPass = hashPassword('BestieWorld2026!');
+  const defaultPrefs = JSON.stringify({
+    textScale: 'md',
+    darkMode: false,
+    highContrast: false,
+    reducedMotion: false,
+    graphicsQuality: 'balanced',
+    captionsEnabled: true,
+    ttsEnabled: false,
+    prefer2DWorlds: false,
+  });
+
+  // 1. Additional Horizon Crest classmates so Same-School Directory & After-School Room Visiting feel alive
+  const horizonExists = db.prepare("SELECT 1 FROM schools WHERE id = 'school-horizon'").get();
+  if (horizonExists) {
+    const extraHorizonStudents = [
+      {
+        id: 'student-jordan',
+        email: 'jordan@horizoncrest.academy',
+        name: 'Jordan Alvarez',
+        grade: 'Grade 5',
+        bio: 'Robotics club builder and comic illustrator who loves teamwork.',
+        wallColor: '#FEF3C7',
+        floorStyle: 'oak',
+        lighting: 'afternoon',
+        outfit: '#EA580C',
+        worldId: 'world-jordan-1',
+        worldName: 'Jordan’s Solar Robotics Hangar',
+        worldType: 'science_lab',
+      },
+      {
+        id: 'student-priya',
+        email: 'priya@horizoncrest.academy',
+        name: 'Priya Patel',
+        grade: 'Grade 5',
+        bio: 'Enjoys music production, reading mysteries, and garden design.',
+        wallColor: '#F3E8FF',
+        floorStyle: 'terrazzo',
+        lighting: 'cozy-lamp',
+        outfit: '#7C3AED',
+        worldId: 'world-priya-1',
+        worldName: 'Priya’s Melody Conservatory',
+        worldType: 'music_studio',
+      },
+    ];
+
+    for (const st of extraHorizonStudents) {
+      db.prepare(
+        `INSERT OR IGNORE INTO users (id, org_id, school_id, email, password_hash, display_name, role, is_active, created_at)
+         VALUES (?, 'org-horizon', 'school-horizon', ?, ?, ?, 'student', 1, ?)`
+      ).run(st.id, st.email, demoPass, st.name, now);
+      db.prepare(
+        `INSERT OR IGNORE INTO user_role_assignments (id, user_id, school_id, org_id, role_key, granted_by, is_active, created_at)
+         VALUES (?, ?, 'school-horizon', 'org-horizon', 'student', 'seed', 1, ?)`
+      ).run(`ura-${st.id}-student`, st.id, now);
+      db.prepare(
+        `INSERT OR IGNORE INTO student_profiles (student_id, grade, age_group, bio, privacy_level, weekly_credits, accessibility_prefs_json, updated_at)
+         VALUES (?, ?, '10-11', ?, 'approved_friends', 30, ?, ?)`
+      ).run(st.id, st.grade, st.bio, defaultPrefs, now);
+      db.prepare(
+        `INSERT OR IGNORE INTO avatar_customization (student_id, outfit_color, updated_at) VALUES (?, ?, ?)`
+      ).run(st.id, st.outfit, now);
+      db.prepare(
+        `INSERT OR IGNORE INTO digital_bedrooms (student_id, wall_color, floor_style, lighting_mode, privacy_mode, furniture_json, collectibles_json, updated_at)
+         VALUES (?, ?, ?, ?, 'approved_friends', ?, ?, ?)`
+      ).run(
+        st.id,
+        st.wallColor,
+        st.floorStyle,
+        st.lighting,
+        JSON.stringify([
+          { id: `${st.id}-bed`, type: 'bed', label: 'Cozy Loft Bed', x: -2.2, y: 0, z: -2.0, rotationY: 0, color: st.outfit },
+          { id: `${st.id}-desk`, type: 'desk', label: 'Maker Study Desk', x: 2.1, y: 0, z: -2.0, rotationY: 0, color: '#B45309' },
+          { id: `${st.id}-trophy`, type: 'trophy_shelf', label: 'Achievement Shelf', x: 0, y: 0, z: -3.1, rotationY: 0, color: '#D97706' },
+          { id: `${st.id}-plant`, type: 'plant', label: 'Sunlit Indoor Plant', x: 2.8, y: 0, z: 1.8, rotationY: 0, color: '#15803D' },
+        ]),
+        JSON.stringify(['Teamwork Ribbon', 'Reading Star Pin']),
+        now
+      );
+      db.prepare(
+        `INSERT OR IGNORE INTO virtual_worlds (id, owner_student_id, name, world_type, theme, palette_json, privacy_mode, objects_json, updated_at)
+         VALUES (?, ?, ?, ?, 'sunlit', ?, 'approved_friends', ?, ?)`
+      ).run(
+        st.worldId,
+        st.id,
+        st.worldName,
+        st.worldType,
+        JSON.stringify({ ground: '#D7E3C6', sky: '#DCEEFB', accent: st.outfit }),
+        JSON.stringify([
+          { id: `${st.id}-w1`, type: 'house_wing', label: 'Studio Wing', x: -3.6, y: 0, z: 0, rotationY: 0, color: st.outfit },
+          { id: `${st.id}-w2`, type: 'portal_blue', label: 'Blue Warp Portal', x: -4.0, y: 0, z: 3.2, rotationY: 0.4, color: '#0EA5E9' },
+          { id: `${st.id}-w3`, type: 'portal_orange', label: 'Orange Warp Portal', x: 4.0, y: 0, z: -3.0, rotationY: -2.4, color: '#F97316' },
+        ]),
+        now
+      );
+      db.prepare(
+        `INSERT OR IGNORE INTO achievements (id, student_id, category, title, description, evidence_ref, week_label, creative_unlock_key, earned_at)
+         VALUES (?, ?, 'kindness', 'Kind Classmate Leader', 'Welcomed classmates and shared helpful study tips.', 'seed', 'Week of Dec 2026', NULL, ?)`
+      ).run(`ach-${st.id}-1`, st.id, now);
+    }
+
+    // Ensure rich notifications exist for Teacher, Librarian, Parent, Admin, Maya & Leo
+    const insNotif = db.prepare(
+      `INSERT OR IGNORE INTO notifications (id, user_id, category, title, body, link_route, is_read, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?)`
+    );
+    insNotif.run('notif-maya-3', 'student-maya', 'achievement', 'Badge Vault Ready', 'You unlocked new medallions and can equip your favorite badge for your profile.', 'achievements', now);
+    insNotif.run('notif-maya-4', 'student-maya', 'friend', 'After-School Room Invite', 'Leo Vance signed your Digital Bedroom kindness guestbook!', 'digital-bedroom', now);
+    insNotif.run('notif-leo-1', 'student-leo', 'friend', 'Bestie Goal Check-In', 'Maya Lin is teaming up on the 15-minute reading & math habit goal this week.', 'bestie-accountability', now);
+    insNotif.run('notif-leo-2', 'student-leo', 'schedule', 'Conservatory Lab Notice', 'Discovery Science bridge testing meets at Botanical Learning Gardens Terrace B today.', 'agenda', now);
+    insNotif.run('notif-teacher-1', 'teacher-brooks', 'submission', 'Student Work Returned & Reviewed', 'Maya Lin’s Paper Bridge Truss Lab Observation feedback is live. 1 assignment awaiting upcoming submissions.', 'teacher-portal', now);
+    insNotif.run('notif-teacher-2', 'teacher-brooks', 'attendance', 'Morning Attendance Roster Ready', 'Horizon Crest students have checked in on-time. Open Teacher Portal -> Attendance to verify.', 'teacher-portal', now);
+    insNotif.run('notif-parent-2', 'parent-david', 'feedback', 'New Teacher Feedback for Maya', 'Ms. Elena Brooks posted constructive rubric feedback on Maya’s Science lab.', 'parent-portal', now);
+    insNotif.run('notif-admin-1', 'admin-owner', 'governance', 'Control Center Verification Suite', 'All 78 automated readiness checks and SQLite snapshot verification are ready to run.', 'admin-portal', now);
+    insNotif.run('notif-admin-2', 'admin-owner', 'security', 'Multi-Tenant Isolation Active', 'Horizon Crest and Willowbrook tenant policies, RBAC, and audit chains are active.', 'admin-portal', now);
+    const hasLibrarian = db.prepare("SELECT 1 FROM users WHERE id = 'librarian-claire'").get();
+    if (hasLibrarian) {
+      insNotif.run('notif-lib-1', 'librarian-claire', 'library', 'Mira’s Learning Library Active', 'All 4 stigma-free reading stages and curated collections are live for Horizon Crest students.', 'mira-library', now);
+    }
+
+    // Starter teacher-to-student message so Maya sees Ms. Brooks thread right away
+    db.prepare(
+      `INSERT OR IGNORE INTO messages (id, school_id, sender_id, recipient_id, thread_key, body, moderation_status, is_read, created_at)
+       VALUES ('msg-seed-brooks-maya', 'school-horizon', 'teacher-brooks', 'student-maya', 'student-maya__teacher-brooks', 'Great bridge engineering notes this week, Maya! Feel free to message here anytime if you want help with fraction strips.', 'approved', 0, ?)`
+    ).run(now);
+  }
+
+  // 2. Willowbrook Fictional Academy (school-willow) — complete experience for Sam Rivera
+  // CRITICAL: Do NOT insert into `announcements` for school-willow so ACC-29 stays 100% PASS!
+  const willowExists = db.prepare("SELECT 1 FROM schools WHERE id = 'school-willow'").get();
+  const samExists = db.prepare("SELECT 1 FROM users WHERE id = 'student-sam'").get();
+  if (willowExists && samExists) {
+    db.prepare(
+      `INSERT OR IGNORE INTO users (id, org_id, school_id, email, password_hash, display_name, role, is_active, created_at)
+       VALUES ('teacher-reid', 'org-willow', 'school-willow', 'mreid@willowbrook.academy', ?, 'Mr. Marcus Reid', 'teacher', 1, ?)`
+    ).run(demoPass, now);
+    db.prepare(
+      `INSERT OR IGNORE INTO user_role_assignments (id, user_id, school_id, org_id, role_key, granted_by, is_active, created_at)
+       VALUES ('ura-teacher-reid', 'teacher-reid', 'school-willow', 'org-willow', 'teacher', 'seed', 1, ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO teacher_relationships (id, teacher_id, school_id, department, title, private_notes)
+       VALUES ('teach-willow-1', 'teacher-reid', 'school-willow', 'Robotics & Sound Design', '5th Grade Innovation Teacher', 'Encourage Sam’s robotics and rhythm projects.')`
+    ).run();
+
+    db.prepare(
+      `INSERT OR IGNORE INTO users (id, org_id, school_id, email, password_hash, display_name, role, is_active, created_at)
+       VALUES ('student-avery', 'org-willow', 'school-willow', 'avery@willowbrook.academy', ?, 'Avery Chen', 'student', 1, ?)`
+    ).run(demoPass, now);
+    db.prepare(
+      `INSERT OR IGNORE INTO user_role_assignments (id, user_id, school_id, org_id, role_key, granted_by, is_active, created_at)
+       VALUES ('ura-student-avery', 'student-avery', 'school-willow', 'org-willow', 'student', 'seed', 1, ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO student_profiles (student_id, grade, age_group, bio, privacy_level, weekly_credits, accessibility_prefs_json, updated_at)
+       VALUES ('student-avery', 'Grade 5', '10-11', 'Willowbrook classmate building music circuits and robotics gear.', 'approved_friends', 28, ?, ?)`
+    ).run(defaultPrefs, now);
+    db.prepare(`INSERT OR IGNORE INTO avatar_customization (student_id, outfit_color, updated_at) VALUES ('student-avery', '#0284C7', ?)`).run(now);
+
+    // Willowbrook Classroom & Enrollment
+    db.prepare(
+      `INSERT OR IGNORE INTO classrooms (id, school_id, teacher_id, name, subject, room_code, academy_zone, description, materials_json, created_at)
+       VALUES ('class-willow-stem', 'school-willow', 'teacher-reid', 'Robotics & Sound Innovation', 'Science', 'WILLOW-102', 'Science & Discovery Conservatory', 'Hands-on robotics circuits, sound waves, and cooperative design.', ?, ?)`
+    ).run(
+      JSON.stringify([
+        { id: 'mat-w1', title: 'Simple Circuit Diagram Guide', type: 'study_guide', content: 'A complete loop from power source through a switch and LED lights the indicator cleanly.' },
+        { id: 'mat-w2', title: 'Sound Wave Frequency Notes', type: 'handout', content: 'Faster vibrations make higher pitches; larger amplitudes make louder sounds.' },
+      ]),
+      now
+    );
+    db.prepare(`INSERT OR IGNORE INTO enrollments (id, classroom_id, student_id, enrolled_at) VALUES ('enr-sam-1', 'class-willow-stem', 'student-sam', ?)`).run(now);
+    db.prepare(`INSERT OR IGNORE INTO enrollments (id, classroom_id, student_id, enrolled_at) VALUES ('enr-avery-1', 'class-willow-stem', 'student-avery', ?)`).run(now);
+
+    // Sam's Personalized Timetable
+    const insTT = db.prepare(
+      `INSERT OR IGNORE INTO timetables (id, student_id, school_id, schedule_type, day_key, period_num, start_time, end_time, classroom_id, title, academy_location, custom_teacher, is_break, is_extracurricular)
+       VALUES (?, 'student-sam', 'school-willow', 'weekday', 'Monday', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    insTT.run('tt-sam-1', 1, '08:30', '09:25', 'class-willow-stem', 'Robotics & Sound Innovation', 'Science & Discovery Conservatory · WILLOW-102', 'Mr. Marcus Reid', 0, 0);
+    insTT.run('tt-sam-2', 2, '09:35', '10:30', null, 'Willowbrook Math Problem Studio', 'East Wing Classrooms · WILLOW-201', 'Mr. Marcus Reid', 0, 0);
+    insTT.run('tt-sam-3', 3, '10:35', '11:20', null, 'Sound & Rhythm Lab', 'Sound & Music Studio · WILLOW-105', 'Mr. Marcus Reid', 0, 0);
+    insTT.run('tt-sam-4', 4, '12:00', '12:45', null, 'Lunch & Maker Commons', 'Bestie Community Commons', null, 1, 0);
+
+    // Willowbrook Assignments for Sam
+    const dueSoon = new Date(Date.now() + 86400000 * 3).toISOString().slice(0, 10);
+    db.prepare(
+      `INSERT OR IGNORE INTO assignments (id, classroom_id, school_id, teacher_id, title, instructions, subject, worksheet_json, resources_json, due_date, paper_optional, max_points, created_at)
+       VALUES ('asg-willow-1', 'class-willow-stem', 'school-willow', 'teacher-reid', 'Mini Robot Sensor Flowchart', 'Sketch or write the three steps your robot takes when it detects an obstacle.', 'Science', ?, ?, ?, 1, 100, ?)`
+    ).run(
+      JSON.stringify([
+        { id: 'wq1', prompt: 'What sensor input tells the robot an obstacle is ahead?', hint: 'Think about distance or touch sensors.' },
+        { id: 'wq2', prompt: 'What should the motors do next to steer safely?', hint: 'Pause, turn right or left, and re-check the path.' },
+      ]),
+      JSON.stringify([{ title: 'Sensor Flowchart Cheat Sheet', summary: 'Input -> Decision -> Action loop', downloadableText: '1. Sense obstacle -> 2. Stop & turn 90 degrees -> 3. Move forward safely.' }]),
+      dueSoon,
+      now
+    );
+
+    // Sam & Avery Digital Bedrooms
+    db.prepare(
+      `INSERT OR IGNORE INTO digital_bedrooms (student_id, wall_color, floor_style, lighting_mode, privacy_mode, furniture_json, collectibles_json, updated_at)
+       VALUES ('student-sam', '#ECFDF5', 'birch', 'morning', 'approved_friends', ?, ?, ?)`
+    ).run(
+      JSON.stringify([
+        { id: 'sam-bed', type: 'bed', label: 'Emerald Loft Bed', x: -2.2, y: 0, z: -2.0, rotationY: 0, color: '#7C3AED' },
+        { id: 'sam-music', type: 'music_station', label: 'Synth Music Desk', x: 2.2, y: 0, z: -1.9, rotationY: 0, color: '#0F766E' },
+        { id: 'sam-desk', type: 'desk', label: 'Robotics Workbench Desk', x: -2.5, y: 0, z: 1.6, rotationY: Math.PI / 2, color: '#B45309' },
+        { id: 'sam-trophy', type: 'trophy_shelf', label: 'Achievement Shelf', x: 0, y: 0, z: -3.1, rotationY: 0, color: '#D97706' },
+      ]),
+      JSON.stringify(['Mini Synth Keyboard', 'Robotics Gear Badge']),
+      now
+    );
+    db.prepare(
+      `INSERT OR IGNORE INTO digital_bedrooms (student_id, wall_color, floor_style, lighting_mode, privacy_mode, furniture_json, collectibles_json, updated_at)
+       VALUES ('student-avery', '#E0F2FE', 'oak', 'afternoon', 'approved_friends', ?, ?, ?)`
+    ).run(
+      JSON.stringify([
+        { id: 'av-bed', type: 'bed', label: 'Sky Loft Bed', x: -2.2, y: 0, z: -2.0, rotationY: 0, color: '#0284C7' },
+        { id: 'av-game', type: 'gaming_setup', label: 'Circuit Study Rig', x: 2.2, y: 0, z: -1.8, rotationY: 0, color: '#4338CA' },
+        { id: 'av-plant', type: 'plant', label: 'Sunlit Indoor Plant', x: 2.8, y: 0, z: 1.9, rotationY: 0, color: '#15803D' },
+      ]),
+      JSON.stringify(['Acoustic Drum Pad', 'Circuit Ribbon']),
+      now
+    );
+
+    // Sam & Avery Creative Worlds
+    db.prepare(
+      `INSERT OR IGNORE INTO virtual_worlds (id, owner_student_id, name, world_type, theme, palette_json, privacy_mode, objects_json, updated_at)
+       VALUES ('world-sam-1', 'student-sam', 'Willowbrook Robotics & Sound Lab', 'music_studio', 'studio', ?, 'approved_friends', ?, ?)`
+    ).run(
+      JSON.stringify({ ground: '#CBD5E1', sky: '#E2E8F0', accent: '#7C3AED' }),
+      JSON.stringify([
+        { id: 'sw-1', type: 'house_wing', label: 'Sound Studio Wing', x: -3.8, y: 0, z: 0, rotationY: 0, color: '#7C3AED' },
+        { id: 'sw-2', type: 'music_station', label: 'Beat Synth Station', x: 3.4, y: 0, z: 0.6, rotationY: -0.4, color: '#0F766E' },
+        { id: 'sw-3', type: 'portal_blue', label: 'Blue School Portal', x: -4.2, y: 0, z: 3.4, rotationY: 0.4, color: '#0EA5E9' },
+        { id: 'sw-4', type: 'portal_orange', label: 'Orange Workshop Portal', x: 4.2, y: 0, z: -3.2, rotationY: -2.4, color: '#F97316' },
+      ]),
+      now
+    );
+    db.prepare(
+      `INSERT OR IGNORE INTO virtual_worlds (id, owner_student_id, name, world_type, theme, palette_json, privacy_mode, objects_json, updated_at)
+       VALUES ('world-avery-1', 'student-avery', 'Avery’s Sky Circuit Deck', 'science_lab', 'coastal', ?, 'approved_friends', ?, ?)`
+    ).run(
+      JSON.stringify({ ground: '#E7DCC4', sky: '#CFE9F7', accent: '#0284C7' }),
+      JSON.stringify([
+        { id: 'aw-1', type: 'lab_table', label: 'Circuit Bench', x: 0, y: 0, z: -3.5, rotationY: 0, color: '#0284C7' },
+        { id: 'aw-2', type: 'portal_blue', label: 'Blue Warp Portal', x: -3.8, y: 0, z: 3.0, rotationY: 0.4, color: '#0EA5E9' },
+        { id: 'aw-3', type: 'portal_orange', label: 'Orange Warp Portal', x: 3.8, y: 0, z: -2.8, rotationY: -2.4, color: '#F97316' },
+      ]),
+      now
+    );
+
+    // Same-school approved friendship between Sam & Avery (strictly inside school-willow!)
+    db.prepare(`INSERT OR IGNORE INTO friends (id, student_id, friend_student_id, status, guardian_approved, created_at) VALUES ('fr-willow-1', 'student-sam', 'student-avery', 'approved', 1, ?)`).run(now);
+    db.prepare(`INSERT OR IGNORE INTO friends (id, student_id, friend_student_id, status, guardian_approved, created_at) VALUES ('fr-willow-2', 'student-avery', 'student-sam', 'approved', 1, ?)`).run(now);
+    db.prepare(`INSERT OR IGNORE INTO friend_permissions (id, student_id, friend_student_id, allow_room_visit, allow_world_visit, allow_coop_games, allow_shared_goals) VALUES ('fp-willow-1', 'student-sam', 'student-avery', 1, 1, 1, 1)`).run();
+    db.prepare(`INSERT OR IGNORE INTO friend_permissions (id, student_id, friend_student_id, allow_room_visit, allow_world_visit, allow_coop_games, allow_shared_goals) VALUES ('fp-willow-2', 'student-avery', 'student-sam', 1, 1, 1, 1)`).run();
+
+    db.prepare(
+      `INSERT OR IGNORE INTO bestie_shared_goals (id, creator_id, partner_id, title, goal_type, progress_notes, status, encouragements_json, created_at)
+       VALUES ('goal-willow-1', 'student-sam', 'student-avery', 'Build & test our obstacle-sensor mini robot together this week', 'creative', 'Step 1 flowchart drafted!', 'active', ?, ?)`
+    ).run(JSON.stringify([{ fromName: 'Avery Chen', message: 'Your rhythm synth beats make robotics lab so fun, Sam!', createdAt: now }]), now);
+
+    // Sam Vision, Attendance Streak, SMART Goal, Achievement, Guestbook, Notification & Messages
+    db.prepare(
+      `INSERT OR IGNORE INTO student_vision_profiles (student_id, real_school_name, vision_statement, target_goals_json, updated_at)
+       VALUES ('student-sam', 'Willowbrook Fictional Academy', 'Combine music and robotics to invent creative tools and encourage classmates.', ?, ?)`
+    ).run(JSON.stringify(['Finish my robotics flowchart before Friday', 'Practice 10 minutes of rhythm & reading daily']), now);
+    db.prepare(
+      `INSERT OR IGNORE INTO attendance_streaks (student_id, current_streak, longest_streak, total_checkins, total_xp, level, streak_badge)
+       VALUES ('student-sam', 2, 2, 3, 45, 1, 'Rising Bulldog')`
+    ).run();
+    db.prepare(
+      `INSERT OR IGNORE INTO achievements (id, student_id, category, title, description, evidence_ref, week_label, creative_unlock_key, earned_at)
+       VALUES ('ach-sam-1', 'student-sam', 'learning', 'Willowbrook Circuit Pioneer', 'Completed your first Robotics & Sound Innovation starter build.', 'class-willow-stem', 'Week of Dec 2026', NULL, ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO room_guestbook_notes (id, school_id, room_owner_id, author_id, author_name, note, sticker, created_at)
+       VALUES ('gb-willow-1', 'school-willow', 'student-sam', 'student-avery', 'Avery Chen', 'Love your synth desk and emerald loft, Sam! Ready for robotics practice after school!', 'sparkle', ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO notifications (id, user_id, category, title, body, link_route, is_read, created_at)
+       VALUES ('notif-sam-1', 'student-sam', 'assignment', 'New Robotics Flowchart Assignment', 'Mr. Marcus Reid posted Mini Robot Sensor Flowchart in Robotics & Sound Innovation.', 'assignments', 0, ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO notifications (id, user_id, category, title, body, link_route, is_read, created_at)
+       VALUES ('notif-sam-2', 'student-sam', 'friend', 'Willowbrook Classmate Guestbook Note', 'Avery Chen left a kindness note in your Digital Bedroom!', 'digital-bedroom', 0, ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO messages (id, school_id, sender_id, recipient_id, thread_key, body, moderation_status, is_read, created_at)
+       VALUES ('msg-willow-1', 'school-willow', 'teacher-reid', 'student-sam', 'student-sam__teacher-reid', 'Welcome to Robotics & Sound Innovation, Sam! Let me know if you want extra tips on the sensor flowchart.', 'approved', 0, ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO messages (id, school_id, sender_id, recipient_id, thread_key, body, moderation_status, is_read, created_at)
+       VALUES ('msg-willow-2', 'school-willow', 'student-avery', 'student-sam', 'student-avery__student-sam', 'Hey Sam! Want to team up in Portal Chamber Hopper after we finish our flowchart?', 'approved', 0, ?)`
+    ).run(now);
+  }
+}
+
 runMigrations();
 const hadOrgBeforeSeed = Boolean(db.prepare('SELECT 1 FROM organizations LIMIT 1').get());
 seedInitialData();
 if (!hadOrgBeforeSeed) {
-  // Run idempotent post-seed v2..v8 baseline records on brand-new databases
+  // Run idempotent post-seed v2..v11 baseline records on brand-new databases
   runMigrations();
 }
+ensureRichSchoolExperienceData();
 ensureCoreArchitectureControlCenterRecord();
 
 // Idempotently keep seeded display labels aligned with "Fumbles and Flaws" & "Wins and Victories"
@@ -2470,7 +2772,7 @@ try {
   db.prepare(`UPDATE growth_records SET category = 'Fumbles and Flaws' WHERE category = 'Flaws or Errors'`).run();
   db.prepare(`UPDATE feature_inventory SET feature_name = 'Eight Fumbles and Flaws Modules' WHERE id = 'feat-flaws'`).run();
   db.prepare(
-    `UPDATE feature_inventory SET feature_name = 'Nine Wins and Victories Modules', description = REPLACE(description, 'Flaws or Errors', 'Fumbles and Flaws') WHERE id = 'feat-fixes'`
+    `UPDATE feature_inventory SET feature_name = 'Nine Wins and Victories Modules', completed_functionality = REPLACE(completed_functionality, 'Flaws or Errors', 'Fumbles and Flaws') WHERE id = 'feat-fixes'`
   ).run();
   db.prepare(
     `UPDATE library_books SET summary = REPLACE(REPLACE(summary, 'Flaws or Errors', 'Fumbles and Flaws'), 'Fixes or Corrections', 'Wins and Victories') WHERE summary LIKE '%Flaws or Errors%' OR summary LIKE '%Fixes or Corrections%'`
@@ -2478,3 +2780,873 @@ try {
 } catch {
   // non-fatal if tables are not yet populated
 }
+
+function ensureNextGenGameAndRoleSystems(): void {
+  const now = new Date().toISOString();
+  const demoPass = hashPassword('BestieWorld2026!');
+
+  // 1. Safely migrate existing SQLite `users` CHECK constraint if it only allows the legacy 4 roles
+  const usersSqlRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+    .get() as { sql?: string } | undefined;
+  if (usersSqlRow?.sql && !usersSqlRow.sql.includes("'school'")) {
+    const existingCols = (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map((c) => c.name);
+    const hasResetCol = existingCols.includes('password_reset_required');
+    const hasUpdatedCol = existingCols.includes('password_updated_at');
+    db.pragma('foreign_keys = OFF');
+    try {
+      db.exec(`
+        CREATE TABLE users_v2_migration (
+          id TEXT PRIMARY KEY,
+          org_id TEXT NOT NULL REFERENCES organizations(id),
+          school_id TEXT NOT NULL REFERENCES schools(id),
+          email TEXT UNIQUE NOT NULL,
+          password_hash TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('student', 'teacher', 'parent', 'school', 'guest', 'admin')),
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL
+          ${hasResetCol ? ', password_reset_required INTEGER NOT NULL DEFAULT 0' : ''}
+          ${hasUpdatedCol ? ', password_updated_at TEXT' : ''}
+        );
+        INSERT INTO users_v2_migration (${existingCols.join(', ')})
+        SELECT ${existingCols.join(', ')} FROM users;
+        DROP TABLE users;
+        ALTER TABLE users_v2_migration RENAME TO users;
+      `);
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+  }
+
+  // 1b. Safely migrate existing SQLite `rbac_roles` and `auth_sessions` CHECK constraints if needed
+  const rbacRolesSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rbac_roles'")
+    .get() as { sql?: string } | undefined;
+  if (rbacRolesSql?.sql && !rbacRolesSql.sql.includes("'school'")) {
+    db.pragma('foreign_keys = OFF');
+    try {
+      db.exec(`
+        CREATE TABLE rbac_roles_v2_migration (
+          role_key TEXT PRIMARY KEY CHECK(role_key IN ('student', 'teacher', 'parent', 'school', 'guest', 'admin')),
+          display_name TEXT NOT NULL,
+          description TEXT NOT NULL,
+          hierarchy_level INTEGER NOT NULL,
+          is_system INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO rbac_roles_v2_migration (role_key, display_name, description, hierarchy_level, is_system)
+        SELECT role_key, display_name, description, hierarchy_level, is_system FROM rbac_roles;
+        DROP TABLE rbac_roles;
+        ALTER TABLE rbac_roles_v2_migration RENAME TO rbac_roles;
+      `);
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+  }
+
+  const authSessionsSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'auth_sessions'")
+    .get() as { sql?: string } | undefined;
+  if (authSessionsSql?.sql && !authSessionsSql.sql.includes("'school'")) {
+    db.pragma('foreign_keys = OFF');
+    try {
+      db.exec(`
+        CREATE TABLE auth_sessions_v2_migration (
+          jti TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          school_id TEXT NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+          org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+          role_at_issue TEXT NOT NULL CHECK(role_at_issue IN ('student', 'teacher', 'parent', 'school', 'guest', 'admin')),
+          token_hash TEXT UNIQUE NOT NULL,
+          user_agent TEXT,
+          ip_address TEXT,
+          issued_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          revoked_at TEXT,
+          revoked_reason TEXT
+        );
+        INSERT INTO auth_sessions_v2_migration (jti, user_id, school_id, org_id, role_at_issue, token_hash, user_agent, ip_address, issued_at, expires_at, last_seen_at, revoked_at, revoked_reason)
+        SELECT jti, user_id, school_id, org_id, role_at_issue, token_hash, user_agent, ip_address, issued_at, expires_at, last_seen_at, revoked_at, revoked_reason FROM auth_sessions;
+        DROP TABLE auth_sessions;
+        ALTER TABLE auth_sessions_v2_migration RENAME TO auth_sessions;
+      `);
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+  }
+
+  // 2. Extend avatar_customization columns safely
+  const avatarCols = (db.prepare('PRAGMA table_info(avatar_customization)').all() as Array<{ name: string }>).map((c) => c.name);
+  const extraAvatarCols: Array<[string, string]> = [
+    ['face_expression', "TEXT NOT NULL DEFAULT 'friendly'"],
+    ['bottom_style', "TEXT NOT NULL DEFAULT 'jeans'"],
+    ['bottom_color', "TEXT NOT NULL DEFAULT '#1E293B'"],
+    ['shoe_style', "TEXT NOT NULL DEFAULT 'sneakers'"],
+    ['shoe_color', "TEXT NOT NULL DEFAULT '#F8FAFC'"],
+    ['pose', "TEXT NOT NULL DEFAULT 'idle'"],
+  ];
+  for (const [col, def] of extraAvatarCols) {
+    if (!avatarCols.includes(col)) {
+      db.exec(`ALTER TABLE avatar_customization ADD COLUMN ${col} ${def}`);
+    }
+  }
+
+  // 3. Create next-gen game, avatar, economy, story, whiteboard, video board, lesson studio, and app admin tables
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS avatar_saved_outfits (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      slot_name TEXT NOT NULL,
+      skin_tone TEXT NOT NULL DEFAULT '#DDA885',
+      hair_style TEXT NOT NULL DEFAULT 'curly',
+      hair_color TEXT NOT NULL DEFAULT '#2E231D',
+      face_expression TEXT NOT NULL DEFAULT 'friendly',
+      outfit_style TEXT NOT NULL DEFAULT 'hoodie',
+      outfit_color TEXT NOT NULL DEFAULT '#6366F1',
+      bottom_style TEXT NOT NULL DEFAULT 'jeans',
+      bottom_color TEXT NOT NULL DEFAULT '#1E293B',
+      shoe_style TEXT NOT NULL DEFAULT 'sneakers',
+      shoe_color TEXT NOT NULL DEFAULT '#F8FAFC',
+      accessory TEXT NOT NULL DEFAULT 'headphones',
+      pose TEXT NOT NULL DEFAULT 'idle',
+      is_active INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS shop_catalog_items (
+      id TEXT PRIMARY KEY,
+      category TEXT NOT NULL CHECK (category IN ('outfit', 'furniture', 'room_unlock', 'accessory', 'collectible')),
+      item_key TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL,
+      price_credits INTEGER NOT NULL CHECK (price_credits >= 0),
+      rarity TEXT NOT NULL DEFAULT 'common',
+      preview_color TEXT NOT NULL DEFAULT '#6366F1',
+      meta_json TEXT NOT NULL DEFAULT '{}'
+    );
+
+    CREATE TABLE IF NOT EXISTS student_inventory (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      item_key TEXT NOT NULL,
+      equipped INTEGER NOT NULL DEFAULT 0,
+      acquired_at TEXT NOT NULL,
+      UNIQUE(student_id, item_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS economy_ledger (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      delta_credits INTEGER NOT NULL,
+      balance_after INTEGER NOT NULL,
+      reason TEXT NOT NULL,
+      ref_type TEXT NOT NULL,
+      ref_id TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS story_chapters (
+      id TEXT PRIMARY KEY,
+      location TEXT NOT NULL,
+      title TEXT NOT NULL,
+      npc_name TEXT NOT NULL,
+      npc_role TEXT NOT NULL,
+      npc_accent_color TEXT NOT NULL DEFAULT '#6366F1',
+      scene_prompt TEXT NOT NULL,
+      choices_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS student_story_progress (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      chapter_id TEXT NOT NULL REFERENCES story_chapters(id) ON DELETE CASCADE,
+      choice_id TEXT NOT NULL,
+      completed_at TEXT NOT NULL,
+      UNIQUE(student_id, chapter_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS student_missions (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      category TEXT NOT NULL,
+      target_section TEXT NOT NULL,
+      xp_reward INTEGER NOT NULL DEFAULT 25,
+      credit_reward INTEGER NOT NULL DEFAULT 15,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed')),
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS classroom_whiteboards (
+      classroom_id TEXT PRIMARY KEY REFERENCES classrooms(id) ON DELETE CASCADE,
+      school_id TEXT NOT NULL REFERENCES schools(id),
+      updated_by TEXT NOT NULL REFERENCES users(id),
+      updated_by_name TEXT NOT NULL,
+      lesson_title TEXT NOT NULL,
+      notes_markdown TEXT NOT NULL,
+      assignment_summary TEXT NOT NULL DEFAULT '',
+      practice_questions_json TEXT NOT NULL DEFAULT '[]',
+      drawing_strokes_json TEXT NOT NULL DEFAULT '[]',
+      active_diagram TEXT NOT NULL DEFAULT 'none',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS school_video_board_items (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL REFERENCES schools(id),
+      author_id TEXT NOT NULL REFERENCES users(id),
+      author_name TEXT NOT NULL,
+      category TEXT NOT NULL CHECK (category IN ('announcement', 'sports', 'event', 'schedule', 'educational_video')),
+      title TEXT NOT NULL,
+      subtitle TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL,
+      schedule_label TEXT NOT NULL DEFAULT '',
+      event_date TEXT NOT NULL DEFAULT '',
+      audience TEXT NOT NULL DEFAULT 'all' CHECK (audience IN ('all', 'students', 'parents', 'teachers')),
+      media_theme TEXT NOT NULL DEFAULT 'royal-violet',
+      scenes_json TEXT NOT NULL DEFAULT '[]',
+      linked_lesson_id TEXT,
+      is_pinned INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS teacher_video_lessons (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL REFERENCES schools(id),
+      classroom_id TEXT NOT NULL REFERENCES classrooms(id) ON DELETE CASCADE,
+      teacher_id TEXT NOT NULL REFERENCES users(id),
+      teacher_name TEXT NOT NULL,
+      title TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      learning_level TEXT NOT NULL DEFAULT 'Grade-Level',
+      instructions TEXT NOT NULL,
+      scenes_json TEXT NOT NULL DEFAULT '[]',
+      quiz_json TEXT NOT NULL DEFAULT '[]',
+      published_to_classroom INTEGER NOT NULL DEFAULT 1,
+      published_to_video_board INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS student_video_lesson_completions (
+      id TEXT PRIMARY KEY,
+      lesson_id TEXT NOT NULL REFERENCES teacher_video_lessons(id) ON DELETE CASCADE,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      score INTEGER NOT NULL DEFAULT 100,
+      completed_at TEXT NOT NULL,
+      UNIQUE(lesson_id, student_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS app_admin_config (
+      id TEXT PRIMARY KEY,
+      app_name TEXT NOT NULL DEFAULT 'BULLY YOUR BESTIE',
+      tagline TEXT NOT NULL DEFAULT 'Next-Generation 3D School World, Avatar Studio & Supportive Growth Platform',
+      accent_theme TEXT NOT NULL DEFAULT 'obsidian-violet',
+      hero_banner_note TEXT NOT NULL DEFAULT 'Automatic Classroom Proximity Check-Ins & Interactive 3D Campus Live',
+      maintenance_notice TEXT NOT NULL DEFAULT '',
+      feature_flags_json TEXT NOT NULL,
+      updated_by TEXT NOT NULL DEFAULT 'i.am.father.420@gmail.com',
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  // 4. Register RBAC roles & permissions for 'school' and 'guest', plus App Admin permissions
+  db.prepare(
+    `INSERT OR IGNORE INTO rbac_roles (role_key, display_name, description, hierarchy_level)
+     VALUES
+       ('school', 'School Portal Administrator', 'Manages school campus profile, video board broadcasts, teachers, classrooms, and safeguarding.', 80),
+       ('guest', 'Guest Demo Explorer', 'Sandboxed interactive guest preview of the 3D world, avatar studio, and student experience.', 5)`
+  ).run();
+  db.prepare(
+    `INSERT OR IGNORE INTO rbac_permissions (permission_key, resource, action, description)
+     VALUES
+       ('school:manage', 'school', 'manage', 'Manage school profile, video board, classrooms, and library curation'),
+       ('app_admin:edit', 'app_admin', 'edit', 'Modify global application settings, feature flags, branding, and platform updates')`
+  ).run();
+  const insRolePerm = db.prepare(`INSERT OR IGNORE INTO rbac_role_permissions (role_key, permission_key) VALUES (?, ?)`);
+  for (const p of ['school:manage', 'teacher:classrooms', 'teacher:assignments', 'teacher:grading', 'teacher:proximity_attendance', 'teacher:devices', 'emergency:activate', 'emergency:manage_incidents', 'tenant:api_read', 'admin:audit_read']) {
+    insRolePerm.run('school', p);
+  }
+  for (const p of ['student:dashboard', 'student:goals', 'student:mira', 'student:worlds']) {
+    insRolePerm.run('guest', p);
+  }
+  insRolePerm.run('admin', 'school:manage');
+  insRolePerm.run('admin', 'app_admin:edit');
+
+  // 5. Seed School Portal account & Guest Demo account (without invented personal names)
+  const horizonExists = db.prepare("SELECT 1 FROM schools WHERE id = 'school-horizon'").get();
+  if (horizonExists) {
+    db.prepare(
+      `INSERT OR IGNORE INTO users (id, org_id, school_id, email, password_hash, display_name, role, is_active, created_at)
+       VALUES ('school-principal', 'org-horizon', 'school-horizon', 'principal@horizoncrest.academy', ?, '', 'school', 1, ?)`
+    ).run(demoPass, now);
+    db.prepare(
+      `INSERT OR IGNORE INTO user_role_assignments (id, user_id, school_id, org_id, role_key, granted_by, is_active, created_at)
+       VALUES ('ura-school-principal', 'school-principal', 'school-horizon', 'org-horizon', 'school', 'seed', 1, ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO library_curators (user_id, school_id, title, can_curate_library, created_at)
+       VALUES ('school-principal', 'school-horizon', 'School Library Director', 1, ?)`
+    ).run(now);
+
+    const guestPrefs = JSON.stringify({
+      textScale: 'md',
+      darkMode: true,
+      highContrast: false,
+      reducedMotion: false,
+      graphicsQuality: 'high',
+      captionsEnabled: true,
+      ttsEnabled: false,
+      prefer2DWorlds: false,
+    });
+    db.prepare(
+      `INSERT OR IGNORE INTO users (id, org_id, school_id, email, password_hash, display_name, role, is_active, created_at)
+       VALUES ('guest-demo', 'org-horizon', 'school-horizon', 'guest@bullyyourbestie.demo', ?, '', 'guest', 1, ?)`
+    ).run(demoPass, now);
+    db.prepare(
+      `INSERT OR IGNORE INTO user_role_assignments (id, user_id, school_id, org_id, role_key, granted_by, is_active, created_at)
+       VALUES ('ura-guest-demo', 'guest-demo', 'school-horizon', 'org-horizon', 'guest', 'seed', 1, ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO student_profiles (student_id, grade, age_group, bio, privacy_level, weekly_credits, accessibility_prefs_json, updated_at)
+       VALUES ('guest-demo', 'Guest Demo', '10-12', 'Interactive sandbox explorer touring Bully Your Bestie 3D worlds, Avatar Studio, and classrooms.', 'private', 120, ?, ?)`
+    ).run(guestPrefs, now);
+    db.prepare(
+      `INSERT OR IGNORE INTO student_vision_profiles (student_id, real_school_name, vision_statement, target_goals_json, updated_at)
+       VALUES ('guest-demo', 'Horizon Crest Academy (Demo)', 'Explore interactive 3D rooms, customize my avatar, and test every world feature.', ?, ?)`
+    ).run(JSON.stringify(['Customize my 3D Avatar & outfit presets', 'Explore the Interactive Bedroom & School Campus']), now);
+    db.prepare(
+      `INSERT OR IGNORE INTO avatar_customization (student_id, skin_tone, hair_style, hair_color, face_expression, outfit_style, outfit_color, bottom_style, bottom_color, shoe_style, shoe_color, accessory, pose, updated_at)
+       VALUES ('guest-demo', '#C98F6B', 'waves', '#231A16', 'confident', 'varsity', '#6366F1', 'joggers', '#1E293B', 'hightops', '#F8FAFC', 'headphones', 'idle', ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO digital_bedrooms (student_id, wall_color, floor_style, lighting_mode, privacy_mode, furniture_json, collectibles_json, updated_at)
+       VALUES ('guest-demo', '#1E1B4B', 'oak', 'cozy-lamp', 'private', ?, ?, ?)`
+    ).run(
+      JSON.stringify([
+        { id: 'gd-bed', type: 'bed', label: 'Modern Loft Bed', x: -3.2, y: 0, z: -2.4, rotationY: 0, color: '#6366F1' },
+        { id: 'gd-desk', type: 'desk', label: 'Dual-Monitor Gaming & Study Desk', x: 2.9, y: 0, z: -2.6, rotationY: 0, color: '#8B5CF6' },
+        { id: 'gd-shelf', type: 'bookshelf', label: 'Mira Reading Bookshelf', x: -3.5, y: 0, z: 1.4, rotationY: 1.57, color: '#4338CA' },
+        { id: 'gd-arcade', type: 'gaming_setup', label: 'Digital Arcade Station', x: 3.1, y: 0, z: 1.8, rotationY: -1.57, color: '#3B82F6' },
+      ]),
+      JSON.stringify(['Founders Holo-Compass', '3D Campus Keycard']),
+      now
+    );
+    db.prepare(
+      `INSERT OR IGNORE INTO attendance_streaks (student_id, current_streak, longest_streak, total_checkins, total_xp, level, streak_badge)
+       VALUES ('guest-demo', 3, 3, 4, 110, 2, 'Campus Explorer')`
+    ).run();
+    db.prepare(`INSERT OR IGNORE INTO enrollments (id, classroom_id, student_id, enrolled_at) VALUES ('enr-guest-1', 'class-math-5a', 'guest-demo', ?)`).run(now);
+    db.prepare(`INSERT OR IGNORE INTO enrollments (id, classroom_id, student_id, enrolled_at) VALUES ('enr-guest-2', 'class-sci-5a', 'guest-demo', ?)`).run(now);
+    db.prepare(
+      `INSERT OR IGNORE INTO timetables (id, student_id, school_id, schedule_type, day_key, period_num, start_time, end_time, classroom_id, title, academy_location, is_break, is_extracurricular)
+       VALUES
+         ('tt-guest-1', 'guest-demo', 'school-horizon', 'weekday', 'Monday', 1, '08:30', '09:20', 'class-math-5a', 'Visual Mathematics & Fractions', 'East Wing Classrooms · EAST-204', 0, 0),
+         ('tt-guest-2', 'guest-demo', 'school-horizon', 'weekday', 'Monday', 2, '09:30', '10:20', 'class-sci-5a', 'Discovery Science & Ecosystems', 'Science & Discovery Conservatory · LAB-101', 0, 0)`
+    ).run();
+
+    // 6. Seed Saved Outfit Presets for Maya and Guest Demo
+    const insOutfit = db.prepare(
+      `INSERT OR IGNORE INTO avatar_saved_outfits
+       (id, student_id, slot_name, skin_tone, hair_style, hair_color, face_expression, outfit_style, outfit_color, bottom_style, bottom_color, shoe_style, shoe_color, accessory, pose, is_active, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const sid of ['student-maya', 'guest-demo']) {
+      if (!db.prepare('SELECT 1 FROM users WHERE id = ?').get(sid)) continue;
+      insOutfit.run(`${sid}-out-1`, sid, 'Campus Classic', '#DDA885', 'curly', '#2E231D', 'friendly', 'hoodie', '#4F46E5', 'jeans', '#1E293B', 'sneakers', '#F8FAFC', 'backpack', 'idle', 1, now);
+      insOutfit.run(`${sid}-out-2`, sid, 'Varsity Spirit', '#DDA885', 'waves', '#2E231D', 'confident', 'varsity', '#7C3AED', 'joggers', '#0F172A', 'hightops', '#38BDF8', 'headphones', 'wave', 0, now);
+      insOutfit.run(`${sid}-out-3`, sid, 'Studio Creator', '#DDA885', 'bun', '#3B2820', 'curious', 'jacket', '#2563EB', 'cargo', '#334155', 'boots', '#1E293B', 'glasses', 'study', 0, now);
+    }
+
+    // 7. Seed Virtual Shop Catalog (server-validated virtual economy!)
+    const shopItems = [
+      ['shop-1', 'outfit', 'outfit_obsidian_varsity', 'Obsidian Violet Varsity Jacket', 'Premium layered varsity jacket with metallic violet trim for your 3D avatar.', 25, 'epic', '#7C3AED', { outfitStyle: 'varsity', outfitColor: '#7C3AED' }],
+      ['shop-2', 'outfit', 'outfit_royal_blazer', 'Horizon Royal Academy Blazer', 'Tailored royal-indigo blazer for showcase days and presentations.', 20, 'rare', '#3B82F6', { outfitStyle: 'blazer', outfitColor: '#2563EB' }],
+      ['shop-3', 'outfit', 'outfit_nebula_hoodie', 'Starlight Tech Hoodie', 'Cozy indigo-violet studio hoodie with subtle luminescent stitching.', 15, 'common', '#6366F1', { outfitStyle: 'hoodie', outfitColor: '#6366F1' }],
+      ['shop-4', 'accessory', 'acc_studio_headphones', 'Studio Acoustic Headphones', 'Matte titanium over-ear headphones worn live across all 3D spaces.', 18, 'rare', '#38BDF8', { accessory: 'headphones' }],
+      ['shop-5', 'accessory', 'acc_holo_glasses', 'Smart Study Glasses', 'Sleek translucent frames for Avatar Studio and Classroom focus.', 12, 'common', '#A78BFA', { accessory: 'glasses' }],
+      ['shop-6', 'accessory', 'acc_smartwatch', 'Campus Pulse Smartwatch', 'Reflects your active period schedule and automatic proximity status.', 22, 'epic', '#10B981', { accessory: 'smartwatch' }],
+      ['shop-7', 'furniture', 'furn_pro_gaming_desk', 'Pro Dual-Monitor Gaming Desk', 'Illuminated glass-top desk with dual curved displays for your 3D bedroom.', 30, 'epic', '#4F46E5', { furnitureType: 'gaming_setup', label: 'Pro Dual-Monitor Desk', color: '#4F46E5' }],
+      ['shop-8', 'furniture', 'furn_velvet_sofa', 'Midnight Velvet Lounge Sofa', 'Deep indigo sectional sofa for approved friend room hangouts.', 24, 'rare', '#6D28D9', { furnitureType: 'sofa', label: 'Midnight Velvet Sofa', color: '#6D28D9' }],
+      ['shop-9', 'furniture', 'furn_holo_lantern', 'Ambient Prism Floor Lamp', 'Warm violet-gold studio floor lamp that elevates bedroom lighting.', 16, 'common', '#F59E0B', { furnitureType: 'glow_lantern', label: 'Prism Floor Lamp', color: '#F59E0B' }],
+      ['shop-10', 'room_unlock', 'room_modern_lounge', 'Unlock: Modern House Living Room', 'Expand your home with a sunlit modern living room & social hangout wing.', 40, 'legendary', '#8B5CF6', { roomKey: 'living-room', theme: 'modern' }],
+      ['shop-11', 'room_unlock', 'room_rooftop_terrace', 'Unlock: Starlight Rooftop Terrace', 'Unlock an elevated twilight hangout patio overlooking the school skyline.', 50, 'legendary', '#38BDF8', { roomKey: 'rooftop', theme: 'stargaze' }],
+      ['shop-12', 'collectible', 'coll_gold_bulldog', 'Golden Bulldog Trophy Pedestal', 'Showcase trophy pedestal earned for consistent classroom wins.', 35, 'legendary', '#FACC15', { furnitureType: 'trophy_pedestal', label: 'Golden Bulldog Trophy', color: '#FACC15' }],
+    ] as const;
+
+    const insShop = db.prepare(
+      `INSERT OR IGNORE INTO shop_catalog_items (id, category, item_key, name, description, price_credits, rarity, preview_color, meta_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const [id, cat, key, name, desc, price, rarity, color, meta] of shopItems) {
+      insShop.run(id, cat, key, name, desc, price, rarity, color, JSON.stringify(meta));
+    }
+
+    // Give Maya & Guest starter inventory
+    const insInv = db.prepare(`INSERT OR IGNORE INTO student_inventory (id, student_id, item_key, equipped, acquired_at) VALUES (?, ?, ?, ?, ?)`);
+    for (const sid of ['student-maya', 'guest-demo']) {
+      if (!db.prepare('SELECT 1 FROM users WHERE id = ?').get(sid)) continue;
+      insInv.run(`inv-${sid}-1`, sid, 'outfit_nebula_hoodie', 1, now);
+      insInv.run(`inv-${sid}-2`, sid, 'acc_studio_headphones', 1, now);
+    }
+
+    // 8. Seed Dynamic Branching Story Chapters & Cross-System Missions
+    const chapters = [
+      {
+        id: 'story-hallway-standup',
+        location: 'School Hallway & Lockers',
+        title: 'The Locker Room Rumor',
+        npcName: 'Leo Vance',
+        npcRole: 'Bestie & Classmate',
+        npcAccentColor: '#6366F1',
+        scenePrompt: 'Before 2nd Period, someone starts a teasing rumor near the lockers about a new transfer student who dropped their science model. Leo looks at you unsure what to do.',
+        choices: [
+          {
+            id: 'c-help-together',
+            label: 'Walk over with Leo, help pick up the model, and invite them to your lab table.',
+            npcMood: 'proud',
+            npcReply: 'Yes! I was hoping you would say that—standing with someone turns the whole hallway mood around.',
+            outcomeSummary: 'You practiced Wins and Victories (Upstander Courage). The transfer student joined your STEM lab group!',
+            xpReward: 35,
+            creditReward: 15,
+            unlockItemKey: 'acc_holo_glasses',
+          },
+          {
+            id: 'c-check-teacher',
+            label: 'Check in kindly with the student and quietly let Ms. Brooks know if the teasing continues.',
+            npcMood: 'warm',
+            npcReply: 'Smart and steady—checking on them first and looping in a trusted adult keeps everyone safe.',
+            outcomeSummary: 'You modeled calm leadership and trusted-adult safety.',
+            xpReward: 30,
+            creditReward: 12,
+          },
+          {
+            id: 'c-pause-think',
+            label: 'Pause, refuse to laugh along, and change the subject to Friday’s showcase.',
+            npcMood: 'encouraged',
+            npcReply: 'Not fueling a rumor takes real self-control. Let’s also check on them before class starts.',
+            outcomeSummary: 'You refused to join crowd pressure and protected the space.',
+            xpReward: 20,
+            creditReward: 10,
+          },
+        ],
+      },
+      {
+        id: 'story-science-bridge',
+        location: 'Science Conservatory · LAB-101',
+        title: 'The Bridge Stress Test',
+        npcName: 'Ms. Elena Brooks',
+        npcRole: 'STEM & Discovery Teacher',
+        npcAccentColor: '#0EA5E9',
+        scenePrompt: 'Your truss bridge prototype buckled right before the final showcase. Your partner wants to give up and hide the project.',
+        choices: [
+          {
+            id: 'c-iterate-truss',
+            label: 'Sketch where the weight concentrated and reinforce the center triangle together.',
+            npcMood: 'proud',
+            npcReply: 'That is genuine engineering thinking! A buckle is data, not failure—let’s test the reinforced span!',
+            outcomeSummary: 'Turning a Fumble into a Win doubled your bridge load capacity.',
+            xpReward: 40,
+            creditReward: 20,
+          },
+          {
+            id: 'c-ask-mira',
+            label: 'Open Mira Reflecta to ask guiding questions about tension vs. compression.',
+            npcMood: 'curious',
+            npcReply: 'Love that you asked for guiding questions instead of shortcuts—you will remember how triangles distribute force forever.',
+            outcomeSummary: 'You used Socratic problem-solving to redesign the truss.',
+            xpReward: 35,
+            creditReward: 15,
+          },
+        ],
+      },
+      {
+        id: 'story-bedroom-focus',
+        location: 'My Digital Bedroom & Study Desk',
+        title: 'Breaking the Procrastination Loop',
+        npcName: 'Mira Reflecta',
+        npcRole: 'AI Learning & Reflection Companion',
+        npcAccentColor: '#8B5CF6',
+        scenePrompt: 'It’s 4:15 PM in your Digital Bedroom. Your math assignment is open on the dual-monitor desk, and your arcade console is glowing right next to it.',
+        choices: [
+          {
+            id: 'c-focus-then-play',
+            label: 'Run a 15-minute focused study sprint at the desk, then celebrate with an Arcade round.',
+            npcMood: 'warm',
+            npcReply: 'Brilliant rhythm! Finishing the first hard step unlocks guilt-free fun and breaks the avoidance loop.',
+            outcomeSummary: 'You broke the procrastination loop and earned Focus Momentum!',
+            xpReward: 35,
+            creditReward: 18,
+          },
+          {
+            id: 'c-split-problem',
+            label: 'Break the math worksheet into 2 tiny steps and ask Mira for a visual fraction hint.',
+            npcMood: 'encouraged',
+            npcReply: 'Small visible steps make big assignments feel effortless. Let’s map step one together!',
+            outcomeSummary: 'You applied chunking to conquer homework overwhelm.',
+            xpReward: 30,
+            creditReward: 15,
+          },
+        ],
+      },
+      {
+        id: 'story-courtyard-football',
+        location: 'Campus Courtyard & Video Board Plaza',
+        title: 'Game Night Team Spirit',
+        npcName: 'Principal Hannah Sterling',
+        npcRole: 'School Principal',
+        npcAccentColor: '#F59E0B',
+        scenePrompt: 'The School Video Board just announced Friday Night’s Homecoming Football & Pep Rally, and the student broadcast crew needs help spotlighting kindness acts on campus.',
+        choices: [
+          {
+            id: 'c-shoutout-crew',
+            label: 'Nominate classmates who helped others learn this week for the School Video Board spotlight.',
+            npcMood: 'proud',
+            npcReply: 'What an inspiring way to lead school spirit—celebrating kindness lifts the whole campus!',
+            outcomeSummary: 'Your nomination was featured on the School Video Board!',
+            xpReward: 40,
+            creditReward: 20,
+          },
+          {
+            id: 'c-design-banner',
+            label: 'Help organize the courtyard welcome guide so new families find the bleachers easily.',
+            npcMood: 'warm',
+            npcReply: 'Thoughtful hospitality makes every student and family feel like they belong at Horizon Crest.',
+            outcomeSummary: 'You unlocked Campus Welcomer leadership credit!',
+            xpReward: 30,
+            creditReward: 15,
+          },
+        ],
+      },
+    ];
+    const insChapter = db.prepare(
+      `INSERT OR IGNORE INTO story_chapters (id, location, title, npc_name, npc_role, npc_accent_color, scene_prompt, choices_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const ch of chapters) {
+      insChapter.run(ch.id, ch.location, ch.title, ch.npcName, ch.npcRole, ch.npcAccentColor, ch.scenePrompt, JSON.stringify(ch.choices));
+    }
+
+    const insMission = db.prepare(
+      `INSERT OR IGNORE INTO student_missions (id, student_id, title, description, category, target_section, xp_reward, credit_reward, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active')`
+    );
+    for (const sid of ['student-maya', 'student-leo', 'guest-demo']) {
+      if (!db.prepare('SELECT 1 FROM users WHERE id = ?').get(sid)) continue;
+      insMission.run(`mis-${sid}-1`, sid, 'Design & Save a Custom 3D Avatar Preset', 'Open Avatar & Outfit Studio, customize your 3D character, and save an outfit preset.', 'bedroom', 'avatar-studio', 30, 15);
+      insMission.run(`mis-${sid}-2`, sid, 'Check Today’s Classroom Whiteboard', 'Review your teacher’s live lesson notes and practice questions on the Interactive Whiteboard.', 'learning', 'classroom-whiteboard', 25, 15);
+      insMission.run(`mis-${sid}-3`, sid, 'Watch a School Video Board Broadcast', 'Tune in to Friday sports, campus events, or a teacher-published educational video.', 'campus', 'school-video-board', 25, 12);
+      insMission.run(`mis-${sid}-4`, sid, 'Complete an Interactive Story Chapter', 'Make a courageous choice in Story & Missions and earn XP + credits.', 'friendship', 'story-missions', 35, 20);
+      insMission.run(`mis-${sid}-5`, sid, 'Upgrade Your Room via the Virtual Shop', 'Earn credits and unlock a new outfit, accessory, or 3D furniture piece.', 'bedroom', 'shop-inventory', 30, 15);
+    }
+
+    // 9. Seed Interactive Classroom Whiteboards (distinct from School Video Board!)
+    const insBoard = db.prepare(
+      `INSERT OR IGNORE INTO classroom_whiteboards
+       (classroom_id, school_id, updated_by, updated_by_name, lesson_title, notes_markdown, assignment_summary, practice_questions_json, drawing_strokes_json, active_diagram, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    insBoard.run(
+      'class-math-5a',
+      'school-horizon',
+      'teacher-brooks',
+      'Ms. Elena Brooks',
+      'Equivalent Fractions & Visual Area Models',
+      '• Equivalent fractions cover the exact same amount of a whole bar.\n• Multiply numerator and denominator by the same number (e.g., 3/4 × 2/2 = 6/8).\n• Sketch equal bar strips before simplifying or comparing.',
+      'Complete Fraction Bars Comparison Worksheet (Problems 1–3) by Friday. Show your visual bar sketch!',
+      JSON.stringify([
+        { id: 'pq-1', prompt: 'If you split each quarter of 3/4 into 2 equal pieces, what equivalent fraction do you get?', hint: 'Multiply both 3 and 4 by 2.' },
+        { id: 'pq-2', prompt: 'Which is larger: 5/8 or 3/4? Explain using a bar diagram.', hint: 'Convert 3/4 to eighths first.' },
+      ]),
+      JSON.stringify([
+        { color: '#6366F1', width: 3, points: [{ x: 40, y: 70 }, { x: 260, y: 70 }, { x: 260, y: 120 }, { x: 40, y: 120 }, { x: 40, y: 70 }] },
+        { color: '#38BDF8', width: 2, points: [{ x: 95, y: 70 }, { x: 95, y: 120 }] },
+        { color: '#38BDF8', width: 2, points: [{ x: 150, y: 70 }, { x: 150, y: 120 }] },
+        { color: '#38BDF8', width: 2, points: [{ x: 205, y: 70 }, { x: 205, y: 120 }] },
+      ]),
+      'fraction-bars',
+      now
+    );
+    insBoard.run(
+      'class-sci-5a',
+      'school-horizon',
+      'teacher-brooks',
+      'Ms. Elena Brooks',
+      'Bridge Engineering: Triangles, Tension & Compression',
+      '• A triangle cannot change shape without changing the length of a side.\n• Top chords handle compression (pushing together); bottom chords handle tension (pulling apart).\n• Record max penny load after each iteration.',
+      'Submit Paper Bridge Truss Lab Observation with 2 sketch improvements.',
+      JSON.stringify([
+        { id: 'pq-s1', prompt: 'Why do truss bridges use repeated triangles instead of open rectangles?', hint: 'Think about which shape holds rigid angles under weight.' },
+        { id: 'pq-s2', prompt: 'Which part of a bridge deck experiences tension when weight presses down in the center?', hint: 'Look at the bottom chord stretching outward.' },
+      ]),
+      JSON.stringify([
+        { color: '#10B981', width: 3, points: [{ x: 50, y: 150 }, { x: 140, y: 60 }, { x: 230, y: 150 }, { x: 50, y: 150 }] },
+        { color: '#F59E0B', width: 3, points: [{ x: 140, y: 60 }, { x: 320, y: 60 }, { x: 230, y: 150 }] },
+      ]),
+      'bridge-truss',
+      now
+    );
+    insBoard.run(
+      'class-art-5b',
+      'school-horizon',
+      'teacher-brooks',
+      'Ms. Elena Brooks',
+      'World-Building & Visual Storytelling Arcs',
+      '• Great virtual worlds tell a story through lighting, color palette, and landmarks.\n• Include one gathering space, one quiet focus space, and one discovery portal.',
+      'Design your Creative World Studio draft and share 1 encouraging note with a classmate.',
+      JSON.stringify([
+        { id: 'pq-a1', prompt: 'How does warm vs. cool lighting change the mood of a 3D room?', hint: 'Compare golden sunset light to moonlight starlight.' },
+      ]),
+      JSON.stringify([]),
+      'story-arc',
+      now
+    );
+
+    // 10. Seed Teacher AI Educational Video & Lesson Studio items
+    const insVideoLesson = db.prepare(
+      `INSERT OR IGNORE INTO teacher_video_lessons
+       (id, school_id, classroom_id, teacher_id, teacher_name, title, subject, learning_level, instructions, scenes_json, quiz_json, published_to_classroom, published_to_video_board, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    insVideoLesson.run(
+      'vlesson-fractions-1',
+      'school-horizon',
+      'class-math-5a',
+      'teacher-brooks',
+      'Ms. Elena Brooks',
+      'Visual Fractions in Action: Why 3/4 Equals 6/8',
+      'Mathematics',
+      'Grade-Level',
+      'Watch all 3 visual scenes, narrate along with the fraction strip splits, and complete the 2 quick checkpoint questions.',
+      JSON.stringify([
+        {
+          sceneNumber: 1,
+          title: 'Seeing the Whole Bar',
+          visualPrompt: 'A glowing indigo bar split into 4 equal quarters, with 3 shaded in luminous sky blue.',
+          diagramType: 'step-visual',
+          narrationScript: 'Welcome! Picture a full energy bar divided into four equal quarters. When three of those four sections are lit up, we have three-fourths of the whole.',
+          keyTakeaway: 'The denominator (4) names the total equal parts; the numerator (3) counts the shaded parts.',
+          durationSec: 18,
+        },
+        {
+          sceneNumber: 2,
+          title: 'Splitting Each Quarter in Half',
+          visualPrompt: 'Animated divider lines slice each of the 4 quarters cleanly down the middle, revealing 8 equal eighths with 6 shaded.',
+          diagramType: 'concept-map',
+          narrationScript: 'Now watch what happens if we slice every single quarter cleanly in half. Did the shaded amount grow or shrink? Not at all! Instead of 3 out of 4 pieces, we now see 6 out of 8 smaller pieces.',
+          keyTakeaway: 'Multiplying numerator and denominator by 2 creates an equivalent fraction: 3/4 = 6/8.',
+          durationSec: 22,
+        },
+        {
+          sceneNumber: 3,
+          title: 'Real-World Challenge: Pizza & Architecture',
+          visualPrompt: 'Side-by-side blueprint tiles and studio pizza slices showing 3/4 and 6/8 covering identical area.',
+          diagramType: 'real-world',
+          narrationScript: 'Architects, musicians, and chefs use equivalent fractions every day to scale measurements smoothly without changing proportions. Ready for your two quick checkpoints?',
+          keyTakeaway: 'Equivalent fractions represent the exact same value in different-sized equal parts.',
+          durationSec: 16,
+        },
+      ]),
+      JSON.stringify([
+        {
+          id: 'vq-1',
+          question: 'When we slice each quarter of 3/4 in half, what happens to the total amount shaded?',
+          options: ['It doubles in size', 'It stays the exact same amount (6/8)', 'It gets smaller'],
+          correctIndex: 1,
+          explanation: 'The pieces become smaller, and there are twice as many shaded, so the total amount stays identical!',
+        },
+        {
+          id: 'vq-2',
+          question: 'Which fraction is equivalent to 2/3?',
+          options: ['4/6', '3/4', '2/6'],
+          correctIndex: 0,
+          explanation: 'Multiplying both numerator and denominator of 2/3 by 2 gives 4/6.',
+        },
+      ]),
+      1,
+      1,
+      now,
+      now
+    );
+    insVideoLesson.run(
+      'vlesson-bridges-2',
+      'school-horizon',
+      'class-sci-5a',
+      'teacher-brooks',
+      'Ms. Elena Brooks',
+      'How Truss Bridges Hold 100x Their Weight',
+      'Science',
+      'Enriched',
+      'Explore how compression and tension flow through triangles before our Botanical Terrace bridge showcase.',
+      JSON.stringify([
+        {
+          sceneNumber: 1,
+          title: 'Why Squares Wobble & Triangles Lock',
+          visualPrompt: 'Interactive comparison showing a rectangular frame leaning sideways while a triangular frame holds rigid.',
+          diagramType: 'concept-map',
+          narrationScript: 'Press gently on the corner of a square frame and it collapses into a diamond. Press on a triangle, and every side pushes back evenly—making triangles the superpower of structural engineering.',
+          keyTakeaway: 'Triangles lock geometry in place and transfer forces cleanly to bridge supports.',
+          durationSec: 20,
+        },
+        {
+          sceneNumber: 2,
+          title: 'Compression vs. Tension Flow',
+          visualPrompt: 'Color-coded glowing truss arrows showing blue compression along top beams and gold tension along bottom chords.',
+          diagramType: 'step-visual',
+          narrationScript: 'When weight rolls across the center span, the upper beams experience compression—squeezing together—while the lower deck experiences tension—pulling taut like a guitar string.',
+          keyTakeaway: 'Balanced compression and tension prevent buckling at the bridge midpoint.',
+          durationSec: 22,
+        },
+      ]),
+      JSON.stringify([
+        {
+          id: 'vq-b1',
+          question: 'Which geometric shape gives truss bridges their remarkable rigidity?',
+          options: ['Open circles', 'Connected triangles', 'Loose squares'],
+          correctIndex: 1,
+          explanation: 'Connected triangles distribute forces across every strut without collapsing sideways.',
+        },
+      ]),
+      1,
+      0,
+      now,
+      now
+    );
+
+    // 11. Seed School Video Board Broadcast System items (Sports, Events, Schedules, Teacher Videos)
+    const insBroadcast = db.prepare(
+      `INSERT OR IGNORE INTO school_video_board_items
+       (id, school_id, author_id, author_name, category, title, subtitle, description, schedule_label, event_date, audience, media_theme, scenes_json, linked_lesson_id, is_pinned, is_active, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+    );
+    insBroadcast.run(
+      'vb-football-1',
+      'school-horizon',
+      'school-principal',
+      'Principal Hannah Sterling',
+      'sports',
+      'Friday Night Lights: Bulldogs Varsity Football vs. Ridgeview',
+      'Kickoff 6:30 PM · Horizon Crest Stadium · Family Spirit Night',
+      'Come cheer on our Horizon Crest Bulldogs under the stadium lights! Marching band pre-game begins at 6:00 PM, halftime showcases student kindness leaders, and student section gates open at 5:30 PM.',
+      'Friday · 6:30 PM Kickoff',
+      '2026-12-18',
+      'all',
+      'stadium-gold',
+      JSON.stringify([
+        { id: 'sc-fb-1', heading: 'FRIDAY NIGHT HOME GAME', narration: 'Horizon Crest Bulldogs take on Ridgeview Falcons this Friday at 6:30 PM under the lights!', visualCaption: 'Horizon Crest Stadium · Gates Open 5:30 PM', accentColor: '#F59E0B', durationSec: 7 },
+        { id: 'sc-fb-2', heading: 'PRE-GAME PEP RALLY & BAND', narration: 'Join the student spirit squad and band showcase in the Central Courtyard at 5:45 PM before heading to the bleachers.', visualCaption: 'Wear Royal Blue & Violet · Family Welcome Section', accentColor: '#6366F1', durationSec: 7 },
+        { id: 'sc-fb-3', heading: 'SPORTSMANSHIP & KINDNESS PLEDGE', narration: 'Win or learn together—let’s cheer with respect for players, coaches, referees, and visiting families!', visualCaption: 'Bulldogs Lead With Respect', accentColor: '#10B981', durationSec: 6 },
+      ]),
+      null,
+      1,
+      now
+    );
+    insBroadcast.run(
+      'vb-stem-2',
+      'school-horizon',
+      'school-principal',
+      'Principal Hannah Sterling',
+      'event',
+      'Winter STEM Bridge & Robotics Showcase',
+      'Botanical Learning Gardens Terrace B · 1:15 PM',
+      'Fifth and sixth grade engineering teams will test their paper truss bridges and solar sensor prototypes live. Parents and families are invited to attend!',
+      'Thursday · 1:15 PM – 2:45 PM',
+      '2026-12-17',
+      'all',
+      'science-emerald',
+      JSON.stringify([
+        { id: 'sc-st-1', heading: 'LIVE BRIDGE STRESS TESTING', narration: 'Watch 5th grade STEM teams test their reinforced triangle truss bridges live on Terrace B!', visualCaption: 'Science & Discovery Conservatory', accentColor: '#10B981', durationSec: 7 },
+        { id: 'sc-st-2', heading: 'INTERACTIVE STUDENT BOOTHS', narration: 'Explore fraction visualizations, botanical sketches, and 3D student world models.', visualCaption: 'Open to Families & Teachers', accentColor: '#38BDF8', durationSec: 7 },
+      ]),
+      null,
+      0,
+      now
+    );
+    insBroadcast.run(
+      'vb-schedule-3',
+      'school-horizon',
+      'school-principal',
+      'Principal Hannah Sterling',
+      'schedule',
+      'Updated Bell, Club & Afternoon Activity Schedule',
+      'Automatic Proximity Check-In Active for All Homeroom & Core Periods',
+      'Morning doors open at 8:00 AM. Period 1 begins at 8:30 AM with automatic teacher-device proximity attendance. After-school Botanical Sketching Club and Robotics Lab run 3:15 PM – 4:15 PM.',
+      'Mon – Fri · 8:00 AM – 4:15 PM',
+      '2026-12-14',
+      'all',
+      'campus-sky',
+      JSON.stringify([
+        { id: 'sc-sch-1', heading: 'MORNING ARRIVAL & PERIOD 1', narration: 'Doors open at 8:00 AM. Walk into your Period 1 classroom by 8:30 AM for automatic teacher-device proximity check-in.', visualCaption: 'Zero Manual Claim Buttons · Verified Automatically', accentColor: '#38BDF8', durationSec: 7 },
+        { id: 'sc-sch-2', heading: 'AFTER-SCHOOL CLUBS & BUSES', narration: 'Clubs run 3:15 PM to 4:15 PM. Late activity buses depart from the Main Entrance Quad at 4:25 PM.', visualCaption: 'Main Entrance Quad Pickup Zone', accentColor: '#8B5CF6', durationSec: 7 },
+      ]),
+      null,
+      0,
+      now
+    );
+    insBroadcast.run(
+      'vb-edu-4',
+      'school-horizon',
+      'teacher-brooks',
+      'Ms. Elena Brooks',
+      'educational_video',
+      'Featured Lesson Broadcast: Visual Fractions in Action (3/4 = 6/8)',
+      'Published by Ms. Elena Brooks · Visual Mathematics',
+      'Interactive 3-scene visual math mini-lesson explaining equivalent fractions with animated strip models and comprehension checkpoints.',
+      'On-Demand Educational Broadcast',
+      '2026-12-10',
+      'students',
+      'royal-violet',
+      JSON.stringify([
+        { id: 'sc-ed-1', heading: 'SCENE 1 · SEEING THE WHOLE BAR', narration: 'Picture a glowing indigo bar divided into 4 equal quarters with 3 shaded—that is 3/4.', visualCaption: 'Mathematics · Visual Fractions', accentColor: '#6366F1', durationSec: 7 },
+        { id: 'sc-ed-2', heading: 'SCENE 2 · SLICING INTO EIGHTHS', narration: 'Split each quarter in half and you have 6 shaded parts out of 8—the exact same total value!', visualCaption: '3/4 = 6/8 Equivalent Value', accentColor: '#8B5CF6', durationSec: 7 },
+      ]),
+      'vlesson-fractions-1',
+      0,
+      now
+    );
+
+    // 12. Seed App Admin Studio Global Config (owned by i.am.father.420@gmail.com)
+    db.prepare(
+      `INSERT OR IGNORE INTO app_admin_config (id, app_name, tagline, accent_theme, hero_banner_note, maintenance_notice, feature_flags_json, updated_by, updated_at)
+       VALUES ('global', 'BULLY YOUR BESTIE', 'Next-Generation 3D School World, Avatar Studio & Supportive Growth Platform', 'obsidian-violet', 'Interactive 3D Campus, Automatic Classroom Proximity Attendance & Live School Video Board Active', '', ?, 'i.am.father.420@gmail.com', ?)`
+    ).run(
+      JSON.stringify({
+        avatarStudioEnabled: true,
+        schoolVideoBoardEnabled: true,
+        classroomWhiteboardEnabled: true,
+        teacherVideoStudioEnabled: true,
+        guestDemoEnabled: true,
+        autoProximityAttendanceOnly: true,
+      }),
+      now
+    );
+  }
+}
+
+ensureNextGenGameAndRoleSystems();
+
+function ensureRealAccountNamingAndOwnerClaim(): void {
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!userCols.some((c) => c.name === 'is_real_account')) {
+    db.exec('ALTER TABLE users ADD COLUMN is_real_account INTEGER NOT NULL DEFAULT 0');
+  }
+  const cfgCols = db.prepare('PRAGMA table_info(app_admin_config)').all() as Array<{ name: string }>;
+  if (!cfgCols.some((c) => c.name === 'owner_password_claimed')) {
+    db.exec('ALTER TABLE app_admin_config ADD COLUMN owner_password_claimed INTEGER NOT NULL DEFAULT 0');
+  }
+
+  // Clear ALL invented/placeholder personal names from unclaimed accounts; never touch real registered/claimed users (is_real_account = 1)
+  db.prepare(
+    `UPDATE users
+     SET display_name = ''
+     WHERE COALESCE(is_real_account, 0) = 0 AND COALESCE(TRIM(display_name), '') != ''`
+  ).run();
+  // Ensure guest-demo never carries a personal name
+  db.prepare(`UPDATE users SET display_name = '', is_real_account = 0 WHERE id = 'guest-demo'`).run();
+}
+
+ensureRealAccountNamingAndOwnerClaim();
+

@@ -4,6 +4,7 @@
  * Never falls back to robotic browser SpeechSynthesis.
  */
 import type { AvatarConfig } from '../shared/types';
+import { getAuthToken } from './api';
 
 export type NaturalVoiceStyle = AvatarConfig['miraVoice'];
 export type NaturalVoiceContext = 'mira' | 'story' | 'phonics' | 'affirmation';
@@ -99,14 +100,19 @@ export async function speakNaturalVoice(opts: SpeakNaturalOptions): Promise<void
     let audioUrl = getCachedObjectUrl(cacheKey);
     if (!audioUrl) {
       opts.onLoading?.();
+      const authToken = getAuthToken();
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'byb-client',
+      };
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
       const response = await fetch('/api/tts/speak', {
         method: 'POST',
         credentials: 'include',
         signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'byb-client',
-        },
+        headers,
         body: JSON.stringify({
           text: trimmed.slice(0, 1200),
           voiceStyle: opts.voiceStyle,

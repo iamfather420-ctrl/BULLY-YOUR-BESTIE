@@ -1,4 +1,4 @@
-export type UserRole = 'student' | 'teacher' | 'parent' | 'admin';
+export type UserRole = 'student' | 'teacher' | 'parent' | 'school' | 'guest' | 'admin';
 
 export type AppSection =
   | 'student-home'
@@ -16,6 +16,11 @@ export type AppSection =
   | 'bestie-accountability'
   | 'virtual-academy'
   | 'digital-bedroom'
+  | 'avatar-studio'
+  | 'shop-inventory'
+  | 'story-missions'
+  | 'classroom-whiteboard'
+  | 'school-video-board'
   | 'my-world'
   | 'world-builder'
   | 'arcade'
@@ -24,6 +29,7 @@ export type AppSection =
   | 'notifications'
   | 'messages'
   | 'teacher-portal'
+  | 'school-portal'
   | 'parent-portal'
   | 'admin-portal'
   | 'settings';
@@ -56,6 +62,9 @@ export interface AuthUser {
   weeklyCredits?: number;
   isLibrarian?: boolean;
   librarianTitle?: string | null;
+  isAppAdmin?: boolean;
+  isGuestDemo?: boolean;
+  isRealAccount?: boolean;
   accessibilityPrefs?: AccessibilityPrefs;
 }
 
@@ -82,11 +91,17 @@ export interface LoopBreakerEntry {
 export interface AvatarConfig {
   studentId: string;
   skinTone: string;
-  hairStyle: 'short' | 'curly' | 'braids' | 'bob' | 'bun';
+  hairStyle: 'short' | 'curly' | 'braids' | 'bob' | 'bun' | 'waves' | 'locs' | 'spiky';
   hairColor: string;
-  outfitStyle: 'hoodie' | 'jacket' | 'sweater' | 'sport' | 'artist';
+  faceExpression?: 'friendly' | 'confident' | 'curious' | 'focused' | 'joyful';
+  outfitStyle: 'hoodie' | 'jacket' | 'sweater' | 'sport' | 'artist' | 'varsity' | 'blazer';
   outfitColor: string;
-  accessory: 'none' | 'glasses' | 'headphones' | 'cap' | 'backpack';
+  bottomStyle?: 'jeans' | 'joggers' | 'cargo' | 'pleated' | 'shorts' | 'skirt';
+  bottomColor?: string;
+  shoeStyle?: 'sneakers' | 'hightops' | 'boots' | 'loafers';
+  shoeColor?: string;
+  accessory: 'none' | 'glasses' | 'headphones' | 'cap' | 'backpack' | 'smartwatch';
+  pose?: 'idle' | 'wave' | 'confident' | 'study' | 'celebrate';
   miraName: string;
   miraStyle: 'warm-mentor' | 'curious-explorer' | 'calm-coach' | 'creative-guide';
   miraOutfit: 'sage-blazer' | 'cobalt-cardigan' | 'amber-vest' | 'slate-tunic';
@@ -95,6 +110,26 @@ export interface AvatarConfig {
   miraVoice: 'clear-warm' | 'bright-steady' | 'calm-gentle';
   miraTone: 'encouraging' | 'step-by-step' | 'playful-curious' | 'concise';
   miraInterests: string[];
+}
+
+export interface SavedOutfitPreset {
+  id: string;
+  studentId: string;
+  slotName: string;
+  skinTone: string;
+  hairStyle: AvatarConfig['hairStyle'];
+  hairColor: string;
+  faceExpression: NonNullable<AvatarConfig['faceExpression']>;
+  outfitStyle: AvatarConfig['outfitStyle'];
+  outfitColor: string;
+  bottomStyle: NonNullable<AvatarConfig['bottomStyle']>;
+  bottomColor: string;
+  shoeStyle: NonNullable<AvatarConfig['shoeStyle']>;
+  shoeColor: string;
+  accessory: AvatarConfig['accessory'];
+  pose: NonNullable<AvatarConfig['pose']>;
+  isActive: boolean;
+  updatedAt: string;
 }
 
 export interface TimetableEntry {
@@ -257,6 +292,10 @@ export interface MiraChatMessage {
   timestamp: string;
   safetyGuidance?: boolean;
   hintLevel?: number;
+  mood?: 'warm' | 'curious' | 'encouraging' | 'celebratory' | 'calm' | 'excited';
+  sceneAtmosphere?: string;
+  interactiveChoices?: string[];
+  immersionLevel?: 'core' | 'immersive' | 'high-creativity' | 'combo';
 }
 
 export interface FlawOrErrorModule {
@@ -1098,6 +1137,8 @@ export type PermissionKey =
   | 'emergency:activate'
   | 'emergency:view_gps'
   | 'emergency:manage_incidents'
+  | 'school:manage'
+  | 'app_admin:edit'
   | 'admin:control_center'
   | 'admin:audit_read'
   | 'admin:tests_run'
@@ -1326,5 +1367,184 @@ export interface ArcadePlayApp {
   approvedBy: string | null;
   createdAt: string;
 }
+
+// --- VIRTUAL ECONOMY, SHOP & INVENTORY ---
+export interface ShopCatalogItem {
+  id: string;
+  category: 'outfit' | 'furniture' | 'room_unlock' | 'accessory' | 'collectible';
+  itemKey: string;
+  name: string;
+  description: string;
+  priceCredits: number;
+  rarity: 'common' | 'rare' | 'epic' | 'legendary';
+  previewColor: string;
+  meta: Record<string, string>;
+  owned?: boolean;
+  equipped?: boolean;
+}
+
+export interface EconomyLedgerEntry {
+  id: string;
+  studentId: string;
+  deltaCredits: number;
+  balanceAfter: number;
+  reason: string;
+  refType: string;
+  refId?: string | null;
+  createdAt: string;
+}
+
+// --- DYNAMIC STORY & MISSION ENGINE ---
+export interface StoryChoice {
+  id: string;
+  label: string;
+  npcMood: 'warm' | 'curious' | 'encouraged' | 'proud' | 'thoughtful';
+  npcReply: string;
+  outcomeSummary: string;
+  xpReward: number;
+  creditReward: number;
+  unlockItemKey?: string;
+}
+
+export interface StoryChapter {
+  id: string;
+  location: string;
+  title: string;
+  npcName: string;
+  npcRole: string;
+  npcAccentColor: string;
+  scenePrompt: string;
+  choices: StoryChoice[];
+  completedChoiceId?: string | null;
+  completedAt?: string | null;
+}
+
+export interface StudentMission {
+  id: string;
+  title: string;
+  description: string;
+  category: 'campus' | 'bedroom' | 'friendship' | 'learning' | 'arcade';
+  targetSection: AppSection;
+  xpReward: number;
+  creditReward: number;
+  status: 'active' | 'completed';
+  completedAt?: string | null;
+}
+
+// --- INTERACTIVE CLASSROOM WHITEBOARD ---
+export interface WhiteboardStroke {
+  color: string;
+  width: number;
+  points: Array<{ x: number; y: number }>;
+}
+
+export interface ClassroomWhiteboard {
+  classroomId: string;
+  classroomName?: string;
+  subject?: string;
+  roomCode?: string;
+  schoolId: string;
+  updatedBy: string;
+  updatedByName: string;
+  lessonTitle: string;
+  notesMarkdown: string;
+  assignmentSummary: string;
+  practiceQuestions: Array<{ id: string; prompt: string; hint: string }>;
+  drawingStrokes: WhiteboardStroke[];
+  activeDiagram: 'none' | 'fraction-bars' | 'bridge-truss' | 'story-arc' | 'solar-cycle';
+  updatedAt: string;
+}
+
+// --- SCHOOL VIDEO BOARD (BROADCAST SYSTEM) ---
+export interface BroadcastScene {
+  id: string;
+  heading: string;
+  narration: string;
+  visualCaption: string;
+  accentColor: string;
+  durationSec: number;
+}
+
+export interface SchoolVideoBoardItem {
+  id: string;
+  schoolId: string;
+  authorId: string;
+  authorName: string;
+  category: 'announcement' | 'sports' | 'event' | 'schedule' | 'educational_video';
+  title: string;
+  subtitle: string;
+  description: string;
+  scheduleLabel: string;
+  eventDate: string;
+  audience: 'all' | 'students' | 'parents' | 'teachers';
+  mediaTheme: 'royal-violet' | 'stadium-gold' | 'science-emerald' | 'arts-rose' | 'campus-sky';
+  scenes: BroadcastScene[];
+  linkedLessonId?: string | null;
+  isPinned: boolean;
+  isActive: boolean;
+  createdAt: string;
+}
+
+// --- TEACHER AI EDUCATIONAL VIDEO & LESSON STUDIO ---
+export interface VideoLessonScene {
+  sceneNumber: number;
+  title: string;
+  visualPrompt: string;
+  diagramType: 'concept-map' | 'step-visual' | 'real-world' | 'recap';
+  narrationScript: string;
+  keyTakeaway: string;
+  durationSec: number;
+}
+
+export interface VideoLessonCheckpoint {
+  id: string;
+  question: string;
+  options: string[];
+  correctIndex: number;
+  explanation: string;
+}
+
+export interface TeacherVideoLesson {
+  id: string;
+  schoolId: string;
+  classroomId: string;
+  classroomName?: string;
+  teacherId: string;
+  teacherName: string;
+  title: string;
+  subject: string;
+  learningLevel: 'Foundational' | 'Grade-Level' | 'Enriched';
+  instructions: string;
+  scenes: VideoLessonScene[];
+  quiz: VideoLessonCheckpoint[];
+  publishedToClassroom: boolean;
+  publishedToVideoBoard: boolean;
+  completionCount?: number;
+  studentCompleted?: boolean;
+  studentScore?: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// --- APP ADMIN STUDIO CONFIG ---
+export interface AppAdminConfig {
+  id: string;
+  appName: string;
+  tagline: string;
+  accentTheme: 'obsidian-violet' | 'royal-indigo' | 'emerald-horizon';
+  heroBannerNote: string;
+  maintenanceNotice: string;
+  featureFlags: {
+    avatarStudioEnabled: boolean;
+    schoolVideoBoardEnabled: boolean;
+    classroomWhiteboardEnabled: boolean;
+    teacherVideoStudioEnabled: boolean;
+    guestDemoEnabled: boolean;
+    autoProximityAttendanceOnly: boolean;
+  };
+  updatedBy: string;
+  updatedAt: string;
+}
+
 
 

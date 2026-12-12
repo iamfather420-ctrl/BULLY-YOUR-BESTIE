@@ -24,6 +24,12 @@ export const ROLE_PERMISSION_DEFAULTS: Record<UserRole, PermissionKey[]> = {
     'student:privacy',
     'student:location_report',
   ],
+  guest: [
+    'student:dashboard',
+    'student:goals',
+    'student:mira',
+    'student:worlds',
+  ],
   parent: [
     'parent:linked_students',
     'parent:gps_visibility',
@@ -39,7 +45,21 @@ export const ROLE_PERMISSION_DEFAULTS: Record<UserRole, PermissionKey[]> = {
     'emergency:manage_incidents',
     'tenant:api_read',
   ],
+  school: [
+    'school:manage',
+    'teacher:classrooms',
+    'teacher:assignments',
+    'teacher:grading',
+    'teacher:proximity_attendance',
+    'teacher:devices',
+    'emergency:activate',
+    'emergency:manage_incidents',
+    'tenant:api_read',
+    'admin:audit_read',
+  ],
   admin: [
+    'app_admin:edit',
+    'school:manage',
     'admin:control_center',
     'admin:audit_read',
     'admin:tests_run',
@@ -238,7 +258,7 @@ export function requirePrivateStudentDataAccess(
       return;
     }
 
-    if (req.user.role !== 'student') {
+    if (req.user.role !== 'student' && req.user.role !== 'guest') {
       appendTamperEvidentAudit({
         actorId: req.user.sub,
         actorRole: req.user.role,

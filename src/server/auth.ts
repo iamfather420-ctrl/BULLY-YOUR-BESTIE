@@ -9,12 +9,44 @@ import {
 } from './rbac.ts';
 import type { PermissionKey, UserRole } from '../shared/types.ts';
 
-const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+let cachedFallbackSecret: string | null = null;
 
 function getSessionSecret(): string {
-  return process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : EPHEMERAL_SECRET;
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
+    return process.env.SESSION_SECRET;
+  }
+  if (cachedFallbackSecret) {
+    return cachedFallbackSecret;
+  }
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS system_runtime_secrets (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+    const existing = db
+      .prepare("SELECT value FROM system_runtime_secrets WHERE key = 'session_hmac_secret'")
+      .get() as { value: string } | undefined;
+    if (existing?.value && existing.value.length >= 32) {
+      cachedFallbackSecret = existing.value;
+      return cachedFallbackSecret;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    db.prepare(
+      `INSERT OR IGNORE INTO system_runtime_secrets (key, value, created_at)
+       VALUES ('session_hmac_secret', ?, ?)`
+    ).run(generated, new Date().toISOString());
+    const stored = db
+      .prepare("SELECT value FROM system_runtime_secrets WHERE key = 'session_hmac_secret'")
+      .get() as { value: string } | undefined;
+    cachedFallbackSecret = stored?.value || generated;
+    return cachedFallbackSecret;
+  } catch {
+    cachedFallbackSecret = crypto.randomBytes(32).toString('hex');
+    return cachedFallbackSecret;
+  }
 }
 
 export function hashToken(rawToken: string): string {
@@ -177,33 +209,55 @@ export function revokeAllUserSessions(userId: string, reason = 'logout_all'): nu
 
 export const SESSION_COOKIE_NAME = 'byb_session';
 
-export function setSessionCookie(res: Response, token: string, expiresAtIso?: string): void {
+function isHttpsRequest(req?: Request): boolean {
+  if (!req) return process.env.NODE_ENV === 'production';
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    ?.trim()
+    .toLowerCase();
+  return Boolean(req.secure || forwardedProto === 'https');
+}
+
+export function setSessionCookie(
+  res: Response,
+  token: string,
+  expiresAtIso?: string,
+  req?: Request
+): void {
   const maxAgeSec = expiresAtIso
     ? Math.max(60, Math.floor((Date.parse(expiresAtIso) - Date.now()) / 1000))
     : 60 * 60 * 12;
+  const https = isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    https ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${maxAgeSec}`,
   ];
-  if (process.env.NODE_ENV === 'production') {
+  if (https || process.env.NODE_ENV === 'production') {
     parts.push('Secure');
+  }
+  if (https) {
+    parts.push('Partitioned');
   }
   res.append('Set-Cookie', parts.join('; '));
 }
 
-export function clearSessionCookie(res: Response): void {
+export function clearSessionCookie(res: Response, req?: Request): void {
+  const https = isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    https ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=0',
   ];
-  if (process.env.NODE_ENV === 'production') {
+  if (https || process.env.NODE_ENV === 'production') {
     parts.push('Secure');
+  }
+  if (https) {
+    parts.push('Partitioned');
   }
   res.append('Set-Cookie', parts.join('; '));
 }
@@ -350,7 +404,10 @@ export function requireRole(...roles: UserRole[]) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
-    if (!roles.includes(req.user.role)) {
+    const allowed =
+      roles.includes(req.user.role) ||
+      (req.user.role === 'guest' && roles.includes('student'));
+    if (!allowed) {
       res.status(403).json({
         error: `Access denied. This action requires role: ${roles.join(' or ')}.`,
       });
